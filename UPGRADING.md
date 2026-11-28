@@ -351,7 +351,8 @@ Custom and decorating stores:
   writes `pending`, as before, keeps the earlier behaviour and does not get the hold.
 - A store that leaves a run with an open wait `waiting` must, when that run's last wait
   closes, make it `pending` and clear a `next_retry_at` that has passed, in the same
-  write. A wait closer queues the step only for a pending run with no `next_retry_at`;
+  transaction and under the run row lock, so no reader sees the run `pending` with
+  the passed `next_retry_at` still set. A wait closer queues the step only for a pending run with no `next_retry_at`;
   one still ahead is dispatched by `swarm:recover`'s due-retry sweep. A subclass of the
   bundled store that overrides `syncRunWaitSummary()` without calling the parent takes
   on the same rule.

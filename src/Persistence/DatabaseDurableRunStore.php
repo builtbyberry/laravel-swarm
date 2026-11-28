@@ -3182,12 +3182,17 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             // released with its deadline marker cleared; one still ahead keeps it, for
             // dueRetries(). The time is read here, under the run lock, so a retry committed
             // while this close waited for the lock is judged at the moment it is released.
-            // A caller tells the two apart from the released row's next_retry_at alone.
+            // A caller tells the two apart from the released row's next_retry_at alone. The
+            // release is stamped with that same time: recovery's stale-run selector reads
+            // updated_at, and the closer's earlier timestamp would make a run it is about to
+            // dispatch look stale already (a run that keeps its deadline is not selected
+            // there).
+            $now = Carbon::now('UTC');
             $this->table()
                 ->where('run_id', $runId)
                 ->where('status', 'pending')
-                ->where('next_retry_at', '<=', Carbon::now('UTC'))
-                ->update(['next_retry_at' => null]);
+                ->where('next_retry_at', '<=', $now)
+                ->update(['next_retry_at' => null, 'updated_at' => $now]);
         }
     }
 

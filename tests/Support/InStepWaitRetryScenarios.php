@@ -579,7 +579,8 @@ final class InStepWaitRetryScenarios
     /**
      * A held delayed retry whose deadline is still ahead when the closer takes its
      * timestamp, and has passed by the time the close is decided under the run lock: the
-     * close clears it and the closer dispatches it once, so recovery does not.
+     * close clears it and the closer dispatches it once, so recovery does not (neither its
+     * due-retry sweep nor, with a short grace, its stale-run sweep).
      */
     public static function deadlinePassesDuringTheClose(): void
     {
@@ -594,6 +595,9 @@ final class InStepWaitRetryScenarios
         self::advance($runId, 1);
         self::expectHeld($runId, 1);
 
+        // With a short recovery grace, a release stamped with the closer's start time
+        // would already look stale to the sweep below, which would dispatch it again.
+        config()->set('swarm.durable.recovery.grace_seconds', 1);
         test()->travel(59)->seconds();
         $store->beforeSync = static function (): void {
             test()->travel(2)->seconds();

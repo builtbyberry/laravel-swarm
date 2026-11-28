@@ -57,9 +57,11 @@ class DurableRunContext
     /**
      * Whether a wait closer that has just closed a wait of this run (and holds the row it
      * returned) queues the run's next step: the run is pending and carries no retry
-     * deadline. A pending run that still carries one is a held retry (#653) whose deadline
-     * had not passed when its last wait closed; DatabaseDurableRunStore::dueRetries() is
-     * what dispatches it (see DatabaseDurableRunStore::releaseAfterLastWaitClosed()).
+     * deadline. A pending run that still carries one is left to recovery's due-retry
+     * dispatch (DurableRecoveryCoordinator::recover(), which selects it through
+     * DatabaseDurableRunStore::dueRetries() once the deadline has passed). How a deadline
+     * comes to survive a close is DatabaseDurableRunStore::releaseAfterLastWaitClosed()'s
+     * to say.
      *
      * @param  array<string, mixed>  $run
      */
