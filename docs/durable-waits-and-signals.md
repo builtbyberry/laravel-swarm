@@ -458,6 +458,9 @@ timeout outcome and dispatches the next durable step when the run can continue.
   [Durable Hierarchical Parallel Flow](durable-execution.md#durable-hierarchical-parallel-flow).
 - Accepting a signal while another wait is still open, or while the run is still
   waiting on its branches, leaves the run (and its history) `waiting`.
+- A step that opens a wait and then throws a retryable exception leaves the run
+  `waiting`: its retry is held until the run's last open wait closes. See
+  [Durable Retries And Progress](durable-retries-and-progress.md).
 - Cancelled runs ignore later signals.
 - Duplicate signals with the same idempotency key return the stored outcome.
 - Signals sent before a matching wait exists are still recorded on the run.

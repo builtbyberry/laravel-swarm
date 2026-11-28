@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Log;
 
 /**
  * #653: a durable step that opens a wait (wait() or a child-swarm dispatch) and then
@@ -39,9 +40,13 @@ test('a retry is held when the step threw after its wait was created and before 
     InStepWaitRetryScenarios::openerGap();
 });
 
-test('a retry with no open wait is scheduled exactly as before (#653)', function (int $delay): void {
-    InStepWaitRetryScenarios::noOpenWait($delay);
-})->with(InStepWaitRetryScenarios::delays());
+test('a retry with no open wait is scheduled exactly as before (#653)', function (int $delay, string $count): void {
+    InStepWaitRetryScenarios::noOpenWait($delay, $count);
+})->with(InStepWaitRetryScenarios::delays())->with(['counted waits' => 'counted', 'uncounted waits' => 'uncounted', 'a count drifted high' => 'drifted']);
+
+test('a held retry whose deadline passes while its close waits for the run lock is dispatched once, by the close (#653)', function (): void {
+    InStepWaitRetryScenarios::deadlinePassesDuringTheClose();
+});
 
 test('a retry held by a wait that times out is dispatched once (#653)', function (int $delay): void {
     InStepWaitRetryScenarios::heldUntilClosed('sequential', 'timeout', $delay);
@@ -49,4 +54,21 @@ test('a retry held by a wait that times out is dispatched once (#653)', function
 
 test('a retry is held by a wait on a run whose waits are not counted (#653)', function (): void {
     InStepWaitRetryScenarios::uncountedWaits();
+});
+
+test('a held retry logs that it waits for the open wait, and a retry with no open wait does not (#653)', function (): void {
+    Log::spy();
+
+    InStepWaitRetryScenarios::twoOpenWaits();
+
+    Log::shouldHaveReceived('info')->withArgs(fn (string $message, array $context): bool => $message === "Durable swarm step retry held until the run's open wait closes." && $context['retry_attempt'] === 1 && $context['step_index'] === 1)->once();
+    Log::shouldHaveReceived('warning')->withArgs(fn (string $message): bool => $message === 'Durable swarm step failed — scheduling retry.')->once();
+});
+
+test('a retry with no open wait logs no hold (#653)', function (): void {
+    Log::spy();
+
+    InStepWaitRetryScenarios::noOpenWait(0);
+
+    Log::shouldNotHaveReceived('info', fn (string $message): bool => str_contains($message, 'retry held'));
 });

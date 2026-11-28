@@ -431,12 +431,11 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
     }
 
     /**
-     * A durable step failed with a retry held by the run's open wait (#653): history
-     * records the run as waiting, hands back the step's history ownership (in the usual
-     * path the wait's opener already has), and adds $metadata to the metadata already
-     * there. The context, artifacts and the rest of the metadata are left as the wait's
-     * opener or closer published them; the step's own copy is never written here.
-     * Call while holding the durable run row, after the step's guarded retry write.
+     * Record a durable run as waiting with its step's retry held (#653): status waiting,
+     * no history ownership left (execution_token and leased_until cleared), and $metadata
+     * merged over the metadata already stored. The stored context, artifacts and other
+     * metadata keys are not rewritten. A terminal row is left as it is. The caller holds
+     * the durable run row (see DurableRetryHandler::scheduleRunRetryIfAllowed()).
      *
      * @param  array<string, mixed>  $metadata
      */

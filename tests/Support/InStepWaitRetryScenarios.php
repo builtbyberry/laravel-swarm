@@ -16,6 +16,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeHierarchicalCoordinator;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeReviewer;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\HookedCloseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetryChildSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetryHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetrySequentialSwarm;
@@ -52,6 +53,9 @@ final class InStepWaitRetryScenarios
     private static array $calls = [];
 
     private static ?string $childRunId = null;
+
+    /** @var array<string, int> */
+    private static array $deliveredPushes = [];
 
     public static function policy(): DurableRetryPolicy
     {
@@ -284,9 +288,6 @@ final class InStepWaitRetryScenarios
         self::$deliveredPushes[$runId.':'.$step] = $pushes->count();
     }
 
-    /** @var array<string, int> */
-    private static array $deliveredPushes = [];
-
     public static function recover(string $runId): void
     {
         app(DurableSwarmManager::class)->recover(runId: $runId);
@@ -362,6 +363,8 @@ final class InStepWaitRetryScenarios
         $runId = $dispatch();
         self::advanceTo($runId, $step);
         $before = self::run($runId);
+        // The previous step's checkpoint already pushed this step once with eager dispatch on.
+        $eagerBefore = self::eagerPushes($runId, $step);
 
         self::advance($runId, $step);
 
@@ -377,6 +380,10 @@ final class InStepWaitRetryScenarios
             expect(DB::table('swarm_durable_runs')->where('parent_run_id', $runId)->count())->toBe(1, 'child runs')
                 ->and($history['durable_dispatched_child_swarms'] ?? [])->not->toBe([], 'the child marker in history');
         }
+
+        $eager = (bool) config('swarm.durable.eager_dispatch');
+
+        expect(self::eagerPushes($runId, $step) - $eagerBefore)->toBe(0, 'eager pushes while held');
 
         // Nothing runs while the wait is open: a recovery sweep, and every job made for
         // the step, leave the agent alone.
@@ -400,7 +407,8 @@ final class InStepWaitRetryScenarios
 
             expect(self::stepEntries($runId, $step))->toBe($kind === 'timeout' ? 0 : 1, 'closer entries')
                 ->and(self::recoveryPushes($runId, $step))->toBe($kind === 'timeout' ? 1 : 0, 'recovery pushes')
-                ->and(self::run($runId)['next_retry_at'])->toBeNull('the due marker the close consumed');
+                ->and(self::run($runId)['next_retry_at'])->toBeNull('the due marker the close consumed')
+                ->and(self::eagerPushes($runId, $step) - $eagerBefore)->toBe($eager && $kind !== 'timeout' ? 1 : 0, 'eager pushes after the close');
         } else {
             // Closed before the deadline: the closer dispatches nothing; recovery does,
             // once, when the deadline passes.
@@ -532,14 +540,21 @@ final class InStepWaitRetryScenarios
     }
 
     /**
-     * A retry with no open wait is scheduled exactly as before #653: pending at once.
+     * A retry with no open wait is scheduled exactly as before #653: pending at once,
+     * whether the run's waits are counted, not counted (open_wait_count NULL), or counted
+     * too high with no open wait row (a count that drifted).
      */
-    public static function noOpenWait(int $delay): void
+    public static function noOpenWait(int $delay, string $count = 'counted'): void
     {
         self::$backoffSeconds = $delay;
-        self::fakeAgents(FakeWriter::class, static function (): void {});
+        self::fakeAgents(FakeWriter::class, static function (string $runId) use ($count): void {
+            if ($count !== 'counted') {
+                DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['open_wait_count' => $count === 'uncounted' ? null : 1]);
+            }
+        });
         $runId = InStepWaitRetrySequentialSwarm::make()->dispatchDurable(self::TASK)->runId;
         self::advanceTo($runId, 1);
+        test()->freezeSecond();
         self::advance($runId, 1);
 
         $run = self::run($runId);
@@ -549,7 +564,54 @@ final class InStepWaitRetryScenarios
             ->and($run['execution_token'])->toBeNull()
             ->and(self::history($runId)['status'])->toBe('pending')
             ->and(self::stepEntries($runId, 1))->toBe($delay === 0 ? 1 : 0)
-            ->and(Carbon::parse((string) $run['next_retry_at'], 'UTC')->getTimestamp())->toBeGreaterThanOrEqual(now('UTC')->addSeconds($delay)->getTimestamp() - 1);
+            ->and(Carbon::parse((string) $run['next_retry_at'], 'UTC')->getTimestamp())->toBe(now('UTC')->addSeconds($delay)->getTimestamp());
+
+        if ($delay === 0) {
+            $delivered = 0;
+            self::deliver($runId, 1, $delivered);
+            self::finish($runId, 2);
+
+            expect(self::calls(FakeWriter::class))->toBe(2)
+                ->and(self::run($runId)['status'])->toBe('completed');
+        }
+    }
+
+    /**
+     * A held delayed retry whose deadline is still ahead when the closer takes its
+     * timestamp, and has passed by the time the close is decided under the run lock: the
+     * close clears it and the closer dispatches it once, so recovery does not.
+     */
+    public static function deadlinePassesDuringTheClose(): void
+    {
+        $store = app(HookedCloseDurableRunStore::class);
+        app()->instance(DurableRunStore::class, $store);
+        app()->forgetInstance(DurableSwarmManager::class);
+
+        self::$backoffSeconds = 60;
+        self::fakeAgents(FakeWriter::class, static fn (string $runId) => self::open('wait', $runId));
+        $runId = InStepWaitRetrySequentialSwarm::make()->dispatchDurable(self::TASK)->runId;
+        self::advanceTo($runId, 1);
+        self::advance($runId, 1);
+        self::expectHeld($runId, 1);
+
+        test()->travel(59)->seconds();
+        $store->beforeSync = static function (): void {
+            test()->travel(2)->seconds();
+        };
+
+        self::close('wait', $runId);
+        self::recover($runId);
+
+        expect(self::stepEntries($runId, 1))->toBe(1, 'closer entries')
+            ->and(self::recoveryPushes($runId, 1))->toBe(0, 'recovery pushes')
+            ->and(self::run($runId)['next_retry_at'])->toBeNull();
+
+        $delivered = 0;
+        self::deliver($runId, 1, $delivered);
+        self::finish($runId, 2);
+
+        expect(self::calls(FakeWriter::class))->toBe(2)
+            ->and(self::run($runId)['status'])->toBe('completed');
     }
 
     /**

@@ -336,6 +336,26 @@ This rollout replaces the "run the migration, then replace" order in
 [A wait closed inside an older application transaction](#a-wait-closed-inside-an-older-application-transaction)
 for this release: drain first.
 
+### A step that fails over its own open wait holds its retry (#653)
+
+No migration and no configuration. A durable step that opened a wait (`wait()` or a
+child swarm) and then threw a retryable exception now leaves the run `waiting`, with
+`retry_attempt` and `next_retry_at` recorded and the step's lease released, until the
+run's last open wait closes. A run in that state is a held retry, not a stuck one:
+`swarm:inspect --json` shows `waiting` with `retry_attempt` and `next_retry_at` set,
+and the log says `Durable swarm step retry held until the run's open wait closes.`
+
+Custom and decorating stores:
+
+- The runtime reads the status `DurableRunStore::scheduleRetry()` leaves. A store that
+  writes `pending`, as before, keeps the earlier behaviour and does not get the hold.
+- A store that leaves a run with an open wait `waiting` must, when that run's last wait
+  closes, make it `pending` and clear a `next_retry_at` that has passed, in the same
+  write. A wait closer queues the step only for a pending run with no `next_retry_at`;
+  one still ahead is dispatched by `swarm:recover`'s due-retry sweep. A subclass of the
+  bundled store that overrides `syncRunWaitSummary()` without calling the parent takes
+  on the same rule.
+
 ### Tool input streaming and an opt-in live FinalAgent projection
 
 No migration. Two changes reach stream consumers (#649).

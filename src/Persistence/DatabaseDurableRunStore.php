@@ -1280,12 +1280,11 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         $this->connection->transaction(function () use ($runId, $executionToken, $policy, $attempt, $nextRetryAt): void {
             // A step that opened a wait and then failed is not retried while that wait is
             // open (#653): the retry is recorded and the lease released, but the run stays
-            // waiting, and closing its last wait makes it pending at the same cursor
-            // (releaseAfterLastWaitClosed()). The decision is made by this guarded write
-            // itself, from the row it locks, so no earlier read can see an older wait set:
-            // createWait() and every closer move open_wait_count under the same row lock.
-            // A run whose waits are not counted (NULL) holds while it is still waiting: a
-            // last close would have moved it to pending.
+            // waiting until its last wait closes (releaseAfterLastWaitClosed()). The guarded
+            // write decides from the row it locks, so no earlier read can see an older wait
+            // set: createWait() and every closer in this file move open_wait_count under
+            // the same row lock. A run whose waits are not counted (NULL) holds while it is
+            // still waiting.
             $this->guardedUpdate($runId, $executionToken, [
                 'status' => $this->connection->raw("CASE WHEN open_wait_count > 0 OR (open_wait_count IS NULL AND status = 'waiting') THEN 'waiting' ELSE 'pending' END"),
                 'retry_attempt' => $attempt,
@@ -1293,11 +1292,35 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 'execution_token' => null,
                 'leased_until' => null,
             ]);
+
+            // A hold needs an open wait to end it. The count is trusted only as far as the
+            // wait rows confirm it: one drifted high (a wait closed by a process older than
+            // the counter) would otherwise leave the run waiting with nothing to close. This
+            // transaction holds the run row and has made no read before it, so the scan is
+            // current; a closer of that wait commits only after this, under the row lock.
+            if ($this->statusOf($runId) === 'waiting' && $this->latestOpenWait($runId) === null) {
+                $this->table()
+                    ->where('run_id', $runId)
+                    ->where('status', 'waiting')
+                    ->update(['status' => 'pending']);
+            }
+
             $this->upsertRunState($runId, [
                 'retry_policy' => $policy,
                 'failure' => null,
             ]);
         });
+    }
+
+    /**
+     * The run's status alone, by an ordinary read: a status check that needs none of
+     * find()'s run state or node states.
+     */
+    public function statusOf(string $runId): ?string
+    {
+        $status = $this->table()->where('run_id', $runId)->value('status');
+
+        return is_string($status) ? $status : null;
     }
 
     public function markPaused(string $runId, string $executionToken): void
@@ -2968,7 +2991,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         /** @var object|null $run */
         $run = ($this->connection->getDriverName() === 'pgsql'
             ? $runQuery->lock('for no key update')
-            : $runQuery->lockForUpdate())->first(['status', 'current_node_id', 'current_step_index', 'next_step_index', 'route_cursor', 'wait_generation', 'open_wait_count']);
+            : $runQuery->lockForUpdate())->first(['status', 'current_node_id', 'current_step_index', 'next_step_index', 'route_cursor', 'wait_generation', 'open_wait_count', 'next_retry_at']);
 
         return $run;
     }
@@ -3105,8 +3128,9 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     /**
      * The run's last open wait has closed (its fence, where it applies, already passed):
      * a paused run keeps its pause with the wait summary cleared, a run at a branch
-     * boundary stays waiting for its join, and a waiting run goes pending. The caller
-     * holds the run row.
+     * boundary stays waiting for its join, and a waiting run goes pending. A retry the
+     * wait held (#653) that is due goes pending with its next_retry_at cleared; one not
+     * yet due keeps next_retry_at. The caller holds the run row.
      */
     private function releaseAfterLastWaitClosed(string $runId, ?object $run, Carbon $timestamp): void
     {
@@ -3153,17 +3177,16 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 'updated_at' => $timestamp,
             ]);
 
-        if ($released === 1 && ! $atBranchBoundary) {
-            // A retry held by this wait (#653, scheduleRetry()) whose deadline has passed
-            // is the closer's to dispatch: it enqueues the step once this commits. Its due
-            // marker is consumed here so recovery's due-retry sweep does not dispatch it a
-            // second time. A deadline still ahead is left for that sweep, and the closer
-            // enqueues nothing (DurableRunContext::retryAwaitsDeadline()).
+        if ($released === 1 && ! $atBranchBoundary && ($run->next_retry_at ?? null) !== null) {
+            // A retry held by this wait (#653, scheduleRetry()) that is due by now is
+            // released with its deadline marker cleared; one still ahead keeps it, for
+            // dueRetries(). The time is read here, under the run lock, so a retry committed
+            // while this close waited for the lock is judged at the moment it is released.
+            // A caller tells the two apart from the released row's next_retry_at alone.
             $this->table()
                 ->where('run_id', $runId)
                 ->where('status', 'pending')
-                ->whereNotNull('next_retry_at')
-                ->where('next_retry_at', '<=', $timestamp)
+                ->where('next_retry_at', '<=', Carbon::now('UTC'))
                 ->update(['next_retry_at' => null]);
         }
     }

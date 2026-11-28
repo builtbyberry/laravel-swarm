@@ -55,22 +55,18 @@ class DurableRunContext
     }
 
     /**
-     * Whether a pending run's retry is still before its deadline. A wait closer that
-     * made the run pending enqueues no step for it: recovery's due-retry sweep
-     * dispatches it when the deadline passes (#653). A retry already due had its
-     * deadline cleared by the close (DatabaseDurableRunStore::releaseAfterLastWaitClosed()).
+     * Whether a wait closer that has just closed a wait of this run (and holds the row it
+     * returned) queues the run's next step: the run is pending and carries no retry
+     * deadline. A pending run that still carries one is a held retry (#653) whose deadline
+     * had not passed when its last wait closed; DatabaseDurableRunStore::dueRetries() is
+     * what dispatches it (see DatabaseDurableRunStore::releaseAfterLastWaitClosed()).
      *
      * @param  array<string, mixed>  $run
      */
-    public function retryAwaitsDeadline(array $run): bool
+    public function closerDispatchesStep(array $run): bool
     {
-        $nextRetryAt = $run['next_retry_at'] ?? null;
-
-        if ($nextRetryAt === null || $nextRetryAt === '') {
-            return false;
-        }
-
-        return Carbon::parse((string) $nextRetryAt, 'UTC')->isFuture();
+        return ($run['status'] ?? null) === 'pending'
+            && (($run['next_retry_at'] ?? null) === null || $run['next_retry_at'] === '');
     }
 
     public function loadContext(string $runId): RunContext

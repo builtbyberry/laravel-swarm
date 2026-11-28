@@ -249,11 +249,8 @@ class DurableSignalHandler
         $updated = $this->runs->requireRun($runId);
         $this->historyStore->syncDurableState($runId, $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
 
-        if ($updated['status'] === 'pending') {
-            // A retry this wait held, still before its deadline, is recovery's (#653).
-            if (! $this->runs->retryAwaitsDeadline($updated)) {
-                $this->eager->enqueueStep($runId, (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
-            }
+        if ($this->runs->closerDispatchesStep($updated)) {
+            $this->eager->enqueueStep($runId, (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
         } elseif ($updated['status'] === 'waiting') {
             // Never inside this transaction: the join release locks the run's other
             // open waits, and this transaction already holds the run row.

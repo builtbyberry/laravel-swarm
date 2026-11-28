@@ -196,14 +196,10 @@ class DurableRecoveryCoordinator
                 executionMode: $this->runs->publicLifecycleExecutionMode($wait),
             ));
 
-            if ($updated['status'] === 'pending') {
-                // A retry this wait held, still before its deadline, is left for the
-                // due-retry sweep (#653).
-                if (! $this->runs->retryAwaitsDeadline($updated)) {
-                    $dispatch = $dispatchStep($wait['run_id'], (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
-                    unset($dispatch);
-                    $this->durableRuns->markRecoveryDispatched($wait['run_id']);
-                }
+            if ($this->runs->closerDispatchesStep($updated)) {
+                $dispatch = $dispatchStep($wait['run_id'], (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
+                unset($dispatch);
+                $this->durableRuns->markRecoveryDispatched($wait['run_id']);
             } elseif ($updated['status'] === 'waiting') {
                 // Still at its branch boundary (or another wait is open): release the join
                 // if it is ready, now that the closure has committed.

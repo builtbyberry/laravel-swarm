@@ -45,9 +45,13 @@ test('real engine: a retry is held when the step threw after its wait was create
     InStepWaitRetryScenarios::openerGap();
 });
 
-test('real engine: a retry with no open wait is scheduled exactly as before (#653)', function (int $delay): void {
-    InStepWaitRetryScenarios::noOpenWait($delay);
-})->with(InStepWaitRetryScenarios::delays());
+test('real engine: a retry with no open wait is scheduled exactly as before (#653)', function (int $delay, string $count): void {
+    InStepWaitRetryScenarios::noOpenWait($delay, $count);
+})->with(InStepWaitRetryScenarios::delays())->with(['counted waits' => 'counted', 'uncounted waits' => 'uncounted', 'a count drifted high' => 'drifted']);
+
+test('real engine: a held retry whose deadline passes while its close waits for the run lock is dispatched once, by the close (#653)', function (): void {
+    InStepWaitRetryScenarios::deadlinePassesDuringTheClose();
+});
 
 test('real engine: a retry held by a wait that times out is dispatched once (#653)', function (int $delay): void {
     InStepWaitRetryScenarios::heldUntilClosed('sequential', 'timeout', $delay);
