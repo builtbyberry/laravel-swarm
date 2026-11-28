@@ -403,6 +403,14 @@ subclass it (unsupported), two things changed:
   locking read on the caller's connection.
 - A subclass that already declares a method named `findForUpdate()` or
   `hydrateContextRow()` must match the new signatures, or PHP refuses to load it.
+- **#652:** a durable step now also reads `findMetadataForUpdate(string $runId): ?array`,
+  which reads and decodes only the `metadata` column with a locking read. It does
+  not go through `hydrateContextRow()`. A subclass whose `hydrateContextRow()`
+  changes how metadata is decoded (or maps its keys) must make the same change in
+  `findMetadataForUpdate()`, keeping it a locking read on the caller's connection,
+  so the step merges the same `durable_signals`, `durable_wait_outcomes` and
+  `durable_child_runs` that a full read returns. A subclass that already declares
+  a method of that name must match the signature.
 
 ### Durable branch fan-out cap (`swarm.durable.parallel.max_concurrent_branches`)
 
@@ -621,6 +629,13 @@ lock-order rules also apply to code that implements or extends the durable store
   and code that calls `waitForBranches()` inside its own transaction must not
   write the run's context or history row before the call. Otherwise a signal,
   wait timeout or child outcome arriving mid-fan-out can deadlock with it.
+- **`waitForBranches()` keeps what a wait closer committed (#652).** Before it
+  writes the context, the bundled store merges `durable_signals`,
+  `durable_wait_outcomes` and `durable_child_runs` from a locking read of the
+  context row into the payload's context, and its callers read those keys back
+  from the payload. An override that writes the payload's context as it came
+  in, without calling the parent, erases a signal, wait timeout or child
+  outcome that closed a wait after the step loaded its context.
 - **Atomic signal acceptance is an optional store capability.**
   `DatabaseDurableRunStore` implements the new `Contracts\AcceptsDurableSignals`
   and records a signal in the transaction that accepts it. A custom

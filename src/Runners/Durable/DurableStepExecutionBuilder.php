@@ -12,6 +12,7 @@ use BuiltByBerry\LaravelSwarm\Enums\ExecutionMode;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Events\SwarmStarted;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
@@ -54,6 +55,12 @@ class DurableStepExecutionBuilder
 
         $this->connection->transaction(function () use ($runId, $token, $expectedStepIndex, $context, $stepLeaseSeconds): void {
             $this->durableRuns->markRunning($runId, $token, $expectedStepIndex);
+            // The context was loaded before the lease's step started. A signal, wait
+            // timeout or child outcome committed since is merged in now, under the run
+            // row markRunning() holds, so the step starts from it, the history below
+            // publishes it, and every write and boundary decision of this step keeps it
+            // (#652).
+            $this->runs->mergeCloserOutcomes($context);
             $this->historyStore->syncDurableState($runId, 'running', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, $token, $stepLeaseSeconds);
         });
 
@@ -86,6 +93,34 @@ class DurableStepExecutionBuilder
             historyStore: $this->historyStore,
             events: $this->events,
             queueHierarchicalParallelCoordination: null,
+            persistContext: fn (RunContext $context): null => $this->persistStepContext($runId, $token, $context),
         )];
+    }
+
+    /**
+     * Write a durable step's context back without erasing what a wait closer committed
+     * while the step ran (#652). The step's history is published in its own transaction
+     * before this write, and a closer can commit in between. One short transaction: a
+     * guarded write of the run row under the step's lease (it fences a lost lease, holds
+     * the run row before the context row, the closers' order, and takes SQLite's write
+     * lock before the read), then the closers' keys merged from a locking read of the
+     * context row into the step's own context, then the write.
+     */
+    protected function persistStepContext(string $runId, string $token, RunContext $context): null
+    {
+        $this->connection->transaction(function () use ($runId, $token, $context): void {
+            if ($this->durableRuns instanceof DatabaseDurableRunStore) {
+                $this->durableRuns->lockOwnedRun($runId, $token);
+            } else {
+                // Not reached by a durable run: durable dispatch requires a
+                // DatabaseDurableRunStore (DispatchValidator::ensureDatabaseDurableInfrastructure()).
+                $this->durableRuns->assertOwned($runId, $token);
+            }
+
+            $this->runs->mergeCloserOutcomes($context);
+            $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
+        });
+
+        return null;
     }
 }

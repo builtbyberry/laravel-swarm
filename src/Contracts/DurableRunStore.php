@@ -40,6 +40,13 @@ interface DurableRunStore
      * they publish) — so a wait closing while the run fans out waits for the fan-out
      * instead of deadlocking with it. A caller must not write the run's context or history
      * row earlier in the same transaction.
+     *
+     * Before it writes the context, it merges what wait closers committed since the step
+     * loaded its context (DurableCloserOutcomes::KEYS: signal payloads, wait outcomes and
+     * child statuses) from a locking read of the context row into `$payload->context`, in
+     * place: the row's entry wins for the same wait or child. Callers read the merged
+     * keys back from `$payload->context` for the history and the boundary decision that
+     * follow (#652). An implementation that writes the older context instead erases them.
      */
     public function waitForBranches(string $runId, BranchWaitPayload $payload): void;
 

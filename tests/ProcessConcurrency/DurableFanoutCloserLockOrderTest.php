@@ -394,6 +394,26 @@ function fanoutCloserCallerFanOut(string $runId, int $step, string $dir): Closur
     };
 }
 
+/**
+ * The signal's outcome as the closer committed it, in the run's context row and in the
+ * history the fan-out published after it: the fan-out did not write the step's older
+ * context over it (#652).
+ */
+function fanoutCloserAssertSignalKept(string $runId): void
+{
+    $signalId = DB::table('swarm_durable_signals')->where('run_id', $runId)->where('name', 'approval')->value('id');
+    $outcome = ['status' => 'signalled', 'payload' => ['approved' => true], 'timed_out' => false];
+
+    foreach (['context row' => fanoutCloserContextMetadata($runId), 'history' => app(RunHistoryStore::class)->find($runId)['metadata'] ?? []] as $where => $metadata) {
+        $context = RunContext::from('fanout-closer-652')->mergeMetadata($metadata);
+
+        expect($metadata['durable_signals']['approval'] ?? null)->toEqual(['payload' => ['approved' => true], 'signal_id' => (int) $signalId], "{$where}: signal")
+            ->and($context->signalPayload('approval'))->toBe(['approved' => true], "{$where}: signal payload")
+            ->and($metadata['durable_wait_outcomes']['approval'] ?? null)->toBe($outcome, "{$where}: wait outcome")
+            ->and($context->waitOutcome('approval')?->status)->toBe('signalled', "{$where}: waitOutcome()");
+    }
+}
+
 test('top-level parallel: a signal closing the wait while the step fans out does not deadlock on the history row', function (): void {
     $runId = FakeParallelSwarm::make()->dispatchDurable('parallel-durable-task')->runId;
     $dir = fanoutCloserDir();
@@ -404,14 +424,16 @@ test('top-level parallel: a signal closing the wait while the step fans out does
     ]);
 
     // The fan-out writes nothing the closer needs before waitForBranches() takes the run
-    // row, so the closer finishes first. The closer's context outcome is not asserted:
-    // the step's in-memory context overwrites it (release finding
-    // FCC-STALE-CONTEXT-OVERWRITE).
+    // row, so the closer finishes first. The fan-out merges the closer's outcome into the
+    // step's context before it writes it, so the context row and the history it publishes
+    // keep it (#652).
     expect($fanOut)->toBe(['outcome' => 'committed', 'closer_blocked' => false], json_encode($fanOut))
         ->and($closer)->toBe(['outcome' => 'returned', 'result' => true], json_encode($closer))
         ->and(fanoutCloserWaitStatus($runId, 'approval'))->toBe('signalled')
         ->and(fanoutCloserRunStatus($runId))->toBe('waiting')
         ->and(DB::table('swarm_durable_branches')->where('run_id', $runId)->count())->toBe(3);
+
+    fanoutCloserAssertSignalKept($runId);
 });
 
 test('step-durable hierarchical: a signal closing the wait while the coordinator step fans out does not deadlock on the history row', function (): void {
@@ -444,4 +466,6 @@ test('step-durable hierarchical: a signal closing the wait while the coordinator
         ->and(fanoutCloserWaitStatus($runId, 'approval'))->toBe('signalled')
         ->and(fanoutCloserRunStatus($runId))->toBe('waiting')
         ->and(DB::table('swarm_durable_branches')->where('run_id', $runId)->count())->toBe(2);
+
+    fanoutCloserAssertSignalKept($runId);
 });
