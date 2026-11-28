@@ -101,6 +101,30 @@ class DatabaseContextStore implements ContextStore
     }
 
     /**
+     * Read only the context row's metadata, with the same locking read as
+     * findForUpdate(), and decode it exactly as hydrateContextRow() decodes it. A durable
+     * step merges what wait closers committed (signal payloads, wait outcomes, child
+     * statuses) from it before writing its own context back (#652). It reads nothing
+     * else: no input decrypt, no data or artifacts decode, so a row whose input cannot
+     * be decrypted does not stop a terminal write that only needs the metadata.
+     *
+     * @return array<string, mixed>|null null when the run has no context row
+     */
+    public function findMetadataForUpdate(string $runId): ?array
+    {
+        /** @var object|null $record */
+        $record = $this->table()->where('run_id', $runId)->lockForUpdate()->first(['metadata']);
+
+        if ($record === null) {
+            return null;
+        }
+
+        $metadata = $this->decodeJson($record->metadata, []);
+
+        return is_array($metadata) ? $metadata : [];
+    }
+
+    /**
      * Decode one context row for find() and findForUpdate(). A subclass that changes how
      * a row is decoded overrides this, so both reads keep the same shape.
      *

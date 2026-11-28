@@ -456,6 +456,11 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         });
     }
 
+    /**
+     * Also merges what wait closers committed into `$payload->context` before writing it,
+     * and callers read the merged keys back from it (#652): see
+     * DurableRunStore::waitForBranches(). An override must keep that merge, or call this.
+     */
     public function waitForBranches(string $runId, BranchWaitPayload $payload): void
     {
         $this->connection->transaction(function () use ($runId, $payload): void {
@@ -484,7 +489,9 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             // child outcome committed since is merged into the payload's context from a
             // locking read of the row, under the run row locked above, so the fan-out
             // does not write the older context over it (#652). The caller reads the
-            // merged closer keys back from $payload->context.
+            // merged closer keys back from $payload->context. The metadata column is
+            // read and decoded here as DatabaseContextStore::findMetadataForUpdate() reads
+            // it (plain JSON); a change to how context metadata is stored changes both.
             $current = $this->contextTable()->where('run_id', $runId)->lockForUpdate()->first(['metadata']);
             $currentMetadata = $current !== null ? $this->decodeJson($current->metadata, []) : [];
             if (is_array($currentMetadata)) {

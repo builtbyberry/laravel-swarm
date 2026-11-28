@@ -112,6 +112,8 @@ class DurableStepExecutionBuilder
             if ($this->durableRuns instanceof DatabaseDurableRunStore) {
                 $this->durableRuns->lockOwnedRun($runId, $token);
             } else {
+                // Not reached by a durable run: durable dispatch requires a
+                // DatabaseDurableRunStore (DispatchValidator::ensureDatabaseDurableInfrastructure()).
                 $this->durableRuns->assertOwned($runId, $token);
             }
 

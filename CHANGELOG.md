@@ -305,12 +305,17 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   outcome had already arrived was opened a second time. This happened when the
   close committed while the step's job was starting, or between the step saving its
   history and its context. It also happened at a fan-out, and when the step failed or
-  was cancelled. A step now merges those three keys from the current context row
-  before each of those writes, under the run row it already holds (run, then
-  context, the order the closers take). The row's entry wins for the same wait or
-  child, and nothing else in the step's context is taken from the row. The step's
-  history publishes the merged context. No migration. Context already erased by
-  an earlier version is not restored.
+  was cancelled. A step now merges those three keys from a locking read of the
+  context row's metadata before each of those writes, after it has written the run
+  row under its lease (run, then context, the order the closers take). The step's
+  own context write now runs in a short transaction that does this first, so a
+  step that lost its lease there stops with `LostDurableLeaseException`, as its
+  ownership check before it already did. The row's entry wins for the same wait or
+  child, and nothing else in the step's context is taken from the row. The history
+  the step publishes when it starts running, fans out or is cancelled carries the
+  merged keys. Overrides of `DatabaseDurableRunStore::waitForBranches()` must keep
+  the merge; see UPGRADING.md. No migration. Context already erased by an earlier
+  version is not restored.
 
 - **Closing a run's last open wait always continues the run, even from an older
   MySQL snapshot (#656).** With two open waits, a signal, wait timeout or child

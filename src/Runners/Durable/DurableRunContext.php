@@ -83,28 +83,28 @@ class DurableRunContext
      * Merge what wait closers committed to the run's context row (signal payloads, wait
      * outcomes, child statuses: DurableCloserOutcomes::KEYS) into a step's own copy of
      * the context, in place, before the step publishes or writes that copy back (#652).
-     * Returns whether anything changed.
      *
-     * The row is read as loadContextForUpdate() reads it. Call it only inside a
-     * transaction that has already written the run row (a guarded update under the
-     * step's lease): that holds the run row on MySQL and Postgres before the context row
-     * (the closers' order, run then context), and gives the transaction SQLite's write
-     * lock before this read, so no closer can commit between this read and the caller's
-     * own write on any engine. On MySQL the locking read also returns the latest
-     * committed row when the transaction's snapshot was taken before the closer
-     * committed.
+     * Only the row's metadata is read, with a locking read
+     * (DatabaseContextStore::findMetadataForUpdate()). Call it only inside a transaction
+     * that has already WRITTEN the run row (a guarded update under the step's lease):
+     * that holds the run row on MySQL and Postgres before the context row (the closers'
+     * order, run then context), and gives the transaction SQLite's write lock before
+     * this read, so no closer can commit between this read and the caller's own write on
+     * any engine. On MySQL the locking read also returns the latest committed row when
+     * the transaction's snapshot was taken before the closer committed.
      */
-    public function mergeCloserOutcomes(RunContext $context): bool
+    public function mergeCloserOutcomes(RunContext $context): void
     {
-        $payload = $this->contextStore instanceof DatabaseContextStore
-            ? $this->contextStore->findForUpdate($context->runId)
-            : $this->contextStore->find($context->runId);
+        // Durable dispatch requires a DatabaseContextStore
+        // (DispatchValidator::ensureDatabaseDurableInfrastructure()), so the plain find()
+        // below is never reached by a durable run; see loadContextForUpdate().
+        $metadata = $this->contextStore instanceof DatabaseContextStore
+            ? $this->contextStore->findMetadataForUpdate($context->runId)
+            : ($this->contextStore->find($context->runId)['metadata'] ?? null);
 
-        if ($payload === null || ! is_array($payload['metadata'] ?? null)) {
-            return false;
+        if (is_array($metadata)) {
+            DurableCloserOutcomes::mergeInto($context, $metadata);
         }
-
-        return DurableCloserOutcomes::mergeInto($context, $payload['metadata']);
     }
 
     /**

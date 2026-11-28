@@ -621,6 +621,13 @@ lock-order rules also apply to code that implements or extends the durable store
   and code that calls `waitForBranches()` inside its own transaction must not
   write the run's context or history row before the call. Otherwise a signal,
   wait timeout or child outcome arriving mid-fan-out can deadlock with it.
+- **`waitForBranches()` keeps what a wait closer committed (#652).** Before it
+  writes the context, the bundled store merges `durable_signals`,
+  `durable_wait_outcomes` and `durable_child_runs` from a locking read of the
+  context row into the payload's context, and its callers read those keys back
+  from the payload. An override that writes the payload's context as it came
+  in, without calling the parent, erases a signal, wait timeout or child
+  outcome that closed a wait after the step loaded its context.
 - **Atomic signal acceptance is an optional store capability.**
   `DatabaseDurableRunStore` implements the new `Contracts\AcceptsDurableSignals`
   and records a signal in the transaction that accepts it. A custom

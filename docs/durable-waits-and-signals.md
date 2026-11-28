@@ -334,6 +334,13 @@ context, not from your transaction's older view: the closer reads it with a
 locking read once it holds the run. Context a fan-out or another signal committed
 after your first read is kept (#636).
 
+A signal, wait timeout or child outcome that closes a wait while a durable step is
+starting or running is kept for that run too. The step merges the closer's entry
+into its own context before it writes that context back, so the next step reads it
+from `signalPayload()`, `waitOutcome()` or `durable_child_runs`, and a declared
+`#[DurableWait]` whose outcome has already arrived is not opened a second time
+(#652).
+
 Atomic acceptance is a capability of the bundled database store
 (`Contracts\AcceptsDurableSignals`). A custom `DurableRunStore` without it, or a
 decorating store that does not implement and forward it, records the signal
