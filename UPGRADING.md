@@ -256,6 +256,43 @@ their transactions finish, run the migration, run
 (use your configured table name), and only then start the new version. Do not
 run that reset once the new version has created any wait.
 
+### The last wait close always continues the run (#656)
+
+A new migration, `2026_11_27_000001_add_open_wait_count_to_swarm_durable_runs`, adds a
+nullable `open_wait_count` column to `swarm_durable_runs` (the table named by
+`swarm.tables.durable_runs`) and counts each existing run's open waits from
+`swarm_durable_waits`. Until it has run, the database store's readiness check fails
+with `Database-backed durable swarms require runtime columns on [swarm_durable_runs]
+for lease ownership and recovery. Run php artisan migrate before starting workers.`
+
+**Rollout: a drained cutover is required.** Stop every process that creates or closes
+waits (web, console, queue workers, `swarm:recover`, application processes) and let
+their transactions finish. Run the migration, then start only the new version. A wait
+an older process creates after the backfill is not counted, and a newer closer could
+then release the run past it from a fresh snapshot. That is a failure the previous
+version does not have, so do not run old and new versions side by side. The migration
+can be re-run: it always recounts every run, so a retry after a failed backfill
+completes it.
+
+**Rolling back.** Roll this migration back (`migrate:rollback`, its `down()` drops the
+column) as part of returning to an older version. The next drained deployment adds
+the column and recounts again.
+
+**Custom stores and callers.** A store that overrides `createWait()` or a wait closer
+without calling the parent keeps `open_wait_count` itself: add one under the run lock
+when a wait is created, subtract the waits a close moved out of `waiting`. It can also
+set the run's count to `NULL`. A run with a `NULL` count is decided from its wait rows
+alone, as before this release, including on the close that sets it. Calling
+`releaseWaitWithOutcome()` with a status that does not start with `child_` sets that
+run's count to `NULL`, because such a status may leave the wait open. The method still
+returns the same affected-row result as before. The run-row write the count makes
+(`NULL` or a decrement) means later ordinary reads in the same transaction see the
+current run row, for example `cancelled` instead of a stale `waiting`.
+
+This rollout replaces the "run the migration, then replace" order in
+[A wait closed inside an older application transaction](#a-wait-closed-inside-an-older-application-transaction)
+for this release: drain first.
+
 ### Tool input streaming and an opt-in live FinalAgent projection
 
 No migration. Two changes reach stream consumers (#649).

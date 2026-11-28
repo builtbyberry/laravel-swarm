@@ -158,7 +158,7 @@ function durableResumeOpenWaitHoldingReleaser(string $runId, string $wait, strin
 
 /**
  * Releases the wait through a store that stops after the wait-row UPDATE and before
- * syncRunWaitSummary() asks for the run row, until the resumer is observed blocked.
+ * accountClosedWaits() asks for the run row, until the resumer is observed blocked.
  */
 function durableResumeOpenWaitHookedReleaser(string $runId, string $wait, string $dir): Closure
 {
@@ -168,7 +168,7 @@ function durableResumeOpenWaitHookedReleaser(string $runId, string $wait, string
         $store = app(HookedSyncDurableRunStore::class);
         $contended = false;
         $locks = null;
-        $store->beforeSync = static function () use ($dir, $me, &$contended, &$locks): void {
+        $store->beforeAccount = static function () use ($dir, $me, &$contended, &$locks): void {
             LockBarrier::signal($dir, 'releaser-holds-wait');
             $contended = LockBarrier::awaitBlockedBy((int) LockBarrier::await($dir, 'resumer-id'), $me);
 

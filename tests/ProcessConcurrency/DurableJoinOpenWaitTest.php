@@ -41,6 +41,7 @@ use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\L
 use Illuminate\Concurrency\ConcurrencyManager;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Database\QueryException;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
@@ -1352,6 +1353,275 @@ test('a wait closed inside an application transaction whose snapshot predates an
         ->and($metadata['durable_wait_outcomes']['second']['status'] ?? null)->toBe('signalled');
 });
 
+test('the last of two waits closed inside an application transaction whose snapshot predates the other close releases the run and queues its step once (#656)', function (): void {
+    // G1: two open waits; the other worker accepts `first` after this transaction's
+    // snapshot, then this transaction accepts `second`. Under MySQL's REPEATABLE READ
+    // its scan still sees `first` open; the run must still be released.
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('two-signal-release-task')->runId;
+    $manager = app(DurableSwarmManager::class);
+    $manager->wait($runId, 'first');
+    $manager->wait($runId, 'second');
+    $before = DB::table('swarm_durable_outbox')->where('run_id', $runId)->where('dispatch_type', 'step')->pluck('id')->all();
+    $nextStep = (int) DB::table('swarm_durable_runs')->where('run_id', $runId)->value('next_step_index');
+    $dir = joinOpenWaitDbBarrierDir();
+
+    [$signaller, $other] = $this->app->make(ConcurrencyManager::class)->driver('process')->run([
+        joinOpenWaitDbStaleSnapshotSignaller($runId, 'second', $dir, ['from' => 'second-signal']),
+        joinOpenWaitDbSignalAfterSnapshot($runId, 'first', ['from' => 'first-signal'], $dir),
+    ]);
+
+    expect($other)->toBe(['outcome' => 'accepted'], json_encode($other))
+        ->and($signaller['accepted'] ?? null)->toBeTrue(json_encode($signaller))
+        ->and($signaller['before_commit'] ?? null)->toBe(['status' => 'pending', 'step_rows' => count($before) + 1], json_encode($signaller));
+
+    // A fresh view: both waits closed, the run released, exactly one new step intent
+    // for the run's next step.
+    $new = DB::table('swarm_durable_outbox')->where('run_id', $runId)->where('dispatch_type', 'step')->whereNotIn('id', $before)->get();
+
+    expect(DB::table('swarm_durable_waits')->where('run_id', $runId)->orderBy('id')->pluck('status')->all())->toBe(['signalled', 'signalled'])
+        ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('status'))->toBe('pending')
+        ->and($new)->toHaveCount(1)
+        ->and(json_decode((string) $new->first()->payload, true)['step_index'] ?? null)->toBe($nextStep);
+});
+
+/**
+ * #656: an application transaction under the engine's stale-snapshot isolation (MySQL
+ * REPEATABLE READ, set explicitly; Postgres READ COMMITTED) that takes its snapshot with
+ * `gate` and `hold` open, waits for the other worker, closes the newer `gate` as a child
+ * outcome, then signals `hold`.
+ */
+function openWaitCountDbSameNameCloser(string $runId, string $dir): Closure
+{
+    return static function () use ($runId, $dir): array {
+        JoinOpenWaitWorker::boot();
+        $mysql = DB::connection()->getDriverName() === 'mysql';
+
+        if ($mysql) {
+            DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        }
+
+        DB::beginTransaction();
+
+        if (! $mysql) {
+            DB::statement('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+        }
+
+        $openInSnapshot = DB::table('swarm_durable_waits')->where('run_id', $runId)->where('status', 'waiting')->count();
+        LockBarrier::signal($dir, 'snapshot-taken');
+        LockBarrier::await($dir, 'other-done');
+
+        try {
+            $closed = app(DurableRunStore::class)->releaseWaitWithOutcome($runId, 'gate', 'child_completed', ['status' => 'completed', 'timed_out' => false]);
+            $accepted = app(DurableSwarmManager::class)->signal($runId, 'hold')->accepted;
+            DB::commit();
+        } catch (Throwable $e) {
+            try {
+                DB::rollBack();
+            } catch (Throwable) {
+            }
+
+            return ['outcome' => 'aborted', 'failure' => LockBarrier::failure($e)];
+        }
+
+        return ['open_in_snapshot' => $openInSnapshot, 'closed' => $closed, 'accepted' => $accepted];
+    };
+}
+
+/**
+ * Once the other transaction has its snapshot: signal the first `gate`, open a new wait
+ * with the same name (the two are never open together), leave `hold` open, commit.
+ */
+function openWaitCountDbReuseName(string $runId, string $dir): Closure
+{
+    return static function () use ($runId, $dir): array {
+        JoinOpenWaitWorker::boot();
+        LockBarrier::await($dir, 'snapshot-taken');
+
+        try {
+            $accepted = app(DurableSwarmManager::class)->signal($runId, 'gate')->accepted;
+            app(DurableRunStore::class)->createWait($runId, 'gate');
+
+            return ['outcome' => $accepted ? 'reused' : 'refused'];
+        } catch (Throwable $e) {
+            return ['outcome' => 'aborted', 'failure' => LockBarrier::failure($e)];
+        } finally {
+            LockBarrier::signal($dir, 'other-done');
+        }
+    };
+}
+
+test('a wait name reused after its first wait closed does not stop the last close releasing the run behind an older snapshot (#656)', function (): void {
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('same-name-release-task')->runId;
+    $store = app(DurableRunStore::class);
+    $store->createWait($runId, 'gate');
+    $store->createWait($runId, 'hold');
+    $before = DB::table('swarm_durable_outbox')->where('run_id', $runId)->where('dispatch_type', 'step')->pluck('id')->all();
+    $nextStep = (int) DB::table('swarm_durable_runs')->where('run_id', $runId)->value('next_step_index');
+    $dir = joinOpenWaitDbBarrierDir();
+
+    [$closer, $other] = $this->app->make(ConcurrencyManager::class)->driver('process')->run([
+        openWaitCountDbSameNameCloser($runId, $dir),
+        openWaitCountDbReuseName($runId, $dir),
+    ]);
+
+    expect($other)->toBe(['outcome' => 'reused'], json_encode($other))
+        ->and($closer)->toBe(['open_in_snapshot' => 2, 'closed' => true, 'accepted' => true], json_encode($closer));
+
+    $new = DB::table('swarm_durable_outbox')->where('run_id', $runId)->where('dispatch_type', 'step')->whereNotIn('id', $before)->get();
+
+    expect(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('status', 'waiting')->count())->toBe(0)
+        ->and((int) DB::table('swarm_durable_runs')->where('run_id', $runId)->value('open_wait_count'))->toBe(0)
+        ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('status'))->toBe('pending')
+        ->and($new)->toHaveCount(1)
+        ->and(json_decode((string) $new->first()->payload, true)['step_index'] ?? null)->toBe($nextStep);
+});
+
+/**
+ * Accepts `first` inside an outer transaction and holds it uncommitted until the other
+ * worker is seen blocked behind it, then rolls back.
+ */
+function openWaitCountDbHoldingRollback(string $runId, string $dir): Closure
+{
+    return static function () use ($runId, $dir): array {
+        JoinOpenWaitWorker::boot();
+        $me = LockBarrier::connectionId();
+        DB::beginTransaction();
+
+        try {
+            $accepted = app(DurableSwarmManager::class)->signal($runId, 'first')->accepted;
+            LockBarrier::signal($dir, 'holder-closed');
+            $blocked = LockBarrier::awaitBlockedBy((int) LockBarrier::await($dir, 'other-id'), $me);
+        } finally {
+            DB::rollBack();
+        }
+
+        return ['accepted' => $accepted, 'blocked' => $blocked];
+    };
+}
+
+function openWaitCountDbSignalBehindHolder(string $runId, string $dir): Closure
+{
+    return static function () use ($runId, $dir): array {
+        JoinOpenWaitWorker::boot();
+        LockBarrier::await($dir, 'holder-closed');
+        LockBarrier::signal($dir, 'other-id', (string) LockBarrier::connectionId());
+
+        try {
+            return ['outcome' => app(DurableSwarmManager::class)->signal($runId, 'second')->accepted ? 'accepted' : 'refused'];
+        } catch (Throwable $e) {
+            return ['outcome' => 'aborted', 'failure' => LockBarrier::failure($e)];
+        }
+    };
+}
+
+test('a close that rolls back while another close waits behind it leaves its wait open and counted (#656)', function (): void {
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('rollback-count-task')->runId;
+    $manager = app(DurableSwarmManager::class);
+    $manager->wait($runId, 'first');
+    $manager->wait($runId, 'second');
+    $before = joinOpenWaitDbStepRows($runId);
+    $dir = joinOpenWaitDbBarrierDir();
+
+    [$holder, $other] = $this->app->make(ConcurrencyManager::class)->driver('process')->run([
+        openWaitCountDbHoldingRollback($runId, $dir),
+        openWaitCountDbSignalBehindHolder($runId, $dir),
+    ]);
+
+    expect($holder)->toBe(['accepted' => true, 'blocked' => true], json_encode($holder))
+        ->and($other)->toBe(['outcome' => 'accepted'], json_encode($other))
+        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->orderBy('id')->pluck('status')->all())->toBe(['waiting', 'signalled'])
+        ->and((int) DB::table('swarm_durable_runs')->where('run_id', $runId)->value('open_wait_count'))->toBe(1)
+        ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('status'))->toBe('waiting')
+        ->and(joinOpenWaitDbStepRows($runId))->toBe($before);
+});
+
+test('an outcome the wait column may still read as waiting stops counting the run and keeps today\'s decision (#656)', function (string $case): void {
+    $mysql = DB::connection()->getDriverName() === 'mysql';
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('outcome-collation-task')->runId;
+    app(DurableRunStore::class)->createWait($runId, 'only');
+    $before = joinOpenWaitDbStepRows($runId);
+    $status = match ($case) {
+        'waiting' => 'waiting',
+        'upper case' => 'WAITING',
+        'truncated' => 'waiting'.str_repeat(' ', 248).'X',
+    };
+    $restore = null;
+
+    if ($mysql && $case === 'upper case') {
+        // The connection compares case-sensitively; the shipped column does not.
+        $restore = DB::selectOne('select @@session.collation_connection as c')->c;
+        DB::statement('SET collation_connection = utf8mb4_bin');
+    }
+
+    if ($mysql && $case === 'truncated') {
+        $restore = DB::selectOne('select @@session.sql_mode as m')->m;
+        DB::statement("SET SESSION sql_mode = ''");
+    }
+
+    try {
+        if (! $mysql && $case === 'truncated') {
+            // Postgres refuses the over-long value; the count is untouched with the wait.
+            expect(fn () => app(DurableRunStore::class)->releaseWaitWithOutcome($runId, 'only', $status, ['status' => 'custom']))->toThrow(QueryException::class);
+            expect((int) DB::table('swarm_durable_runs')->where('run_id', $runId)->value('open_wait_count'))->toBe(1);
+
+            return;
+        }
+
+        expect(app(DurableRunStore::class)->releaseWaitWithOutcome($runId, 'only', $status, ['status' => 'custom']))->toBeTrue();
+    } finally {
+        if ($mysql && $case === 'upper case' && $restore !== null) {
+            DB::statement('SET collation_connection = '.$restore);
+        }
+        if ($mysql && $case === 'truncated' && $restore !== null) {
+            DB::statement('SET SESSION sql_mode = ?', [$restore]);
+        }
+    }
+
+    $stillOpen = DB::table('swarm_durable_waits')->where('run_id', $runId)->where('status', 'waiting')->count();
+
+    expect(DB::table('swarm_durable_runs')->where('run_id', $runId)->whereNull('open_wait_count')->exists())->toBeTrue()
+        ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('status'))->toBe($stillOpen > 0 ? 'waiting' : 'pending')
+        ->and(joinOpenWaitDbStepRows($runId))->toBe($before);
+
+    if ($case === 'waiting' || ($mysql && $case === 'upper case')) {
+        expect($stillOpen)->toBe(1);
+    }
+})->with(['waiting', 'upper case', 'truncated']);
+
+test('the open-wait count migration counts populated runs, and a retry recounts them (#656)', function (): void {
+    $migration = require dirname(__DIR__, 2).'/database/migrations/2026_11_27_000001_add_open_wait_count_to_swarm_durable_runs.php';
+    $store = app(DurableRunStore::class);
+    $none = FakeSequentialSwarm::make()->dispatchDurable('count-migration-none')->runId;
+    $one = FakeSequentialSwarm::make()->dispatchDurable('count-migration-one')->runId;
+    $several = FakeSequentialSwarm::make()->dispatchDurable('count-migration-several')->runId;
+    $store->createWait($one, 'a');
+    foreach (['a', 'b', 'c'] as $wait) {
+        $store->createWait($several, $wait);
+    }
+    app(DurableSwarmManager::class)->signal($several, 'a');
+    DB::table('swarm_durable_waits')->where('run_id', $several)->where('name', 'b')->update(['creation_generation' => null]);
+    $counts = fn (): array => array_map(
+        fn (string $id): ?int => ($c = DB::table('swarm_durable_runs')->where('run_id', $id)->value('open_wait_count')) === null ? null : (int) $c,
+        [$none, $one, $several],
+    );
+
+    try {
+        $migration->down();
+        expect(Schema::hasColumn('swarm_durable_runs', 'open_wait_count'))->toBeFalse();
+        $migration->up();
+        expect($counts())->toBe([0, 1, 2]);
+
+        DB::table('swarm_durable_runs')->whereIn('run_id', [$none, $one, $several])->update(['open_wait_count' => null]);
+        DB::table('swarm_durable_runs')->where('run_id', $several)->update(['open_wait_count' => 9]);
+        $migration->up();
+        expect($counts())->toBe([0, 1, 2]);
+    } finally {
+        if (! Schema::hasColumn('swarm_durable_runs', 'open_wait_count')) {
+            $migration->up();
+        }
+    }
+});
+
 test('a wait timing out in recovery inside an application transaction whose snapshot predates a context write keeps that write (#636)', function (): void {
     $runId = FakeSequentialSwarm::make()->dispatchDurable('timeout-stale-context-task')->runId;
     app(DurableSwarmManager::class)->wait($runId, 'timed_wait', 'Timed wait', 60);
@@ -2016,7 +2286,7 @@ function joinCreateThreeWayCloser(string $runId, string $dir): Closure
         $store = JoinOpenWaitWorker::bootHooked();
         LockBarrier::signal($dir, 'closer-id', (string) LockBarrier::connectionId());
         LockBarrier::await($dir, 'closer-start');
-        $store->beforeSync = static function () use ($dir): void {
+        $store->beforeAccount = static function () use ($dir): void {
             LockBarrier::signal($dir, 'closer-holds-wait');
         };
         try {

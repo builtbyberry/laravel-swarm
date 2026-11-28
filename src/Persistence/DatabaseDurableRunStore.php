@@ -93,9 +93,12 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         $failure = $payload['failure'] ?? null;
         $retryPolicy = $payload['retry_policy'] ?? null;
 
-        unset($payload['route_plan'], $payload['node_states'], $payload['failure'], $payload['retry_policy'], $payload['wait_generation']);
+        unset($payload['route_plan'], $payload['node_states'], $payload['failure'], $payload['retry_policy'], $payload['wait_generation'], $payload['open_wait_count']);
 
         $this->table()->insert(array_merge($payload, [
+            // A new run has no waits: every wait the store creates or closes from here on
+            // keeps this count (see syncRunWaitSummary()).
+            'open_wait_count' => 0,
             'created_at' => $timestamp,
             'updated_at' => $timestamp,
         ]));
@@ -241,6 +244,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             'waiting_since',
             'wait_timeout_at',
             'wait_generation',
+            'open_wait_count',
             'last_progress_at',
             'retry_attempt',
             'next_retry_at',
@@ -2144,6 +2148,9 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 // run is free. Inserted before the run lock, that check's shared lock on the
                 // run row lets two acceptances on one run deadlock asking for its write lock.
                 $this->lockRunRow($runId);
+                // The wait closed above leaves the run's open-wait count, under the lock just
+                // taken; the savepoint undoes both if the signal is not accepted.
+                $this->decrementOpenWaitCount($runId, 1);
 
                 $signal = $this->recordSignal($runId, $name, $payload, $idempotencyKey);
 
@@ -2220,7 +2227,8 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             // SQLite cannot silently promote an overflowing integer to a float.
             if ($this->table()->where('run_id', $runId)
                 ->where('wait_generation', '<', '9223372036854775807')
-                ->increment('wait_generation') !== 1) {
+                // The open-wait count moves with it, in the same statement (NULL stays NULL).
+                ->increment('wait_generation', 1, ['open_wait_count' => $this->connection->raw('open_wait_count + 1')]) !== 1) {
                 throw new SwarmException("Cannot create wait [{$name}] for durable run [{$runId}]: its wait creation generation could not advance.");
             }
 
@@ -2252,11 +2260,22 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         $timestamp = Carbon::now('UTC');
 
         return $this->connection->transaction(function () use ($runId, $name, $signalId, $timestamp): bool {
-            if ($this->closeWaitAsSignalled($runId, $name, $signalId, $timestamp) !== 1) {
+            $closed = $this->closeWaitAsSignalled($runId, $name, $signalId, $timestamp);
+
+            if ($closed === 0) {
+                return false;
+            }
+
+            if ($closed !== 1) {
+                // Several open waits of this name were closed and commit as they are; the
+                // run's count still has to lose them.
+                $this->accountClosedWaits($runId, $closed);
+
                 return false;
             }
 
             $this->consumeSignal($signalId, $timestamp);
+            $this->accountClosedWaits($runId, 1);
             $this->syncRunWaitSummary($runId, $timestamp);
 
             return true;
@@ -2317,6 +2336,17 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                     'finished_at' => $timestamp,
                     'updated_at' => $timestamp,
                 ]);
+
+            if ($updated === 0) {
+                return false;
+            }
+
+            // A child's outcome (`child_<status>`, the package's own caller) always moves
+            // the wait out of `waiting`: no value starting `child_` compares equal to
+            // `waiting`, even truncated. Any other status may leave the wait open, so the
+            // run's count can no longer be trusted and that run returns to deciding from
+            // its wait rows alone.
+            $this->accountClosedWaits($runId, $updated, str_starts_with($status, 'child_'));
 
             if ($updated !== 1) {
                 return false;
@@ -2417,6 +2447,12 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                     'finished_at' => $timestamp,
                     'updated_at' => $timestamp,
                 ]);
+
+            if ($updated === 0) {
+                return false;
+            }
+
+            $this->accountClosedWaits($runId, $updated);
 
             if ($updated !== 1) {
                 return false;
@@ -2890,9 +2926,43 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         /** @var object|null $run */
         $run = ($this->connection->getDriverName() === 'pgsql'
             ? $runQuery->lock('for no key update')
-            : $runQuery->lockForUpdate())->first(['status', 'current_node_id', 'current_step_index', 'next_step_index', 'route_cursor', 'wait_generation']);
+            : $runQuery->lockForUpdate())->first(['status', 'current_node_id', 'current_step_index', 'next_step_index', 'route_cursor', 'wait_generation', 'open_wait_count']);
 
         return $run;
+    }
+
+    /**
+     * Take the run row, then remove the waits this transaction just closed from the run's
+     * open-wait count. Called after the closer's own wait UPDATE (wait row, then run row:
+     * the lock order every closer keeps) and before syncRunWaitSummary(), which reads the
+     * count from the locked row. $moved is false when the close may have left its waits
+     * open: the run's count is then set to NULL and the run is decided from its wait rows,
+     * as before the count existed.
+     */
+    protected function accountClosedWaits(string $runId, int $closed, bool $moved = true): void
+    {
+        $this->lockRunRow($runId);
+
+        if ($moved) {
+            $this->decrementOpenWaitCount($runId, $closed);
+
+            return;
+        }
+
+        $this->table()->where('run_id', $runId)->update(['open_wait_count' => null]);
+    }
+
+    /**
+     * Subtract $closed from the run's open-wait count. The caller holds the run row. A
+     * count that would go below zero is not trusted any more and becomes NULL.
+     */
+    protected function decrementOpenWaitCount(string $runId, int $closed): void
+    {
+        $counted = $this->table()->where('run_id', $runId)->whereNotNull('open_wait_count');
+
+        if ((clone $counted)->where('open_wait_count', '>=', $closed)->decrement('open_wait_count', $closed) === 0) {
+            $counted->update(['open_wait_count' => null]);
+        }
     }
 
     protected function syncRunWaitSummary(string $runId, Carbon $timestamp): void
@@ -2912,12 +2982,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         // committed since: lockedRunRowIsAtFanOut() decides from the locked row for it.
         $run = $this->lockRunRow($runId);
 
-        /** @var object|null $latestOpenWait */
-        $latestOpenWait = $this->waitTable()
-            ->where('run_id', $runId)
-            ->where('status', 'waiting')
-            ->orderByDesc('id')
-            ->first();
+        $latestOpenWait = $this->latestOpenWait($runId);
 
         if ($latestOpenWait === null) {
             // The scan found no open wait, but it reads this transaction's snapshot: an
@@ -2936,48 +3001,21 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 throw new DurableWaitSetChangedException("Durable run [{$runId}] was not moved: this transaction sees {$visible} of the {$run->wait_generation} waits created on it, so a wait created since it first read may still be open. Retry from a fresh transaction.");
             }
 
-            if (($run->status ?? null) === 'paused') {
-                // A paused run stays paused when its last wait closes (a signal accepted
-                // or a child finished during the pause): resume() moves it. The summary of
-                // the closed wait is cleared so the run no longer describes it.
-                $this->table()
-                    ->where('run_id', $runId)
-                    ->where('status', 'paused')
-                    ->whereNull('finished_at')
-                    ->update([
-                        'wait_reason' => null,
-                        'waiting_since' => null,
-                        'wait_timeout_at' => null,
-                        'updated_at' => $timestamp,
-                    ]);
+            $this->releaseAfterLastWaitClosed($runId, $run, $timestamp);
 
-                return;
-            }
+            return;
+        }
 
-            // A run at a branch boundary stays waiting when its last wait closes: it is
-            // still waiting on its branches, and its join is released through
-            // releaseWaitingRunForJoin() — by the last branch to finish, or by the closer
-            // once it has committed — never by the wait closing on its own. This is the
-            // row shape waitForBranches() leaves: it never writes the wait columns. A
-            // fan-out not yet committed is not seen here; the run goes pending and the
-            // fan-out's own commit sets it back to waiting at its new node.
-            if (($run->status ?? null) !== 'waiting') {
-                return;
-            }
-
-            $atBranchBoundary = $this->lockedRunIsAtBranchBoundary($runId, $run);
-
-            $this->table()
-                ->where('run_id', $runId)
-                ->where('status', 'waiting')
-                ->whereNull('finished_at')
-                ->update([
-                    'status' => $atBranchBoundary ? 'waiting' : 'pending',
-                    'wait_reason' => null,
-                    'waiting_since' => null,
-                    'wait_timeout_at' => null,
-                    'updated_at' => $timestamp,
-                ]);
+        // The scan reads this transaction's snapshot, so it can still show a wait that a
+        // transaction committed since has closed: under MySQL's REPEATABLE READ an
+        // application transaction that read before it closed its own wait keeps that older
+        // view (#656). The run's open-wait count is read from the locked run row, which is
+        // current: createWait() adds to it and every closer subtracts what it closed, each
+        // under this lock. A count of zero means every wait the scan shows open is a stale
+        // view of a closed one, so the run moves on exactly as when the scan is empty. A
+        // NULL count (not counted) leaves the decision to the scan.
+        if (($run->open_wait_count ?? null) !== null && (int) $run->open_wait_count === 0) {
+            $this->releaseAfterLastWaitClosed($runId, $run, $timestamp);
 
             return;
         }
@@ -3000,6 +3038,74 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 'wait_reason' => $latestOpenWait->reason ?? null,
                 'waiting_since' => $latestOpenWait->created_at,
                 'wait_timeout_at' => $nextTimedWait->timeout_at ?? null,
+                'updated_at' => $timestamp,
+            ]);
+    }
+
+    /**
+     * The run's most recent open wait, by an ordinary read in the caller's transaction:
+     * the scan syncRunWaitSummary() decides from and describes the run with.
+     */
+    protected function latestOpenWait(string $runId): ?object
+    {
+        /** @var object|null $wait */
+        $wait = $this->waitTable()
+            ->where('run_id', $runId)
+            ->where('status', 'waiting')
+            ->orderByDesc('id')
+            ->first();
+
+        return $wait;
+    }
+
+    /**
+     * The run's last open wait has closed (its fence, where it applies, already passed):
+     * a paused run keeps its pause with the wait summary cleared, a run at a branch
+     * boundary stays waiting for its join, and a waiting run goes pending. The caller
+     * holds the run row.
+     */
+    private function releaseAfterLastWaitClosed(string $runId, object $run, Carbon $timestamp): void
+    {
+        if (($run->status ?? null) === 'paused') {
+            // A paused run stays paused when its last wait closes (a signal accepted
+            // or a child finished during the pause): resume() moves it. The summary of
+            // the closed wait is cleared so the run no longer describes it.
+            $this->table()
+                ->where('run_id', $runId)
+                ->where('status', 'paused')
+                ->whereNull('finished_at')
+                ->update([
+                    'wait_reason' => null,
+                    'waiting_since' => null,
+                    'wait_timeout_at' => null,
+                    'updated_at' => $timestamp,
+                ]);
+
+            return;
+        }
+
+        // A run at a branch boundary stays waiting when its last wait closes: it is
+        // still waiting on its branches, and its join is released through
+        // releaseWaitingRunForJoin() — by the last branch to finish, or by the closer
+        // once it has committed — never by the wait closing on its own. This is the
+        // row shape waitForBranches() leaves: it never writes the wait columns. A
+        // fan-out not yet committed is not seen here; the run goes pending and the
+        // fan-out's own commit sets it back to waiting at its new node.
+        if (($run->status ?? null) !== 'waiting') {
+            return;
+        }
+
+        $atBranchBoundary = $this->lockedRunIsAtBranchBoundary($runId, $run);
+
+        $this->table()
+            ->where('run_id', $runId)
+            ->where('status', 'waiting')
+            ->whereNull('finished_at')
+            ->update([
+                'status' => $atBranchBoundary ? 'waiting' : 'pending',
+                'wait_reason' => null,
+                'waiting_since' => null,
+                'wait_timeout_at' => null,
                 'updated_at' => $timestamp,
             ]);
     }

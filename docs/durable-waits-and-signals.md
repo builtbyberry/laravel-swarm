@@ -321,6 +321,12 @@ refuse. Signals sent outside a transaction, including the webhook route,
 affected. A timed-out wait or a finished child whose close is refused the same
 way stays open, and the next `swarm:recover` sweep retries it.
 
+When your signal closes the run's last open wait, the run continues even if your
+transaction's older view still shows another wait open that a different process has
+closed since. Each run counts its open waits on its own row, under the run lock, and
+the store decides from that count, not from your transaction's view. The run is
+released and its next step is queued once (#656).
+
 An accepted signal is written into the run's context from the latest committed
 context, not from your transaction's older view: the closer reads it with a
 locking read once it holds the run. Context a fan-out or another signal committed

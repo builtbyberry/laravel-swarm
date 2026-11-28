@@ -12,6 +12,8 @@ use Illuminate\Support\Carbon;
  * Hooks around the owning {@see DatabaseDurableRunStore} methods:
  *
  * - beforeSync / afterSync: immediately before / after parent::syncRunWaitSummary;
+ * - beforeAccount: immediately before parent::accountClosedWaits, after a non-atomic
+ *   closer's wait-row UPDATE and before its first run lock;
  * - beforeRunLock: once, immediately before the first parent::lockRunRow call after it
  *   is set, then cleared;
  * - afterRunLock: after parent::lockRunRow returns;
@@ -23,6 +25,8 @@ final class HookedJoinDurableRunStore extends DatabaseDurableRunStore
     public ?Closure $beforeSync = null;
 
     public ?Closure $afterSync = null;
+
+    public ?Closure $beforeAccount = null;
 
     public ?Closure $afterJoinCheck = null;
 
@@ -48,6 +52,15 @@ final class HookedJoinDurableRunStore extends DatabaseDurableRunStore
         }
 
         return $run;
+    }
+
+    protected function accountClosedWaits(string $runId, int $closed, bool $moved = true): void
+    {
+        if ($this->beforeAccount !== null) {
+            ($this->beforeAccount)($runId);
+        }
+
+        parent::accountClosedWaits($runId, $closed, $moved);
     }
 
     protected function syncRunWaitSummary(string $runId, Carbon $timestamp): void
