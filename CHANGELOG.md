@@ -295,6 +295,25 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **Closing a run's last open wait always continues the run, even from an older
+  MySQL snapshot (#656).** With two open waits, a signal, wait timeout or child
+  outcome closing the second one inside an application transaction that had
+  already read still saw the first one open in its older `REPEATABLE READ`
+  snapshot, after another process had closed it. The run was left `waiting` with
+  no open wait and its next step was never queued. Each durable run now keeps
+  `open_wait_count` on its row, changed only under the run lock: creating a wait
+  adds one and each close removes what it closed. When the count reaches zero the
+  run is released and its next step queued once, whatever the closer's snapshot
+  shows. A paused run stays paused and a run at a branch boundary stays waiting
+  for its join, as before. A wait created during the close still keeps the run
+  waiting, and #635's refusal of a close that cannot see every created wait is
+  unchanged. The bug only appeared on MySQL, but the new migration and its drained cutover are
+  required on every database; see UPGRADING.md. The counter also lets a closer
+  inside an older MySQL snapshot see a run that a step checkpoint moved to
+  `pending` past an open wait, and queue that step a second time (the step itself
+  runs once: the extra job finds no lease). That case is fixed by #658 in this
+  release.
+
 - **Dispatching a durable child no longer erases parent context committed
   just before it (#650).** Recording a child's dispatch intent merges the child
   into the parent run's context and writes the row back. It read that context

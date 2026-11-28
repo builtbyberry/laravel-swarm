@@ -256,6 +256,86 @@ their transactions finish, run the migration, run
 (use your configured table name), and only then start the new version. Do not
 run that reset once the new version has created any wait.
 
+### The last wait close always continues the run (#656)
+
+A new migration, `2026_11_27_000001_add_open_wait_count_to_swarm_durable_runs`, adds a
+nullable `open_wait_count` column to `swarm_durable_runs` (the table named by
+`swarm.tables.durable`). It counts the open waits in `swarm_durable_waits` (the table
+named by `swarm.tables.durable_waits`) for every run that has not finished. Finished runs
+are left `NULL`. Until the migration has run, the database store's readiness check fails
+with `Database-backed durable swarms require runtime columns on [swarm_durable_runs] for
+lease ownership and recovery. Run php artisan migrate before starting workers.` The bug
+only appeared on MySQL, but the column and the rollout below apply to every database.
+
+**Rollout: a drained cutover is required.** Stop every process that creates or closes
+waits (web, console, queue workers, `swarm:recover`, application processes) and let
+their transactions finish. Run the migration, then start only the new version. Do not
+run old and new versions side by side: a wait an older process creates after the
+backfill is not counted, and a newer close can then release the run past it, a failure
+the previous version does not have. The migration can be re-run: it always recounts the
+unfinished runs, so a retry after a failed backfill completes it.
+
+**Recounting.** If an older process did run against the new column (a missed worker, or
+a downgrade that left the column in place), drain again and recount before starting the
+new version (adjust the table names to your configuration):
+
+```sql
+UPDATE swarm_durable_runs
+SET open_wait_count = (
+        SELECT COUNT(*) FROM swarm_durable_waits
+        WHERE swarm_durable_waits.run_id = swarm_durable_runs.run_id
+          AND swarm_durable_waits.status = 'waiting'
+    )
+WHERE finished_at IS NULL;
+```
+
+**Rolling back.** Roll this migration back *before* you downgrade the package: once the
+package is downgraded its file is gone and it cannot be rolled back. Find its batch with
+`SELECT batch FROM migrations WHERE migration =
+'2026_11_27_000001_add_open_wait_count_to_swarm_durable_runs'`, then run both options
+together, so only this migration is rolled back:
+`php artisan migrate:rollback --batch=<that batch> --path=vendor/builtbyberry/laravel-swarm/database/migrations/2026_11_27_000001_add_open_wait_count_to_swarm_durable_runs.php`
+(use the path of your published copy if you published the package's migrations). Check
+that `open_wait_count` is gone from the runs table before you downgrade. `--batch` alone
+would also roll back any other migration recorded in that batch, and `--path` alone may
+pick a later batch that does not contain this migration. If the column was left in
+place, run the recount above during the drained re-upgrade, after `php artisan migrate`.
+
+**Runs an earlier version already left stranded.** A run hit by the bug before this
+upgrade is `waiting` with no open wait and no branch at its node, and no closer will touch
+it again. The upgrade does not release it. To list them:
+
+```sql
+SELECT runs.run_id, runs.current_node_id, runs.updated_at
+FROM swarm_durable_runs AS runs
+WHERE runs.status = 'waiting'
+  AND runs.finished_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM swarm_durable_waits AS waits
+                  WHERE waits.run_id = runs.run_id AND waits.status = 'waiting')
+  AND NOT EXISTS (SELECT 1 FROM swarm_durable_branches AS branches
+                  WHERE branches.run_id = runs.run_id
+                    AND branches.parent_node_id = runs.current_node_id);
+```
+
+Decide for each one whether to cancel it (`swarm:cancel`) or start it again from your
+application. The package has no supported command yet that releases such a run.
+
+**Custom stores and callers.** A store that overrides `createWait()` or a wait closer
+without calling the parent keeps `open_wait_count` itself: add one under the run lock
+when a wait is created, subtract the waits a close moved out of `waiting`. It can also
+set the run's count to `NULL`. A run with a `NULL` count is decided from its wait rows
+alone, as before this release, including on the close that sets it. Calling
+`releaseWaitWithOutcome()` with a status that does not start with `child_` sets that
+run's count to `NULL` whenever its update reports at least one row, because such a status
+may leave the wait open. The method still
+returns the same affected-row result as before. The run-row write the count makes
+(`NULL` or a decrement) means later ordinary reads in the same transaction see the
+current run row, for example `cancelled` instead of a stale `waiting`.
+
+This rollout replaces the "run the migration, then replace" order in
+[A wait closed inside an older application transaction](#a-wait-closed-inside-an-older-application-transaction)
+for this release: drain first.
+
 ### Tool input streaming and an opt-in live FinalAgent projection
 
 No migration. Two changes reach stream consumers (#649).
