@@ -9,10 +9,13 @@ use Illuminate\Support\Facades\Schema;
 /**
  * Each durable run counts its open waits, under its own row lock, so the close of its
  * last wait releases it even when the closer's snapshot still shows an older wait open
- * (#656). Existing runs are counted from their wait rows. Run this migration with every
- * worker, web and console process that creates or closes waits stopped, and start only
- * the new version afterwards: a wait an older process creates after this backfill is not
- * counted. NULL means "not counted": that run keeps the earlier summary decision.
+ * (#656).
+ *
+ * Unfinished runs are counted from their wait rows. Finished runs are left NULL ("not
+ * counted"), which keeps the earlier decision and costs nothing for a run that is over.
+ * Run this migration with every process that creates or closes waits stopped, and start
+ * only the new version afterwards: a wait an older process creates after this backfill is
+ * not counted.
  */
 return new class extends Migration
 {
@@ -31,10 +34,11 @@ return new class extends Migration
             });
         }
 
-        // Always backfill, so a retry after a failed backfill (MySQL commits the ADD
-        // COLUMN before this runs) completes it. One set-based statement over every run.
+        // Always recount, so a retry after a failed backfill (MySQL commits the ADD
+        // COLUMN before this runs) completes it. One set-based statement over the runs
+        // that are still going.
         $connection = Schema::getConnection();
-        $connection->table($runs)->update([
+        $connection->table($runs)->whereNull('finished_at')->update([
             'open_wait_count' => Schema::hasTable($waits)
                 ? $connection->table($waits)
                     ->selectRaw('count(*)')
@@ -59,7 +63,7 @@ return new class extends Migration
 
     private function runsTable(): string
     {
-        return (string) config('swarm.tables.durable_runs', 'swarm_durable_runs');
+        return (string) config('swarm.tables.durable', 'swarm_durable_runs');
     }
 
     private function waitsTable(): string

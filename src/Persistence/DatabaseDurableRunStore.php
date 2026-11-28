@@ -533,7 +533,8 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             // An open wait (a signal wait, or a child swarm's child:<id> wait) holds the run
             // at its join: releasing it would run the join past an unsignalled wait. The wait
             // rows are read before the run row is written — the order every wait release
-            // takes (wait UPDATE, then syncRunWaitSummary on the run) and the order resume()
+            // takes (wait UPDATE, then the run row: accountClosedWaits(), or acceptSignal()'s
+            // own run lock, then syncRunWaitSummary()) and the order resume()
             // takes — with a shared lock, so a release of the same wait in flight is waited
             // for and then read as closed. Every open row is read and locked, not just the
             // first.
@@ -2967,7 +2968,9 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
     protected function syncRunWaitSummary(string $runId, Carbon $timestamp): void
     {
-        // Closers have written their wait row before locking the run; createWait
+        // Closers have written their wait row before locking the run, and have already
+        // taken the run row once to account for it (accountClosedWaits(), or acceptSignal()'s
+        // own lock): the lock here is taken again on a row the closer holds. createWait
         // already holds the run before inserting. A fan-out (waitForBranches) takes the run row as its
         // first statement and holds it until it commits, so this waits for one in flight,
         // and the locked row read here is current on every engine.
@@ -3064,7 +3067,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
      * boundary stays waiting for its join, and a waiting run goes pending. The caller
      * holds the run row.
      */
-    private function releaseAfterLastWaitClosed(string $runId, object $run, Carbon $timestamp): void
+    private function releaseAfterLastWaitClosed(string $runId, ?object $run, Carbon $timestamp): void
     {
         if (($run->status ?? null) === 'paused') {
             // A paused run stays paused when its last wait closes (a signal accepted

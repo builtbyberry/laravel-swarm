@@ -8,10 +8,16 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableBranch;
+use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableSignalHandler;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\OpenWaitCount\StaleScanDurableRunStore;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeParallelSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
@@ -300,12 +306,16 @@ test('a count that would go below zero is no longer trusted', function (): void 
 test('a hidden creation is still refused on a counted run whose scan is empty', function (): void {
     // #635's fence is unchanged: the count is not consulted when the scan finds nothing.
     $runId = openWaitCountRun(['approval']);
-    DB::table('swarm_durable_runs')->where('run_id', $runId)->increment('wait_generation');
+    // The hidden creation is counted, as the new version counts it.
+    DB::table('swarm_durable_runs')->where('run_id', $runId)->update([
+        'wait_generation' => DB::raw('wait_generation + 1'),
+        'open_wait_count' => DB::raw('open_wait_count + 1'),
+    ]);
 
     expect(fn () => openWaitCountStore()->releaseWaitWithOutcome($runId, 'approval', 'child_completed', ['status' => 'child_completed']))
         ->toThrow(SwarmException::class);
 
-    expect(openWaitCount($runId))->toBe(1)
+    expect(openWaitCount($runId))->toBe(2)
         ->and(openWaitCountReal($runId))->toBe(1)
         ->and(openWaitCountStatus($runId))->toBe('waiting');
 });
@@ -392,4 +402,113 @@ test('characterization (#658): a checkpoint landing between the signal\'s status
     expect(DB::table('swarm_durable_signals')->where('run_id', $runId)->value('status'))->toBe('consumed')
         ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->value('status'))->toBe('signalled')
         ->and(array_slice(openWaitCountIntents($runId), $before - 1))->toBe([1, 1]);
+});
+
+test('a wait created on a run that is not counted leaves it not counted', function (): void {
+    $runId = openWaitCountRun(['first']);
+    DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['open_wait_count' => null]);
+
+    app(DurableSwarmManager::class)->wait($runId, 'second');
+
+    expect(openWaitCount($runId))->toBeNull();
+});
+
+test('a duplicate key refused inside the acceptance savepoint leaves the reopened wait and its count', function (): void {
+    $runId = openWaitCountRun(['approval', 'other']);
+    $manager = app(DurableSwarmManager::class);
+    $manager->signal($runId, 'approval', ['ok' => true], 'key-1');
+    $manager->wait($runId, 'approval');
+
+    // The store's acceptance closes the reopened wait and subtracts it, then finds the
+    // key already recorded: the savepoint undoes both, and the outer transaction commits.
+    $result = DB::transaction(fn () => openWaitCountStore()->acceptSignal($runId, 'approval', ['ok' => true], 'key-1'));
+
+    expect($result['duplicate'] ?? null)->toBeTrue()
+        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'approval')->orderByDesc('id')->value('status'))->toBe('waiting')
+        ->and(openWaitCount($runId))->toBe(2)
+        ->and(openWaitCountReal($runId))->toBe(2);
+});
+
+test('the last close through each closer releases the run behind a stale scan', function (string $closer): void {
+    $runId = openWaitCountRun(['first', 'last'], timeoutSeconds: 60);
+    $store = openWaitCountStore();
+    app(DurableSwarmManager::class)->signal($runId, 'first');
+    $before = openWaitCountIntents($runId);
+    openWaitCountStaleScan($runId, 'first');
+
+    $closed = match ($closer) {
+        'recorded signal' => $store->releaseWaitWithSignal($runId, 'last', (int) $store->recordSignal($runId, 'last', ['ok' => true])['id']),
+        'child outcome' => $store->releaseWaitWithOutcome($runId, 'last', 'child_completed', ['status' => 'child_completed']),
+        'timeout' => (function () use ($runId, $store): bool {
+            DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'last')->update(['timeout_at' => Carbon::now('UTC')->subMinute()]);
+
+            return $store->releaseTimedOutWait($runId, 'last');
+        })(),
+    };
+
+    // The store moves the run; these closers' callers queue the step on `pending`.
+    expect($closed)->toBeTrue()
+        ->and(openWaitCountStatus($runId))->toBe('pending')
+        ->and(openWaitCount($runId))->toBe(0)
+        ->and(openWaitCountIntents($runId))->toBe($before);
+})->with(['recorded signal', 'child outcome', 'timeout']);
+
+test('a run at a branch boundary whose last wait closes behind a stale scan stays waiting for its join', function (): void {
+    FakeResearcher::fake(['research-out']);
+    FakeWriter::fake(['writer-out']);
+    FakeEditor::fake(['editor-out']);
+    $runId = FakeParallelSwarm::make()->dispatchDurable('boundary-count-task')->runId;
+    $manager = app(DurableSwarmManager::class);
+    (new AdvanceDurableSwarm($runId, 0))->handle($manager);
+    $manager->wait($runId, 'first');
+    $manager->wait($runId, 'second');
+    $manager->signal($runId, 'first');
+    $before = openWaitCountIntents($runId);
+    openWaitCountStaleScan($runId, 'first');
+
+    $manager->signal($runId, 'second');
+
+    // The count-zero branch cleared the wait summary; the stale-scan branch would have
+    // described the stale wait instead.
+    expect(openWaitCountStatus($runId))->toBe('waiting')
+        ->and(openWaitCount($runId))->toBe(0)
+        ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('waiting_since'))->toBeNull()
+        ->and(openWaitCountIntents($runId))->toBe($before);
+
+    openWaitCountStore()->staleScan = null;
+    foreach (openWaitCountStore()->branchesFor($runId, 'parallel') as $branch) {
+        (new AdvanceDurableBranch($runId, $branch['branch_id']))->handle($manager);
+    }
+
+    expect(openWaitCountStatus($runId))->toBe('pending')
+        ->and(count(openWaitCountIntents($runId)))->toBe(count($before) + 1);
+});
+
+test('the migration reads the configured runs table', function (): void {
+    $migration = require dirname(__DIR__, 2).'/database/migrations/2026_11_27_000001_add_open_wait_count_to_swarm_durable_runs.php';
+    $runId = openWaitCountRun(['a', 'b']);
+    $migration->down();
+    Schema::rename('swarm_durable_runs', 'custom_durable_runs');
+    config()->set('swarm.tables.durable', 'custom_durable_runs');
+
+    try {
+        $migration->up();
+
+        expect(Schema::hasColumn('custom_durable_runs', 'open_wait_count'))->toBeTrue()
+            ->and((int) DB::table('custom_durable_runs')->where('run_id', $runId)->value('open_wait_count'))->toBe(2);
+    } finally {
+        config()->set('swarm.tables.durable', 'swarm_durable_runs');
+        Schema::rename('custom_durable_runs', 'swarm_durable_runs');
+    }
+});
+
+test('the migration leaves finished runs not counted', function (): void {
+    $migration = require dirname(__DIR__, 2).'/database/migrations/2026_11_27_000001_add_open_wait_count_to_swarm_durable_runs.php';
+    $runId = openWaitCountRun(['a']);
+    DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['finished_at' => Carbon::now('UTC')]);
+
+    $migration->down();
+    $migration->up();
+
+    expect(openWaitCount($runId))->toBeNull();
 });

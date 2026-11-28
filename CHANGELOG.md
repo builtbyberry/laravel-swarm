@@ -307,12 +307,12 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   shows. A paused run stays paused and a run at a branch boundary stays waiting
   for its join, as before. A wait created during the close still keeps the run
   waiting, and #635's refusal of a close that cannot see every created wait is
-  unchanged. Postgres and SQLite were not affected. Requires the new migration
-  and a drained cutover; see UPGRADING.md. The counter also lets a closer inside
-  an older MySQL snapshot see a run that a step checkpoint moved to `pending`
-  past an open wait, and queue that step a second time (the step itself runs
-  once: the extra job finds no lease). That case is release finding
-  CHECKPOINT-PAST-OPEN-WAIT, fixed by #658 in this release.
+  unchanged. The bug only appeared on MySQL, but the new migration and its drained cutover are
+  required on every database; see UPGRADING.md. The counter also lets a closer
+  inside an older MySQL snapshot see a run that a step checkpoint moved to
+  `pending` past an open wait, and queue that step a second time (the step itself
+  runs once: the extra job finds no lease). That case is fixed by #658 in this
+  release.
 
 - **Dispatching a durable child no longer erases parent context committed
   just before it (#650).** Recording a child's dispatch intent merges the child
