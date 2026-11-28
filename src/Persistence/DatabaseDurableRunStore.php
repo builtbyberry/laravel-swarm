@@ -22,6 +22,7 @@ use BuiltByBerry\LaravelSwarm\Responses\CitationEvidenceLimits;
 use BuiltByBerry\LaravelSwarm\Responses\NativeStepResult;
 use BuiltByBerry\LaravelSwarm\Support\BranchWaitPayload;
 use BuiltByBerry\LaravelSwarm\Support\DatabaseTtl;
+use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use DateTimeInterface;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
@@ -400,6 +401,19 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         }
     }
 
+    /**
+     * Write the run row under the step's lease, changing only its updated_at, and so
+     * hold it for the caller's transaction: a lost lease throws
+     * LostDurableLeaseException. Call it inside a transaction that then reads and writes
+     * the run's context, so the run row is held before the context row (the wait
+     * closers' order) and, on SQLite, the transaction holds the write lock before it
+     * reads (#652).
+     */
+    public function lockOwnedRun(string $runId, string $executionToken): void
+    {
+        $this->guardedUpdate($runId, $executionToken, []);
+    }
+
     public function markRunning(string $runId, string $executionToken, int $currentStepIndex): void
     {
         $now = Carbon::now('UTC');
@@ -465,6 +479,18 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             $ttlSeconds = $payload->ttlSeconds;
             $timestamp = Carbon::now('UTC');
             $expiresAt = DatabaseTtl::expiresAt($ttlSeconds);
+
+            // The step's context was loaded before it ran: a signal, wait timeout or
+            // child outcome committed since is merged into the payload's context from a
+            // locking read of the row, under the run row locked above, so the fan-out
+            // does not write the older context over it (#652). The caller reads the
+            // merged closer keys back from $payload->context.
+            $current = $this->contextTable()->where('run_id', $runId)->lockForUpdate()->first(['metadata']);
+            $currentMetadata = $current !== null ? $this->decodeJson($current->metadata, []) : [];
+            if (is_array($currentMetadata)) {
+                DurableCloserOutcomes::mergeInto($payload->context, $currentMetadata);
+            }
+
             $contextPayload = $payload->context->toArray();
 
             $contextRow = $this->contextRowWithNativeInputReference([

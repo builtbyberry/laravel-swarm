@@ -295,6 +295,23 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **A durable step no longer erases a signal, wait timeout or child outcome that
+  closed a wait after the step loaded its context (#652).** A durable step loads
+  the run context before it runs and keeps that copy. When a wait closed in between
+  — a signal accepted, a wait timed out, or a child finished — the step wrote its
+  older copy back and erased the closer's entry from `durable_signals`,
+  `durable_wait_outcomes` or `durable_child_runs`. The next step then read `null`
+  from `signalPayload()` and `waitOutcome()`, and a declared `#[DurableWait]` whose
+  outcome had already arrived was opened a second time. This happened when the
+  close committed while the step's job was starting, or between the step saving its
+  history and its context. It also happened at a fan-out, and when the step failed or
+  was cancelled. A step now merges those three keys from the current context row
+  before each of those writes, under the run row it already holds (run, then
+  context, the order the closers take). The row's entry wins for the same wait or
+  child, and nothing else in the step's context is taken from the row. The step's
+  history publishes the merged context. No migration. Context already erased by
+  an earlier version is not restored.
+
 - **Closing a run's last open wait always continues the run, even from an older
   MySQL snapshot (#656).** With two open waits, a signal, wait timeout or child
   outcome closing the second one inside an application transaction that had

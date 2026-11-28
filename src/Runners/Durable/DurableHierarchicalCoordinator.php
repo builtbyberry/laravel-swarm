@@ -17,6 +17,7 @@ use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Runners\DurableHierarchicalStepResult;
 use BuiltByBerry\LaravelSwarm\Runners\HierarchicalRunner;
 use BuiltByBerry\LaravelSwarm\Support\BranchWaitPayload;
+use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use BuiltByBerry\LaravelSwarm\Support\SwarmExecutionState;
@@ -87,17 +88,24 @@ class DurableHierarchicalCoordinator
             // waitForBranches() first, and the history row after it: nothing the wait
             // closers write may be written before it in this transaction (the lock-order
             // rule on DurableRunStore::waitForBranches()).
+            $captured = $this->capture->activeContext($context);
             $this->durableRuns->waitForBranches($run['run_id'], new BranchWaitPayload(
                 executionToken: $token,
                 nextStepIndex: $nextStepIndex,
                 parentNodeId: (string) $result->waitingParentNodeId,
-                context: $this->capture->activeContext($context),
+                context: $captured,
                 ttlSeconds: $this->runs->ttlSeconds(),
                 routeCursor: $result->routeCursor,
                 routePlan: $result->routePlan,
                 totalSteps: $result->totalSteps,
                 branches: $branches,
             ));
+            // waitForBranches() merged what a wait closer committed into the captured
+            // context; a capture that returned a separate object hands it back here, so
+            // the history and the boundary decision below keep it too (#652).
+            if ($captured !== $context) {
+                DurableCloserOutcomes::mergeInto($context, $captured->metadata);
+            }
             $this->historyStore->syncDurableState($run['run_id'], 'running', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, $token, $stepLeaseSeconds);
             if ($withTransaction !== null) {
                 ($withTransaction)();

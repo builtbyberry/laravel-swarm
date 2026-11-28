@@ -11,6 +11,7 @@ use BuiltByBerry\LaravelSwarm\Enums\ExecutionMode;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseContextStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
+use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Support\Carbon;
@@ -76,6 +77,34 @@ class DurableRunContext
         return $this->contextFromPayload($runId, $this->contextStore instanceof DatabaseContextStore
             ? $this->contextStore->findForUpdate($runId)
             : $this->contextStore->find($runId));
+    }
+
+    /**
+     * Merge what wait closers committed to the run's context row (signal payloads, wait
+     * outcomes, child statuses: DurableCloserOutcomes::KEYS) into a step's own copy of
+     * the context, in place, before the step publishes or writes that copy back (#652).
+     * Returns whether anything changed.
+     *
+     * The row is read as loadContextForUpdate() reads it. Call it only inside a
+     * transaction that has already written the run row (a guarded update under the
+     * step's lease): that holds the run row on MySQL and Postgres before the context row
+     * (the closers' order, run then context), and gives the transaction SQLite's write
+     * lock before this read, so no closer can commit between this read and the caller's
+     * own write on any engine. On MySQL the locking read also returns the latest
+     * committed row when the transaction's snapshot was taken before the closer
+     * committed.
+     */
+    public function mergeCloserOutcomes(RunContext $context): bool
+    {
+        $payload = $this->contextStore instanceof DatabaseContextStore
+            ? $this->contextStore->findForUpdate($context->runId)
+            : $this->contextStore->find($context->runId);
+
+        if ($payload === null || ! is_array($payload['metadata'] ?? null)) {
+            return false;
+        }
+
+        return DurableCloserOutcomes::mergeInto($context, $payload['metadata']);
     }
 
     /**

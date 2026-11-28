@@ -42,6 +42,9 @@ class DurableRunRecorder
             $this->durableRuns->markFailed($runId, $token, $this->capture->failureArray($exception, [
                 'timed_out' => str_contains(strtolower($exception->getMessage()), 'timeout'),
             ], $context));
+            // A wait closer may have committed since this context was loaded; merged in
+            // under the run row markFailed() holds, so the terminal context keeps it (#652).
+            $this->runs->mergeCloserOutcomes($context);
             $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
             $historyRow = $this->historyStore->find($runId);
             $historyToken = is_array($historyRow) ? ($historyRow['execution_token'] ?? null) : null;
@@ -65,6 +68,10 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $context, $step): void {
             $this->persistStepArtifacts($runId, $step);
             $this->durableRuns->markCancelled($runId, $token);
+            // A wait closer may have committed since this context was loaded; merged in
+            // under the run row markCancelled() holds, so the terminal context and the
+            // history below keep it (#652).
+            $this->runs->mergeCloserOutcomes($context);
             $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
             $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), true);
         });
