@@ -306,11 +306,13 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   close committed while the step's job was starting, or between the step saving its
   history and its context. It also happened at a fan-out, and when the step failed or
   was cancelled. A step now merges those three keys from a locking read of the
-  context row's metadata before each of those writes, after it has written the run
-  row under its lease (run, then context, the order the closers take). The step's
-  own context write now runs in a short transaction that does this first, so a
-  step that lost its lease there stops with `LostDurableLeaseException`, as its
-  ownership check before it already did. The row's entry wins for the same wait or
+  context row's metadata before each of those writes, once it holds the run row
+  (run, then context, the order the closers take). When the step starts, fails or
+  is cancelled, it has already written the run row under its lease. A fan-out
+  takes the run row with a locking read first, as before. The step's own context
+  write now runs in a short transaction that first writes the run row under the
+  lease, so a step that lost its lease there stops with `LostDurableLeaseException`,
+  as its ownership check before it already did. The row's entry wins for the same wait or
   child, and nothing else in the step's context is taken from the row. The history
   the step publishes when it starts running, fans out or is cancelled carries the
   merged keys. Overrides of `DatabaseDurableRunStore::waitForBranches()` must keep

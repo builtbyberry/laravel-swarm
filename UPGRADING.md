@@ -403,6 +403,14 @@ subclass it (unsupported), two things changed:
   locking read on the caller's connection.
 - A subclass that already declares a method named `findForUpdate()` or
   `hydrateContextRow()` must match the new signatures, or PHP refuses to load it.
+- **#652:** a durable step now also reads `findMetadataForUpdate(string $runId): ?array`,
+  which reads and decodes only the `metadata` column with a locking read. It does
+  not go through `hydrateContextRow()`. A subclass whose `hydrateContextRow()`
+  changes how metadata is decoded (or maps its keys) must make the same change in
+  `findMetadataForUpdate()`, keeping it a locking read on the caller's connection,
+  so the step merges the same `durable_signals`, `durable_wait_outcomes` and
+  `durable_child_runs` that a full read returns. A subclass that already declares
+  a method of that name must match the signature.
 
 ### Durable branch fan-out cap (`swarm.durable.parallel.max_concurrent_branches`)
 
