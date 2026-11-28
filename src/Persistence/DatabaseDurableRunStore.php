@@ -1278,8 +1278,16 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     public function scheduleRetry(string $runId, string $executionToken, array $policy, int $attempt, ?DateTimeInterface $nextRetryAt): void
     {
         $this->connection->transaction(function () use ($runId, $executionToken, $policy, $attempt, $nextRetryAt): void {
+            // A step that opened a wait and then failed is not retried while that wait is
+            // open (#653): the retry is recorded and the lease released, but the run stays
+            // waiting, and closing its last wait makes it pending at the same cursor
+            // (releaseAfterLastWaitClosed()). The decision is made by this guarded write
+            // itself, from the row it locks, so no earlier read can see an older wait set:
+            // createWait() and every closer move open_wait_count under the same row lock.
+            // A run whose waits are not counted (NULL) holds while it is still waiting: a
+            // last close would have moved it to pending.
             $this->guardedUpdate($runId, $executionToken, [
-                'status' => 'pending',
+                'status' => $this->connection->raw("CASE WHEN open_wait_count > 0 OR (open_wait_count IS NULL AND status = 'waiting') THEN 'waiting' ELSE 'pending' END"),
                 'retry_attempt' => $attempt,
                 'next_retry_at' => $nextRetryAt,
                 'execution_token' => null,
@@ -3133,7 +3141,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
         $atBranchBoundary = $this->lockedRunIsAtBranchBoundary($runId, $run);
 
-        $this->table()
+        $released = $this->table()
             ->where('run_id', $runId)
             ->where('status', 'waiting')
             ->whereNull('finished_at')
@@ -3144,6 +3152,20 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 'wait_timeout_at' => null,
                 'updated_at' => $timestamp,
             ]);
+
+        if ($released === 1 && ! $atBranchBoundary) {
+            // A retry held by this wait (#653, scheduleRetry()) whose deadline has passed
+            // is the closer's to dispatch: it enqueues the step once this commits. Its due
+            // marker is consumed here so recovery's due-retry sweep does not dispatch it a
+            // second time. A deadline still ahead is left for that sweep, and the closer
+            // enqueues nothing (DurableRunContext::retryAwaitsDeadline()).
+            $this->table()
+                ->where('run_id', $runId)
+                ->where('status', 'pending')
+                ->whereNotNull('next_retry_at')
+                ->where('next_retry_at', '<=', $timestamp)
+                ->update(['next_retry_at' => null]);
+        }
     }
 
     /**

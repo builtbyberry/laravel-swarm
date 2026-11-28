@@ -430,6 +430,33 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
         $callbacks->discard($runId);
     }
 
+    /**
+     * A durable step failed with a retry held by the run's open wait (#653): history
+     * records the run as waiting, hands back the step's history ownership (in the usual
+     * path the wait's opener already has), and adds $metadata to the metadata already
+     * there. The context, artifacts and the rest of the metadata are left as the wait's
+     * opener or closer published them; the step's own copy is never written here.
+     * Call while holding the durable run row, after the step's guarded retry write.
+     *
+     * @param  array<string, mixed>  $metadata
+     */
+    public function holdDurableRetryWhileWaiting(string $runId, array $metadata, int $ttlSeconds): void
+    {
+        $record = $this->table()->where('run_id', $runId)->lockForUpdate()->first(['metadata', 'status']);
+
+        if ($record === null || $this->isTerminalStatus((string) $record->status)) {
+            return;
+        }
+
+        $this->update($runId, [
+            'status' => 'waiting',
+            'metadata' => $this->encodeJson(array_replace($this->decodeJson($record->metadata, []), $metadata)),
+            'expires_at' => DatabaseTtl::expiresAt($ttlSeconds),
+            'execution_token' => null,
+            'leased_until' => null,
+        ]);
+    }
+
     public function failWithMetadata(string $runId, Throwable $exception, array $metadata, int $ttlSeconds): void
     {
         $this->withTerminalTransaction($runId, function (bool $callbacksAvailable) use ($exception, $metadata, $runId, $ttlSeconds): void {

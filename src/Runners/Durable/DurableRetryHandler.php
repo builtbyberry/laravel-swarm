@@ -76,10 +76,22 @@ class DurableRetryHandler
         try {
             $this->connection->transaction(function () use ($run, $token, $policy, $attempt, $nextRetryAt, $context, $stepLeaseSeconds, $isZeroDelay): void {
                 $this->durableRuns->scheduleRetry($run['run_id'], $token, $policy->toArray(), $attempt, $nextRetryAt);
-                $this->historyStore->syncDurableState($run['run_id'], 'pending', $this->capture->context($context), array_merge($context->metadata, [
+                $retryMetadata = [
                     'durable_retry_attempt' => $attempt,
                     'durable_next_retry_at' => $nextRetryAt->toJSON(),
-                ]), $this->runs->ttlSeconds(), false, $token, $stepLeaseSeconds);
+                ];
+
+                // The store kept the run waiting: the step opened a wait that is still open,
+                // and the retry is held until it closes (#653). Read in this transaction,
+                // after the store's own guarded write, so it is the status that write left.
+                // The wait's closer continues the run; nothing is enqueued here.
+                if (($this->runs->requireRun($run['run_id'])['status'] ?? null) === 'waiting') {
+                    $this->historyStore->holdDurableRetryWhileWaiting($run['run_id'], $retryMetadata, $this->runs->ttlSeconds());
+
+                    return;
+                }
+
+                $this->historyStore->syncDurableState($run['run_id'], 'pending', $this->capture->context($context), array_merge($context->metadata, $retryMetadata), $this->runs->ttlSeconds(), false, $token, $stepLeaseSeconds);
                 // Zero-delay retries are enqueued inside the transaction so the
                 // outbox row and the retry state change are always atomic.
                 if ($isZeroDelay) {

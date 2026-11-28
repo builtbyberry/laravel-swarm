@@ -436,7 +436,10 @@ class DurableChildSwarmCoordinator
             }
 
             if ($updated['status'] === 'pending') {
-                $this->eager->enqueueStep($parent['run_id'], (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
+                // A retry this wait held, still before its deadline, is recovery's (#653).
+                if (! $this->runs->retryAwaitsDeadline($updated)) {
+                    $this->eager->enqueueStep($parent['run_id'], (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
+                }
             } elseif ($updated['status'] === 'waiting') {
                 // Never inside this transaction: the join release locks the parent's other
                 // open waits, and this transaction already holds the parent row.

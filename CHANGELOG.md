@@ -295,6 +295,26 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **A durable step that opens a wait and then fails is retried once, after the
+  wait closes (#653).** A step that called `wait()` or dispatched a child swarm and
+  then threw a retryable exception lost its retry: the retry rolled back because
+  the wait had already taken history ownership from the step, and the dead step's
+  lease stayed on the run. Closing the wait made the run `pending`, but no retry
+  could start until that lease expired, and the attempt was never counted. When the
+  retry ran in the gap before the wait published its history, it was scheduled
+  `pending` over the open wait. A retry is now held while the run has an open wait.
+  The bundled store's guarded retry write keeps the run `waiting` with the attempt
+  and `next_retry_at` recorded and the step's lease released, decided under the run
+  row lock from `open_wait_count`. History moves to `waiting` with the retry
+  annotations; the context and artifacts the wait's opener or closers published are
+  left as they are. Closing the last wait makes the run `pending` at the same step,
+  and the retry is dispatched once. If its deadline has passed, the closer queues
+  it and clears `next_retry_at`, so recovery's due-retry sweep does not queue it
+  again. A deadline still ahead is left to that sweep, and the closer queues
+  nothing. This covers sequential, hierarchical and static-hierarchical runs. A
+  retry with no open wait is scheduled exactly as before. A custom `DurableRunStore`
+  whose `scheduleRetry()` sets `pending` keeps today's behaviour. No migration.
+
 - **A durable step no longer erases a signal, wait timeout or child outcome that
   closed a wait after the step loaded its context (#652).** A durable step loads
   the run context before it runs and keeps that copy. When a wait closed in between
