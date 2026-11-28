@@ -9,19 +9,18 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
+use BuiltByBerry\LaravelSwarm\Events\SwarmStepCompleted;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
-use BuiltByBerry\LaravelSwarm\Support\ActiveRunContext;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
-use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
-use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
-use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\ArmedFindContextStore;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\HookedStepRecordRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\LockBarrier;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\ResumeOpenWaitWorker;
+use BuiltByBerry\LaravelSwarm\Tests\Support\StepCloserOutcomes;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
@@ -37,8 +36,6 @@ use Throwable;
  */
 final class StepCloserWorker
 {
-    public const PAYLOAD = ['approved_by' => 'reviewer-652'];
-
     public static function boot(): void
     {
         ResumeOpenWaitWorker::boot();
@@ -158,6 +155,113 @@ final class StepCloserWorker
     }
 
     /**
+     * The lease fence on the step's context write: run the step through the real advance
+     * with its context write paused inside its transaction, after the write's ownership
+     * step and before its locking read of the context row. The step reports the
+     * transaction's connection, then watches the taker (another process that expires the
+     * lease, takes the run and writes the new owner's context): either the taker is
+     * blocked on a lock this transaction holds, or it finishes first. The step's own
+     * write then goes on. After it, the step either finds the run taken at its next
+     * ownership check and stops, or passes it first and is held by a SwarmStepCompleted
+     * listener until the taker has finished, so its checkpoint never races the takeover.
+     *
+     * @return array<string, mixed>
+     */
+    public static function advanceWithTakeoverBeforeContextWrite(string $runId, int $step, string $dir): array
+    {
+        self::boot();
+        $contexts = app(HookedMetadataReadContextStore::class);
+        $history = app(HookedStepRecordRunHistoryStore::class);
+        app()->instance(ContextStore::class, $contexts);
+        app()->instance(RunHistoryStore::class, $history);
+        app()->instance(DatabaseRunHistoryStore::class, $history);
+
+        foreach ([ArtifactRepository::class, DurableRunStore::class, SwarmRunner::class, DurableRunRecorder::class, DurableSwarmManager::class] as $dependent) {
+            app()->forgetInstance($dependent);
+        }
+
+        self::fakeAgents($runId);
+        $taker = null;
+        $stepToken = null;
+
+        // Armed once the step's history is recorded, so the builder's own merge read
+        // (markRunning) is not the one paused.
+        $history->afterRecordStep = static function (string $runId, ?string $token) use ($contexts, $dir, &$taker, &$stepToken): void {
+            $stepToken = $token;
+            $contexts->beforeMetadataForUpdate = static function (string $runId) use ($dir, &$taker): void {
+                $mine = LockBarrier::connectionId();
+                $takerPid = (int) LockBarrier::await($dir, 'taker-pid', 30.0);
+                LockBarrier::signal($dir, 'write-started', (string) $mine);
+                $deadline = microtime(true) + 15.0;
+                $taker = 'timeout';
+
+                while (microtime(true) < $deadline) {
+                    if (is_file($dir.'/taken-over')) {
+                        $taker = 'finished first';
+
+                        break;
+                    }
+
+                    if (LockBarrier::isBlockedBy($takerPid, $mine)) {
+                        $taker = 'blocked by the step';
+
+                        break;
+                    }
+
+                    usleep(10_000);
+                }
+
+                if ($taker === 'timeout') {
+                    $taker = ['timeout' => LockBarrier::lockWaitSnapshot()];
+                }
+            };
+        };
+
+        $completedAfterTakeover = null;
+        app('events')->listen(SwarmStepCompleted::class, static function (SwarmStepCompleted $event) use ($runId, $step, $dir, &$completedAfterTakeover): void {
+            if ($event->runId === $runId && $event->index === $step && $completedAfterTakeover === null) {
+                LockBarrier::await($dir, 'taken-over', 30.0);
+                $completedAfterTakeover = true;
+            }
+        });
+
+        try {
+            (new AdvanceDurableSwarm($runId, $step))->handle(app(DurableSwarmManager::class));
+        } catch (Throwable $e) {
+            return ['outcome' => 'aborted', 'failure' => LockBarrier::failure($e), 'taker' => $taker];
+        }
+
+        return ['outcome' => 'advanced', 'taker' => $taker, 'step_token' => $stepToken, 'completed_after_takeover' => $completedAfterTakeover];
+    }
+
+    /**
+     * The taker: once the step's context write has started, expire the step's lease, take
+     * the run under a new token and write the new owner's context, each on this process's
+     * own connection; then release the step.
+     *
+     * @return array<string, mixed>
+     */
+    public static function takeOverDuringContextWrite(string $runId, int $step, string $dir): array
+    {
+        self::boot();
+        LockBarrier::signal($dir, 'taker-pid', (string) LockBarrier::connectionId());
+
+        try {
+            LockBarrier::await($dir, 'write-started', 30.0);
+            DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['leased_until' => now('UTC')->subSecond()]);
+            $token = app(DurableRunStore::class)->acquireLease($runId, $step, 300);
+            $contexts = app(ContextStore::class);
+            $contexts->put(RunContext::fromPayload($contexts->find($runId), $runId)->mergeData(['owner' => 'new-owner-652']), 3600);
+
+            return ['outcome' => 'taken over', 'token' => $token];
+        } catch (Throwable $e) {
+            return ['outcome' => 'aborted', 'failure' => LockBarrier::failure($e)];
+        } finally {
+            LockBarrier::signal($dir, 'taken-over');
+        }
+    }
+
+    /**
      * The closer: once the worker has read its context, open the wait (unless it is open
      * already) and signal it on this process's own connection, verify what committed,
      * then release the worker.
@@ -176,7 +280,7 @@ final class StepCloserWorker
                 $manager->wait($runId, $name);
             }
 
-            $accepted = $manager->signal($runId, $name, self::PAYLOAD)->accepted;
+            $accepted = $manager->signal($runId, $name, StepCloserOutcomes::PAYLOAD)->accepted;
 
             return [
                 'outcome' => 'closed',
@@ -218,7 +322,7 @@ final class StepCloserWorker
      */
     private static function hasSignal(array $metadata): bool
     {
-        return ($metadata['durable_wait_outcomes']['in-step'] ?? null) !== null;
+        return ($metadata['durable_wait_outcomes'][StepCloserOutcomes::WAIT] ?? null) !== null;
     }
 
     /**
@@ -251,25 +355,10 @@ final class StepCloserWorker
      */
     private static function fakeAgents(string $runId): ArrayObject
     {
-        /** @var ArrayObject<string, mixed> $observations */
-        $observations = new ArrayObject;
-        $observe = static function (string $agent, string $output) use ($runId, $observations): string {
-            $active = ActiveRunContext::current();
+        StepCloserOutcomes::observations()->exchangeArray([]);
+        StepCloserOutcomes::track($runId);
+        StepCloserOutcomes::fakeAgents();
 
-            if ($active !== null && $active->runId === $runId) {
-                $observations[$agent] = [
-                    'metadata' => $active->context->metadata,
-                    'history_metadata' => app(RunHistoryStore::class)->find($runId)['metadata'] ?? [],
-                ];
-            }
-
-            return $output;
-        };
-
-        FakeResearcher::fake(static fn (): string => $observe(FakeResearcher::class, 'researcher-out'));
-        FakeWriter::fake(static fn (): string => $observe(FakeWriter::class, 'writer-out'));
-        FakeEditor::fake(static fn (): string => $observe(FakeEditor::class, 'editor-out'));
-
-        return $observations;
+        return StepCloserOutcomes::observations();
     }
 }
