@@ -295,6 +295,20 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **A durable step's checkpoint takes the run row first, so it no longer deadlocks
+  with a signal, wait timeout or child outcome closing a wait on the same run
+  (#655).** The sequential checkpoint wrote the run's history row before its run row,
+  and the hierarchical checkpoint (generated and static) wrote the history and context
+  rows before it. A wait closer takes the run row, then the context and history rows
+  it publishes to. With a wait open while the step still held its history lease, the
+  two could each hold one row and wait for the other: MySQL killed the checkpoint, so
+  the step's progress was lost, and Postgres killed the closer, so the signal call
+  failed or the timeout or child outcome waited for the next recovery sweep. Both
+  checkpoints now write the run row first, under the step's lease, then the context
+  and history rows, so a closer arriving mid-checkpoint waits for the checkpoint and
+  publishes after it. One extra update of the run row per step checkpoint. No
+  migration and no configuration.
+
 - **A durable step that opens a wait and then fails is retried once, after the
   wait closes (#653).** A step that called `wait()` or dispatched a child swarm and
   then threw a retryable exception lost its retry: the retry rolled back because

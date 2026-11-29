@@ -86,18 +86,17 @@ class DurableStepCheckpointCoordinator
             && $hierarchicalResult->waitingParentNodeId !== null;
 
         // Checkpoint and declared-boundary persistence share one transaction; effects
-        // are collected and run after commit. Ordinary path lock inventory:
-        // history -> run (guardedUpdate) -> optional stream seal -> run (createWait
-        // relock) -> generation update -> wait insert -> history. No step outbox
-        // entry is written at an entered boundary; without one, history -> run ->
-        // optional stream seal -> step outbox is the ordinary enqueue path. The
-        // hierarchical checkpoint also writes artifacts, node output and context
-        // before its guarded run update; native message consumption precedes the
-        // boundary. Those writes roll back with a failed persistence attempt.
-        // Closers take wait -> run -> context/history. That history-before-run
-        // inversion against closers is known and not changed here;
-        // transaction retries recover victims, they do not remove the lock cycle.
-        // See DurableRunRecorder and DurableSignalHandler for the owning writes.
+        // are collected and run after commit. The recorder takes the run row first
+        // (#655): sequential, run -> history -> run (cursor) -> optional stream seal;
+        // hierarchical, run -> node output and context -> run (cursor) -> history ->
+        // artifacts -> optional stream seal. The callback below then runs under that
+        // run row: native message consumption, then either the durable boundary (run
+        // relock, generation update, wait insert, history — a child boundary also
+        // writes the parent context, after the history above) or the step outbox
+        // entry. Those writes roll back with a failed persistence attempt. Wait closers
+        // take wait -> run -> context -> history, so the run row orders them against
+        // the checkpoint. See DurableRunRecorder and DurableSignalHandler for the
+        // owning writes.
         $stepEntries = [];
         $branchEntries = [];
         $boundaryEffects = [];

@@ -9,6 +9,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableNativeStepResults;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmStep;
@@ -136,8 +137,10 @@ class DurableRunRecorder
         bool $durableStreaming = false,
     ): void {
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $result, $step, $withTransaction, $durableStreaming): void {
-            $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
-            $this->persistStepArtifacts($runId, $step);
+            // Run, then context, then history: the order every wait closer takes (#655).
+            // The store's checkpoint writes the context row before its run update, so the
+            // run row is taken first, here.
+            $this->lockOwnedRun($runId, $token);
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
                 ? 'checkpointHierarchicalStepWithNativeResult'
                 : 'checkpointHierarchicalStep';
@@ -153,6 +156,8 @@ class DurableRunRecorder
                 totalSteps: $result->totalSteps,
                 clearBranchParentNodeIds: $result->clearBranchParentNodeIds,
             );
+            $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
+            $this->persistStepArtifacts($runId, $step);
             // Seal the just-committed node's streamed events in the SAME lease-fenced
             // transaction as the cursor advance (#298 F1/F5) — the hierarchical twin
             // of checkpointSequential's seal. An uncommitted (crashed) node can never
@@ -190,6 +195,8 @@ class DurableRunRecorder
     public function checkpointSequential(string $runId, string $token, int $nextStepIndex, RunContext $context, int $stepLeaseSeconds, bool $durableStreaming, ?callable $withTransaction = null): void
     {
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $durableStreaming, $withTransaction): void {
+            // The run row before the history row: the order every wait closer takes (#655).
+            $this->lockOwnedRun($runId, $token);
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
             $this->durableRuns->releaseForNextStep($runId, $token, $nextStepIndex);
             // Seal the just-committed node's streamed events in the SAME lease-fenced
@@ -213,6 +220,27 @@ class DurableRunRecorder
             'status' => 'checkpointed',
             'next_step_index' => $nextStepIndex,
         ]);
+    }
+
+    /**
+     * Take the run row under the step's lease, as the first write of a checkpoint
+     * transaction, so the checkpoint holds the run row before the context and history
+     * rows: the order every wait closer takes (it closes its wait, then takes the run row,
+     * then publishes to the context and history). A checkpoint that wrote the history row
+     * first deadlocked with a closer that held the run row and asked for history (#655).
+     * A lost lease throws LostDurableLeaseException here, before anything is written.
+     */
+    protected function lockOwnedRun(string $runId, string $token): void
+    {
+        if ($this->durableRuns instanceof DatabaseDurableRunStore) {
+            $this->durableRuns->lockOwnedRun($runId, $token);
+
+            return;
+        }
+
+        // An ownership check only: it takes no lock. Not reached by a durable run, which
+        // requires a DatabaseDurableRunStore (DispatchValidator::ensureDatabaseDurableInfrastructure()).
+        $this->durableRuns->assertOwned($runId, $token);
     }
 
     protected function persistStepArtifacts(string $runId, ?SwarmStep $step): void
