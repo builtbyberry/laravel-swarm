@@ -90,9 +90,10 @@ class DurableStepCheckpointCoordinator
         // checkpoint transaction, which takes the run row first (#655): the recorder
         // through DurableRunRecorder::lockOwnedRun(), a branch wait through
         // DurableHierarchicalCoordinator::checkpointBranchWait(). The callback consumes
-        // native messages, then writes the durable boundary, the branch outbox entries
-        // (or holds) or the step outbox entry. Those writes roll back with a failed
-        // persistence attempt.
+        // native messages, then enters the durable boundary if one applies, then writes
+        // the branch outbox entries (or holds) of a fan-out; with no fan-out and no
+        // boundary entered, it writes the step outbox entry. Those writes roll back with
+        // a failed persistence attempt.
         $stepEntries = [];
         $branchEntries = [];
         $boundaryEffects = [];

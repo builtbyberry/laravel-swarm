@@ -137,8 +137,7 @@ class DurableRunRecorder
         bool $durableStreaming = false,
     ): void {
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $result, $step, $withTransaction, $durableStreaming): void {
-            // The run row first, then context and history: the order every wait closer
-            // takes (#655). See lockOwnedRun().
+            // The run row first, then context and history (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
                 ? 'checkpointHierarchicalStepWithNativeResult'
@@ -194,8 +193,7 @@ class DurableRunRecorder
     public function checkpointSequential(string $runId, string $token, int $nextStepIndex, RunContext $context, int $stepLeaseSeconds, bool $durableStreaming, ?callable $withTransaction = null): void
     {
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $durableStreaming, $withTransaction): void {
-            // The run row before the history row: the order every wait closer takes (#655).
-            // See lockOwnedRun().
+            // The run row before the history row (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
             $this->durableRuns->releaseForNextStep($runId, $token, $nextStepIndex);
@@ -225,9 +223,9 @@ class DurableRunRecorder
     /**
      * Take the run row under the step's lease, as the first write of a checkpoint
      * transaction, so this checkpoint holds the run row before it writes the context
-     * and history rows: the wait closers' order. A checkpoint that wrote the history
-     * row first could deadlock with a closer (#655). A lost lease throws
-     * LostDurableLeaseException here, before this checkpoint writes anything.
+     * and history rows. Written history-first, the checkpoint deadlocked with a wait
+     * closing on the same run (#655). A lost lease throws LostDurableLeaseException
+     * here, before this checkpoint writes anything.
      */
     protected function lockOwnedRun(string $runId, string $token): void
     {
