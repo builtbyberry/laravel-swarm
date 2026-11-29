@@ -13,7 +13,6 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeHierarchicalCoordinator;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
-use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\FanoutCloser\FanoutCloserWorker;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\LockBarrier;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\ResumeOpenWaitWorker;
 use Illuminate\Database\Events\TransactionBeginning;
@@ -82,7 +81,7 @@ final class CheckpointCloserWorker
             LockBarrier::signal($dir, 'checkpoint-holds', (string) $me);
             $closerId = (int) LockBarrier::await($dir, 'closer-started', 30.0);
             $contended = LockBarrier::awaitBlockedBy($closerId, $me);
-            $waitingOn = $contended ? FanoutCloserWorker::waitingOn($closerId) : null;
+            $waitingOn = $contended ? LockBarrier::waitingOn($closerId) : null;
             $locks = $contended ? null : LockBarrier::lockWaitSnapshot();
         };
 
@@ -113,7 +112,7 @@ final class CheckpointCloserWorker
      *
      * @return array<string, mixed>
      */
-    public static function close(string $runId, string $closer, string $dir): array
+    public static function close(string $runId, string $closer, ?string $childRunId, string $dir): array
     {
         self::bootHooked();
         $transactions = self::watchTransactions();
@@ -127,9 +126,10 @@ final class CheckpointCloserWorker
                 $result = $manager->signal($runId, self::WAIT, self::PAYLOAD)->accepted;
             } else {
                 // The sweep isolates each wait and logs a failure, so its return proves
-                // nothing on its own: the logged warnings and transactions are returned.
+                // nothing on its own: the closed wait's status, read back on this
+                // connection, and the logged warnings and transactions are returned.
                 $manager->recover($runId);
-                $result = true;
+                $result = DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', self::waitName($closer, $childRunId))->value('status');
             }
             $outcome = 'returned';
             $failure = null;
@@ -172,7 +172,7 @@ final class CheckpointCloserWorker
             return;
         }
 
-        $waitName = 'child:'.$childRunId;
+        $waitName = self::waitName($closer, $childRunId);
         $store->createWait($runId, $waitName);
         $store->createChildRun($runId, (string) $childRunId, FakeSequentialSwarm::class, $waitName, [
             'run_id' => $childRunId,
@@ -183,6 +183,12 @@ final class CheckpointCloserWorker
         ]);
         $store->markChildRunDispatched((string) $childRunId);
         $store->updateChildRun((string) $childRunId, 'completed', 'child-out');
+    }
+
+    /** The wait the closer closes: a child closes its own `child:` wait. */
+    public static function waitName(string $closer, ?string $childRunId): string
+    {
+        return $closer === 'child' ? 'child:'.$childRunId : self::WAIT;
     }
 
     /**

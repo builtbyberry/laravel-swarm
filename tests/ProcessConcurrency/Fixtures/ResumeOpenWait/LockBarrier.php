@@ -124,6 +124,25 @@ final class LockBarrier
     }
 
     /**
+     * The table the given connection is waiting to lock, from the engine's lock-wait view
+     * (MySQL: the lock's table; Postgres: the waiting statement's text).
+     */
+    public static function waitingOn(int $waiter): string
+    {
+        if (DB::connection()->getDriverName() === 'pgsql') {
+            return (string) DB::selectOne('select query from pg_stat_activity where pid = ?', [$waiter])?->query;
+        }
+
+        return (string) DB::selectOne(
+            'select l.object_name from performance_schema.data_lock_waits w '
+            .'join performance_schema.data_locks l on l.engine_lock_id = w.requesting_engine_lock_id '
+            .'join performance_schema.threads rt on rt.thread_id = w.requesting_thread_id '
+            .'where rt.processlist_id = ?',
+            [$waiter],
+        )?->object_name;
+    }
+
+    /**
      * Poll until $waiter is waiting on a lock $blocker holds. False on timeout: the
      * caller fails the test ("contention not established") rather than passing it.
      */

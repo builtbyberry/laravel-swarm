@@ -117,22 +117,15 @@ test('a sequential checkpoint writes the run row first and the history row after
     checkpointLockOrderAssertRunFirst(checkpointLockOrderStatements($runId));
 });
 
-test('a generated hierarchical checkpoint writes the run row, then the context row, then the history row', function (): void {
-    $runId = FakeHierarchicalFullSwarm::make()->dispatchDurable('hierarchical-durable-task')->runId;
+test('a hierarchical checkpoint writes the run row, then the context row, then the history row', function (string $swarm, string $task): void {
+    $runId = $swarm::make()->dispatchDurable($task)->runId;
 
     $statements = checkpointLockOrderStatements($runId);
 
     checkpointLockOrderAssertRunFirst($statements);
     expect(checkpointLockOrderFirst($statements, 'insert', 'swarm_contexts'))
         ->toBeLessThan(checkpointLockOrderFirst($statements, 'update', 'swarm_run_histories'), json_encode($statements));
-});
-
-test('a static hierarchical checkpoint writes the run row, then the context row, then the history row', function (): void {
-    $runId = FakeStaticHierarchicalChainSwarm::make()->dispatchDurable('static-hierarchical-durable-task')->runId;
-
-    $statements = checkpointLockOrderStatements($runId);
-
-    checkpointLockOrderAssertRunFirst($statements);
-    expect(checkpointLockOrderFirst($statements, 'insert', 'swarm_contexts'))
-        ->toBeLessThan(checkpointLockOrderFirst($statements, 'update', 'swarm_run_histories'), json_encode($statements));
-});
+})->with([
+    'generated (coordinator step)' => [FakeHierarchicalFullSwarm::class, 'hierarchical-durable-task'],
+    'static (first node)' => [FakeStaticHierarchicalChainSwarm::class, 'static-hierarchical-durable-task'],
+]);

@@ -301,13 +301,18 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   and the hierarchical checkpoint (generated and static) wrote the history and context
   rows before it. A wait closer takes the run row, then the context and history rows
   it publishes to. With a wait open while the step still held its history lease, the
-  two could each hold one row and wait for the other: MySQL killed the checkpoint, so
-  the step's progress was lost, and Postgres killed the closer, so the signal call
-  failed or the timeout or child outcome waited for the next recovery sweep. Both
-  checkpoints now write the run row first, under the step's lease, then the context
-  and history rows, so a closer arriving mid-checkpoint waits for the checkpoint and
-  publishes after it. One extra update of the run row per step checkpoint. No
-  migration and no configuration.
+  two could each hold one row and wait for the other. MySQL killed the checkpoint
+  (`Deadlock found`, SQLSTATE 40001) and its automatic retry rolled back too, so the
+  step's checkpoint was lost. Postgres killed the closer (`deadlock detected`,
+  SQLSTATE 40P01): `signal()` threw, or `swarm:recover` logged it and the timeout or
+  child outcome waited for the next sweep. Both checkpoints now write the run row
+  first, under the step's lease, then the context and history rows, so a closer
+  arriving mid-checkpoint waits for the checkpoint to commit and publishes after it.
+  One extra update of the run row per step checkpoint. No migration and no
+  configuration. The fix holds once every step worker runs this version. A
+  checkpoint that enters a declared `#[DurableWait]` boundary can still deadlock
+  with a closer of another wait on MySQL; that is tracked separately (#662). See
+  [UPGRADING](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#a-wait-closing-while-its-run-fans-out).
 
 - **A durable step that opens a wait and then fails is retried once, after the
   wait closes (#653).** A step that called `wait()` or dispatched a child swarm and

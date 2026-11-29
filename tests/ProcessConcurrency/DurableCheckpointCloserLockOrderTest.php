@@ -12,6 +12,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeHierarchicalFullSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeStaticHierarchicalChainSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\CheckpointCloser\CheckpointCloserWorker;
+use BuiltByBerry\LaravelSwarm\Tests\Support\StepCloserOutcomes;
 use Illuminate\Concurrency\ConcurrencyManager;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Facades\DB;
@@ -75,9 +76,9 @@ function checkpointCloserCheckpoint(string $runId, string $closer, ?string $chil
     return static fn (): array => CheckpointCloserWorker::checkpoint($runId, 0, $closer, $childRunId, $dir);
 }
 
-function checkpointCloserCloser(string $runId, string $closer, string $dir): Closure
+function checkpointCloserCloser(string $runId, string $closer, ?string $childRunId, string $dir): Closure
 {
-    return static fn (): array => CheckpointCloserWorker::close($runId, $closer, $dir);
+    return static fn (): array => CheckpointCloserWorker::close($runId, $closer, $childRunId, $dir);
 }
 
 /**
@@ -89,7 +90,7 @@ function checkpointCloserRace(string $runId, string $closer, ?string $childRunId
 
     return app(ConcurrencyManager::class)->driver('process')->run([
         checkpointCloserCheckpoint($runId, $closer, $childRunId, $dir),
-        checkpointCloserCloser($runId, $closer, $dir),
+        checkpointCloserCloser($runId, $closer, $childRunId, $dir),
     ]);
 }
 
@@ -101,7 +102,7 @@ function checkpointCloserRace(string $runId, string $closer, ?string $childRunId
  * @param  array<string, mixed>  $checkpoint
  * @param  array<string, mixed>  $closer
  */
-function checkpointCloserAssertNoVictim(string $runId, array $checkpoint, array $closer): void
+function checkpointCloserAssertNoVictim(string $runId, string $closerKind, array $checkpoint, array $closer): void
 {
     $report = json_encode(['checkpoint' => $checkpoint, 'closer' => $closer]);
 
@@ -112,12 +113,24 @@ function checkpointCloserAssertNoVictim(string $runId, array $checkpoint, array 
         ->and($checkpoint['transactions']['rolled_back'])->toBe(0, $report)
         ->and($checkpoint['transactions']['warnings'])->toBe([], $report)
         ->and($checkpoint['contended'])->toBeTrue($report)
-        ->and((string) $checkpoint['waiting_on'])->toContain('swarm_durable_runs')
+        ->and(str_contains((string) $checkpoint['waiting_on'], 'swarm_durable_runs'))->toBeTrue($report)
         ->and($closer['outcome'])->toBe('returned', $report)
-        ->and($closer['result'])->toBeTrue($report)
+        ->and($closer['result'])->toBe(checkpointCloserClosedAs($closerKind, signal: true), $report)
         ->and($closer['transactions']['rolled_back'])->toBe(0, $report)
         ->and($closer['transactions']['warnings'])->toBe([], $report)
         ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('next_step_index'))->toBe(1, $report);
+}
+
+/**
+ * What the closer reports: a signal's acceptance, or the status the sweep left the wait in.
+ */
+function checkpointCloserClosedAs(string $closer, bool $signal = false): bool|string
+{
+    return match ($closer) {
+        'signal' => $signal ? true : 'signalled',
+        'timeout' => 'timed_out',
+        default => 'child_completed',
+    };
 }
 
 /**
@@ -131,12 +144,22 @@ function checkpointCloserMetadata(string $runId): array
     ];
 }
 
-function checkpointCloserAssertWaitOutcome(string $runId, string $status): void
+/**
+ * The wait is closed, and its outcome is in both the context and the history metadata: the
+ * checkpoint committed first, and the closer published after it.
+ */
+function checkpointCloserAssertPublished(string $runId, string $closer, ?string $childRunId): void
 {
-    expect(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', CheckpointCloserWorker::WAIT)->value('status'))->toBe($status);
+    expect(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', CheckpointCloserWorker::waitName($closer, $childRunId))->value('status'))
+        ->toBe(checkpointCloserClosedAs($closer));
 
     foreach (checkpointCloserMetadata($runId) as $where => $metadata) {
-        expect($metadata['durable_wait_outcomes'][CheckpointCloserWorker::WAIT]['status'] ?? null)->toBe($status, "{$where}: wait outcome");
+        match ($closer) {
+            'signal' => expect($metadata['durable_wait_outcomes'][CheckpointCloserWorker::WAIT]['status'] ?? null)->toBe('signalled', "{$where}: wait outcome")
+                ->and($metadata['durable_signals'][CheckpointCloserWorker::WAIT]['payload'] ?? null)->toBe(CheckpointCloserWorker::PAYLOAD, "{$where}: signal"),
+            'timeout' => expect($metadata['durable_wait_outcomes'][CheckpointCloserWorker::WAIT]['status'] ?? null)->toBe('timed_out', "{$where}: wait outcome"),
+            default => expect($metadata['durable_child_runs'][$childRunId]['status'] ?? null)->toBe('completed', "{$where}: child outcome"),
+        };
     }
 }
 
@@ -165,56 +188,18 @@ beforeEach(function (): void {
     }
 });
 
-test('sequential: a signal closing a wait while the step checkpoints waits on the run row: no deadlock, and the signal is published', function (): void {
-    $runId = FakeSequentialSwarm::make()->dispatchDurable('sequential-durable-task')->runId;
+dataset('checkpoint-closer-topologies', [
+    'sequential' => [static fn (): string => FakeSequentialSwarm::make()->dispatchDurable('sequential-durable-task')->runId],
+    'generated hierarchical (coordinator step)' => [static fn (): string => FakeHierarchicalFullSwarm::make()->dispatchDurable('hierarchical-durable-task')->runId],
+    'static hierarchical (first node)' => [static fn (): string => FakeStaticHierarchicalChainSwarm::make()->dispatchDurable('static-hierarchical-durable-task')->runId],
+]);
 
-    [$checkpoint, $closer] = checkpointCloserRace($runId, 'signal');
+test('a wait closer arriving while a step checkpoints waits on the run row: no deadlock, and its outcome is published', function (Closure $dispatch, string $closer): void {
+    $runId = $dispatch();
+    $childRunId = $closer === 'child' ? (string) Str::ulid() : null;
 
-    checkpointCloserAssertNoVictim($runId, $checkpoint, $closer);
-    checkpointCloserAssertWaitOutcome($runId, 'signalled');
+    [$checkpoint, $closerReport] = checkpointCloserRace($runId, $closer, $childRunId);
 
-    foreach (checkpointCloserMetadata($runId) as $where => $metadata) {
-        expect($metadata['durable_signals'][CheckpointCloserWorker::WAIT]['payload'] ?? null)->toBe(CheckpointCloserWorker::PAYLOAD, "{$where}: signal");
-    }
-});
-
-test('sequential: a wait timing out while the step checkpoints waits on the run row: no deadlock, and the timeout is published', function (): void {
-    $runId = FakeSequentialSwarm::make()->dispatchDurable('sequential-durable-task')->runId;
-
-    [$checkpoint, $closer] = checkpointCloserRace($runId, 'timeout');
-
-    checkpointCloserAssertNoVictim($runId, $checkpoint, $closer);
-    checkpointCloserAssertWaitOutcome($runId, 'timed_out');
-});
-
-test('sequential: a child outcome closing a wait while the step checkpoints waits on the run row: no deadlock, and the child is published', function (): void {
-    $runId = FakeSequentialSwarm::make()->dispatchDurable('sequential-durable-task')->runId;
-    $childRunId = (string) Str::ulid();
-
-    [$checkpoint, $closer] = checkpointCloserRace($runId, 'child', $childRunId);
-
-    checkpointCloserAssertNoVictim($runId, $checkpoint, $closer);
-    expect(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'child:'.$childRunId)->value('status'))->toBe('child_completed');
-
-    foreach (checkpointCloserMetadata($runId) as $where => $metadata) {
-        expect($metadata['durable_child_runs'][$childRunId]['status'] ?? null)->toBe('completed', "{$where}: child outcome");
-    }
-});
-
-test('generated hierarchical: a signal closing a wait while the coordinator step checkpoints waits on the run row: no deadlock, and the signal is published', function (): void {
-    $runId = FakeHierarchicalFullSwarm::make()->dispatchDurable('hierarchical-durable-task')->runId;
-
-    [$checkpoint, $closer] = checkpointCloserRace($runId, 'signal');
-
-    checkpointCloserAssertNoVictim($runId, $checkpoint, $closer);
-    checkpointCloserAssertWaitOutcome($runId, 'signalled');
-});
-
-test('static hierarchical: a signal closing a wait while the first node checkpoints waits on the run row: no deadlock, and the signal is published', function (): void {
-    $runId = FakeStaticHierarchicalChainSwarm::make()->dispatchDurable('static-hierarchical-durable-task')->runId;
-
-    [$checkpoint, $closer] = checkpointCloserRace($runId, 'signal');
-
-    checkpointCloserAssertNoVictim($runId, $checkpoint, $closer);
-    checkpointCloserAssertWaitOutcome($runId, 'signalled');
-});
+    checkpointCloserAssertNoVictim($runId, $closer, $checkpoint, $closerReport);
+    checkpointCloserAssertPublished($runId, $closer, $childRunId);
+})->with('checkpoint-closer-topologies')->with(StepCloserOutcomes::closers());

@@ -137,9 +137,8 @@ class DurableRunRecorder
         bool $durableStreaming = false,
     ): void {
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $result, $step, $withTransaction, $durableStreaming): void {
-            // Run, then context, then history: the order every wait closer takes (#655).
-            // The store's checkpoint writes the context row before its run update, so the
-            // run row is taken first, here.
+            // The run row first, then context and history: the order every wait closer
+            // takes (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
                 ? 'checkpointHierarchicalStepWithNativeResult'
@@ -196,6 +195,7 @@ class DurableRunRecorder
     {
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $durableStreaming, $withTransaction): void {
             // The run row before the history row: the order every wait closer takes (#655).
+            // See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
             $this->durableRuns->releaseForNextStep($runId, $token, $nextStepIndex);
@@ -224,11 +224,11 @@ class DurableRunRecorder
 
     /**
      * Take the run row under the step's lease, as the first write of a checkpoint
-     * transaction, so the checkpoint holds the run row before the context and history
-     * rows: the order every wait closer takes (it closes its wait, then takes the run row,
-     * then publishes to the context and history). A checkpoint that wrote the history row
-     * first deadlocked with a closer that held the run row and asked for history (#655).
-     * A lost lease throws LostDurableLeaseException here, before anything is written.
+     * transaction, so this checkpoint holds the run row before it writes the context
+     * and history rows. Wait closers take the run row before those rows too (see
+     * DurableSignalHandler); a checkpoint that wrote the history row first could
+     * deadlock with one (#655). A lost lease throws LostDurableLeaseException here,
+     * before this checkpoint writes anything.
      */
     protected function lockOwnedRun(string $runId, string $token): void
     {
@@ -238,8 +238,9 @@ class DurableRunRecorder
             return;
         }
 
-        // An ownership check only: it takes no lock. Not reached by a durable run, which
-        // requires a DatabaseDurableRunStore (DispatchValidator::ensureDatabaseDurableInfrastructure()).
+        // An ownership check only: it takes no lock. Durable dispatch requires a
+        // DatabaseDurableRunStore (DispatchValidator::ensureDatabaseDurableInfrastructure()),
+        // so only a run already in flight when the application rebinds the store gets here.
         $this->durableRuns->assertOwned($runId, $token);
     }
 

@@ -87,16 +87,10 @@ class DurableStepCheckpointCoordinator
 
         // Checkpoint and declared-boundary persistence share one transaction; effects
         // are collected and run after commit. The recorder takes the run row first
-        // (#655): sequential, run -> history -> run (cursor) -> optional stream seal;
-        // hierarchical, run -> node output and context -> run (cursor) -> history ->
-        // artifacts -> optional stream seal. The callback below then runs under that
-        // run row: native message consumption, then either the durable boundary (run
-        // relock, generation update, wait insert, history — a child boundary also
-        // writes the parent context, after the history above) or the step outbox
-        // entry. Those writes roll back with a failed persistence attempt. Wait closers
-        // take wait -> run -> context -> history, so the run row orders them against
-        // the checkpoint. See DurableRunRecorder and DurableSignalHandler for the
-        // owning writes.
+        // (#655; see DurableRunRecorder::lockOwnedRun()), so the callback below runs
+        // under it: native message consumption, then either the durable boundary or
+        // the step outbox entry. Those writes roll back with a failed persistence
+        // attempt.
         $stepEntries = [];
         $branchEntries = [];
         $boundaryEffects = [];
