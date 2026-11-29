@@ -150,6 +150,12 @@ interface DurableRunStore
     public function markFailed(string $runId, string $executionToken, ?array $failure = null): void;
 
     /**
+     * Record a retry of the run's current step and release the step's lease. The run
+     * becomes `pending`, or stays `waiting` while it has an open wait (a held retry,
+     * #653); a store that holds must, when the last wait closes, make the run `pending`
+     * and clear a `next_retry_at` that has passed. See UPGRADING.md, "A step that fails
+     * over its own open wait holds its retry".
+     *
      * @param  array<string, mixed>  $policy
      */
     public function scheduleRetry(string $runId, string $executionToken, array $policy, int $attempt, ?DateTimeInterface $nextRetryAt): void;

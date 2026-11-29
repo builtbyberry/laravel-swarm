@@ -435,7 +435,7 @@ class DurableChildSwarmCoordinator
                 return false;
             }
 
-            if ($updated['status'] === 'pending') {
+            if ($this->runs->closerDispatchesStep($updated)) {
                 $this->eager->enqueueStep($parent['run_id'], (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
             } elseif ($updated['status'] === 'waiting') {
                 // Never inside this transaction: the join release locks the parent's other

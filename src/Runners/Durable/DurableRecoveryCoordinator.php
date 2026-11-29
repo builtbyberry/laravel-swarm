@@ -196,7 +196,7 @@ class DurableRecoveryCoordinator
                 executionMode: $this->runs->publicLifecycleExecutionMode($wait),
             ));
 
-            if ($updated['status'] === 'pending') {
+            if ($this->runs->closerDispatchesStep($updated)) {
                 $dispatch = $dispatchStep($wait['run_id'], (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
                 unset($dispatch);
                 $this->durableRuns->markRecoveryDispatched($wait['run_id']);

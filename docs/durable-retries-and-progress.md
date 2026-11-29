@@ -82,7 +82,10 @@ class ComplianceReviewSwarm implements Swarm
 
 `maxAttempts` counts failed executions. The first failed execution records
 attempt `1`. Retryable failures checkpoint `retry_attempt` and `next_retry_at`,
-clear the lease, and return the run or branch to `pending`.
+clear the lease, and return the run or branch to `pending`. A run step that opened
+a wait (`wait()` or a child swarm) and then failed while that wait is still open
+stays `waiting` instead: its retry is held until the last open wait closes, then
+runs at the same step once its `next_retry_at` has passed.
 
 ## Configuring Retries In Code
 

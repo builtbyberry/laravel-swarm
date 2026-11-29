@@ -54,6 +54,23 @@ class DurableRunContext
         return $run;
     }
 
+    /**
+     * Whether a wait closer that has just closed a wait of this run (and holds the row it
+     * returned) queues the run's next step: the run is pending and carries no retry
+     * deadline. A pending run that still carries one is left to recovery's due-retry
+     * dispatch (DurableRecoveryCoordinator::recover(), which selects it through
+     * DatabaseDurableRunStore::dueRetries() once the deadline has passed). How a deadline
+     * comes to survive a close is DatabaseDurableRunStore::releaseAfterLastWaitClosed()'s
+     * to say.
+     *
+     * @param  array<string, mixed>  $run
+     */
+    public function closerDispatchesStep(array $run): bool
+    {
+        return ($run['status'] ?? null) === 'pending'
+            && (($run['next_retry_at'] ?? null) === null || $run['next_retry_at'] === '');
+    }
+
     public function loadContext(string $runId): RunContext
     {
         return $this->contextFromPayload($runId, $this->contextStore->find($runId));
