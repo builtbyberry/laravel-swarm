@@ -86,11 +86,13 @@ class DurableStepCheckpointCoordinator
             && $hierarchicalResult->waitingParentNodeId !== null;
 
         // Checkpoint and declared-boundary persistence share one transaction; effects
-        // are collected and run after commit. The recorder takes the run row first
-        // (#655; see DurableRunRecorder::lockOwnedRun()), so the callback below runs
-        // under it: native message consumption, then either the durable boundary or
-        // the step outbox entry. Those writes roll back with a failed persistence
-        // attempt.
+        // are collected and run after commit. The callback below runs inside the
+        // checkpoint transaction, which takes the run row first (#655): the recorder
+        // through DurableRunRecorder::lockOwnedRun(), a branch wait through
+        // DurableHierarchicalCoordinator::checkpointBranchWait(). The callback consumes
+        // native messages, then writes the durable boundary, the branch outbox entries
+        // (or holds) or the step outbox entry. Those writes roll back with a failed
+        // persistence attempt.
         $stepEntries = [];
         $branchEntries = [];
         $boundaryEffects = [];

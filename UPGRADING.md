@@ -676,15 +676,16 @@ lock-order rules also apply to code that implements or extends the durable store
 - **A step's checkpoint takes the run row first (#655).** The sequential and
   hierarchical checkpoints now write the run row before the context and history
   rows. Before, a checkpoint could deadlock with a signal, wait timeout or child
-  outcome closing a wait on the same run: on MySQL the step job failed with
-  `Deadlock found` (1213, SQLSTATE 40001) and its retry rolled back too, so the
-  step's checkpoint was lost; on Postgres `signal()` threw `deadlock detected`
-  (SQLSTATE 40P01), or `swarm:recover` logged it for a timeout or child outcome.
-  A signal that failed this way recorded nothing and can be sent again; a
-  timed-out wait or child outcome is closed by the next `swarm:recover` sweep. The fix holds once every step worker runs this version;
-  a checkpoint on an old worker still takes the history row first. A closer that
-  arrives mid-checkpoint now waits for the checkpoint to commit. No migration and
-  no configuration.
+  outcome closing a wait on the same run, and one side was rolled back. On MySQL it
+  was the checkpoint: it was rolled back (SQLSTATE 40001) and again on its automatic
+  retry, and the step job ended without an error but without its checkpoint. On
+  Postgres it was the closer (SQLSTATE 40P01): `signal()` threw `deadlock detected`
+  and recorded nothing, and a wait timeout closed by `swarm:recover` was logged as
+  `Deadlock detected` and left open. What a run looks like after either case
+  depends on what else it did, so a run that hit one is worth checking by hand. The
+  fix holds once every step worker runs this version: a checkpoint on an old worker
+  still takes the history row first. A closer that arrives mid-checkpoint now waits
+  for the checkpoint to commit. No migration and no configuration.
 - **During a rolling deploy** both failures this fixes can still happen until
   every worker runs the new code: a fan-out on an old worker takes the context and
   history rows before the run row and can deadlock with a wait closer, and a

@@ -9,6 +9,7 @@ use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\LockBarrier;
 use Closure;
 use Throwable;
+use WeakMap;
 
 /**
  * The database store with a one-shot hook at the entry of a step checkpoint's cursor write
@@ -26,8 +27,8 @@ final class HookedCheckpointDurableRunStore extends DatabaseDurableRunStore
     /** @var list<string> */
     public array $failures = [];
 
-    /** @var array<int, true> */
-    private array $kept = [];
+    /** @var WeakMap<Throwable, true>|null */
+    private ?WeakMap $kept = null;
 
     public function releaseForNextStep(string $runId, string $executionToken, int $nextStepIndex): void
     {
@@ -91,9 +92,12 @@ final class HookedCheckpointDurableRunStore extends DatabaseDurableRunStore
     private function keepFailure(Throwable $e): void
     {
         // The native variant delegates to checkpointHierarchicalStep(), so one exception
-        // can pass through both overrides.
-        if (! isset($this->kept[spl_object_id($e)])) {
-            $this->kept[spl_object_id($e)] = true;
+        // can pass through both overrides. Keyed by the exception object, not its id: a
+        // freed exception's id is reused by the next one.
+        $this->kept ??= new WeakMap;
+
+        if (! isset($this->kept[$e])) {
+            $this->kept[$e] = true;
             $this->failures[] = LockBarrier::failure($e);
         }
     }

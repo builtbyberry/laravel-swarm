@@ -225,10 +225,9 @@ class DurableRunRecorder
     /**
      * Take the run row under the step's lease, as the first write of a checkpoint
      * transaction, so this checkpoint holds the run row before it writes the context
-     * and history rows. Wait closers take the run row before those rows too (see
-     * DurableSignalHandler); a checkpoint that wrote the history row first could
-     * deadlock with one (#655). A lost lease throws LostDurableLeaseException here,
-     * before this checkpoint writes anything.
+     * and history rows: the wait closers' order. A checkpoint that wrote the history
+     * row first could deadlock with a closer (#655). A lost lease throws
+     * LostDurableLeaseException here, before this checkpoint writes anything.
      */
     protected function lockOwnedRun(string $runId, string $token): void
     {

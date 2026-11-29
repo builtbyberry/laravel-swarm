@@ -301,11 +301,11 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   and the hierarchical checkpoint (generated and static) wrote the history and context
   rows before it. A wait closer takes the run row, then the context and history rows
   it publishes to. With a wait open while the step still held its history lease, the
-  two could each hold one row and wait for the other. MySQL killed the checkpoint
-  (`Deadlock found`, SQLSTATE 40001) and its automatic retry rolled back too, so the
-  step's checkpoint was lost. Postgres killed the closer (`deadlock detected`,
-  SQLSTATE 40P01): `signal()` threw, or `swarm:recover` logged it and the timeout or
-  child outcome waited for the next sweep. Both checkpoints now write the run row
+  two could each hold one row and wait for the other. MySQL rolled back the
+  checkpoint (SQLSTATE 40001) and its automatic retry rolled back too, so the step
+  job ended without its checkpoint. Postgres rolled back the closer (SQLSTATE
+  40P01): `signal()` threw `deadlock detected`, and a wait timeout closed by
+  `swarm:recover` was logged as `Deadlock detected` and left open. Both checkpoints now write the run row
   first, under the step's lease, then the context and history rows, so a closer
   arriving mid-checkpoint waits for the checkpoint to commit and publishes after it.
   One extra update of the run row per step checkpoint. No migration and no
