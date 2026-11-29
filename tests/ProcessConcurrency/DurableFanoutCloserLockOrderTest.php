@@ -172,7 +172,7 @@ function fanoutCloserHoldingFanOut(string $runId, string $token, array $branches
             LockBarrier::signal($dir, 'fanout-holds', (string) $me);
             $closer = (int) LockBarrier::await($dir, 'closer-started');
             $contended = LockBarrier::awaitBlockedBy($closer, $me);
-            $waitingOn = $contended ? FanoutCloserWorker::waitingOn($closer) : null;
+            $waitingOn = $contended ? LockBarrier::waitingOn($closer) : null;
             $locks = $contended ? null : LockBarrier::lockWaitSnapshot();
         };
 

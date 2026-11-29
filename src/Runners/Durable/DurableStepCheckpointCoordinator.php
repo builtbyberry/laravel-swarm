@@ -86,18 +86,14 @@ class DurableStepCheckpointCoordinator
             && $hierarchicalResult->waitingParentNodeId !== null;
 
         // Checkpoint and declared-boundary persistence share one transaction; effects
-        // are collected and run after commit. Ordinary path lock inventory:
-        // history -> run (guardedUpdate) -> optional stream seal -> run (createWait
-        // relock) -> generation update -> wait insert -> history. No step outbox
-        // entry is written at an entered boundary; without one, history -> run ->
-        // optional stream seal -> step outbox is the ordinary enqueue path. The
-        // hierarchical checkpoint also writes artifacts, node output and context
-        // before its guarded run update; native message consumption precedes the
-        // boundary. Those writes roll back with a failed persistence attempt.
-        // Closers take wait -> run -> context/history. That history-before-run
-        // inversion against closers is known and not changed here;
-        // transaction retries recover victims, they do not remove the lock cycle.
-        // See DurableRunRecorder and DurableSignalHandler for the owning writes.
+        // are collected and run after commit. The callback below runs inside the
+        // checkpoint transaction, which takes the run row first (#655): the recorder
+        // through DurableRunRecorder::lockOwnedRun(), a branch wait through
+        // DurableHierarchicalCoordinator::checkpointBranchWait(). The callback consumes
+        // native messages, then enters the durable boundary if one applies, then writes
+        // the branch outbox entries (or holds) of a fan-out; with no fan-out and no
+        // boundary entered, it writes the step outbox entry. Those writes roll back with
+        // a failed persistence attempt.
         $stepEntries = [];
         $branchEntries = [];
         $boundaryEffects = [];

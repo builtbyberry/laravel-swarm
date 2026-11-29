@@ -295,6 +295,25 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **A durable step's checkpoint takes the run row first, so it no longer deadlocks
+  with a signal, wait timeout or child outcome closing a wait on the same run
+  (#655).** The sequential checkpoint wrote the run's history row before its run row,
+  and the hierarchical checkpoint (generated and static) wrote the history and context
+  rows before it. A wait closer takes the run row, then the context and history rows
+  it publishes to. With a wait open while the step still held its history lease, the
+  two could each hold one row and wait for the other. MySQL rolled back the
+  checkpoint (SQLSTATE 40001) and its automatic retry rolled back too, so the step
+  job ended without its checkpoint. Postgres rolled back the closer (SQLSTATE
+  40P01): `signal()` threw `deadlock detected`, and a wait timeout closed by
+  `swarm:recover` was logged as `Deadlock detected` and left open. Both checkpoints now write the run row
+  first, under the step's lease, then the context and history rows, so a closer
+  arriving mid-checkpoint waits for the checkpoint to commit and publishes after it.
+  One extra update of the run row per step checkpoint. No migration and no
+  configuration. The fix holds once every step worker runs this version. A
+  checkpoint that enters a declared `#[DurableWait]` boundary can still deadlock
+  with a closer of another wait on MySQL; that is tracked separately (#662). See
+  [UPGRADING](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#a-wait-closing-while-its-run-fans-out).
+
 - **A durable step that opens a wait and then fails is retried once, after the
   wait closes (#653).** A step that called `wait()` or dispatched a child swarm and
   then threw a retryable exception lost its retry: the retry rolled back because
