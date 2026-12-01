@@ -273,7 +273,10 @@ interface DurableRunStore
     public function createWait(string $runId, string $name, ?string $reason = null, ?int $timeoutSeconds = null, array $metadata = []): void;
 
     /**
-     * Close the named open wait with a signal. When it was the run's last open wait,
+     * Close the named open wait with a signal: every open wait of the name closes,
+     * consumes the signal and is linked to it. Returns true when at least one wait was
+     * closed (#664: several are one close, decided as a single one). When it was the
+     * run's last open wait,
      * a run waiting at a branch boundary (branch rows under its current node) stays
      * `waiting` — its join is released through releaseWaitingRunForJoin() — and any
      * other waiting run moves to `pending`. The same holds for
@@ -292,7 +295,10 @@ interface DurableRunStore
 
     /**
      * Close the named open wait with an outcome (a child swarm finishing), with the
-     * same last-wait rule as releaseWaitWithSignal().
+     * same last-wait rule as releaseWaitWithSignal(). Returns true when the outcome was
+     * applied to at least one open wait of the name. Only a status that moves the row
+     * out of `waiting` (every `child_*` status the package writes) closes it; another
+     * status can leave it open.
      *
      * @param  array<string, mixed>  $outcome
      */
@@ -315,7 +321,9 @@ interface DurableRunStore
 
     /**
      * Close the named wait as timed out, with the same last-wait rule as
-     * releaseWaitWithSignal().
+     * releaseWaitWithSignal(). Every open wait of the name whose deadline has passed
+     * closes; one still within its deadline stays open. Returns true when at least one
+     * was closed.
      */
     public function releaseTimedOutWait(string $runId, string $name): bool;
 

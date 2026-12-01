@@ -329,13 +329,40 @@ alone, as before this release, including on the close that sets it. Calling
 `releaseWaitWithOutcome()` with a status that does not start with `child_` sets that
 run's count to `NULL` whenever its update reports at least one row, because such a status
 may leave the wait open. The method still
-returns the same affected-row result as before. The run-row write the count makes
+returns the same affected-row result as before for a single wait; a call that reaches
+several open waits of the name returns `true` (see
+[Closing several waits of one name](#closing-several-waits-of-one-name-664)). The run-row write the count makes
 (`NULL` or a decrement) means later ordinary reads in the same transaction see the
 current run row, for example `cancelled` instead of a stale `waiting`.
 
 This rollout replaces the "run the migration, then replace" order in
 [A wait closed inside an older application transaction](#a-wait-closed-inside-an-older-application-transaction)
 for this release: drain first.
+
+### Closing several waits of one name (#664)
+
+`releaseWaitWithSignal()`, `releaseTimedOutWait()` and `releaseWaitWithOutcome()` close
+every open wait of the given name. A timeout closes only those whose deadline has passed.
+When the call closes more than one, it now returns `true` and decides the run as a
+single close does: the run moves on when no open wait is left, or stays `waiting`
+otherwise. Before, it returned `false` and left the run as it was. A caller that reads
+`false` as "this close did not happen" now gets `true` for a close that did.
+
+What `true` means for each method:
+
+- `releaseWaitWithSignal()`: at least one open wait of the name was closed, and the
+  signal was consumed and linked to each closed wait.
+- `releaseTimedOutWait()`: at least one open wait of the name whose deadline had passed
+  was closed. Waits of that name still within their deadline stay open.
+- `releaseWaitWithOutcome()`: the outcome was applied to at least one open wait of the
+  name. Only a status that moves the row out of `waiting` (every `child_*` status the
+  package writes) closes it. As before, any other status sets the run's open-wait count
+  to `NULL`.
+
+A store that overrides one of these methods keeps its own behaviour. A run that an
+earlier version left `waiting` this way is found by the query in
+[The last wait close always continues the run](#the-last-wait-close-always-continues-the-run-656),
+and is handled the same way.
 
 ### A step that fails over its own open wait holds its retry (#653)
 

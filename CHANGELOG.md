@@ -295,6 +295,35 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **Closing several open waits of one name continues the run (#664).** A run can
+  have more than one open wait with the same name. A signal recorded before it is
+  accepted, a wait timeout, or a child outcome closes all of them at once (a timeout
+  closes only those whose deadline has passed). Before, such a close returned
+  `false`, so the closed waits were committed without the outcome being written to
+  the run's context or history. The run was also not moved on, and when those were
+  its last open waits it stayed `waiting` with nothing left to wait for.
+  `releaseWaitWithSignal()`, `releaseTimedOutWait()` and `releaseWaitWithOutcome()`
+  now return `true` for such a close, decide the run exactly as for a single close,
+  and their callers publish the outcome and queue the next step once. Signal
+  acceptance through `acceptSignal()` still refuses a name with more than one open
+  wait. See
+  [Closing several waits of one name](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#closing-several-waits-of-one-name-664).
+
+- **A child wait opened again after its child's outcome was delivered continues
+  the parent when it closes (#664).** The child-outcome event is still announced
+  once per child. Before, the second delivery closed the wait and wrote the
+  outcome, but queued no step and released no branch join, so the parent could be
+  left waiting.
+
+- **A wait closer can queue a step that a checkpoint already queued (note, #658
+  withdrawn).** When a step checkpoints while one of its waits is still open and
+  that wait then closes, a second job for the same step can be queued. It does
+  nothing while the first job holds the step's lease, or once the run has moved
+  past that step. If the first worker stalls past its lease, the second job can run
+  the step again. That is the same re-run `swarm:recover` already makes for an
+  expired lease, which the second job can reach before recovery's grace period
+  ends.
+
 - **A wait timeout or child outcome delivered inside your application's own
   transaction takes its own savepoint, as a signal's acceptance does (#666).**
   When `recover()` runs inside a database transaction your application opened, or a
