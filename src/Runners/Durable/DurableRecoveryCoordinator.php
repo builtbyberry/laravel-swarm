@@ -171,9 +171,11 @@ class DurableRecoveryCoordinator
             // write would then clobber. A run fanning out at that moment takes the run row
             // first, so this waits for it rather than deadlocking with it. Should the
             // transaction still fail (a lock timeout, a deadlock with something else), it is
-            // rolled back — inside an application transaction, to the closure's own
-            // savepoint: the wait stays open, it is reported here, and the next sweep times
-            // it out again. No other run is affected.
+            // rolled back: the wait stays open, it is reported here, and the next sweep times
+            // it out again. No other run is affected. Inside an application transaction that
+            // survives the failure (a lock timeout), only the closure's own savepoint is
+            // rolled back; a MySQL deadlock instead ends the whole application transaction,
+            // and the savepoint with it, which the closer reports as a warning.
             try {
                 $updated = $this->closeTimedOutWait($wait, $waitName);
             } catch (Throwable $exception) {
