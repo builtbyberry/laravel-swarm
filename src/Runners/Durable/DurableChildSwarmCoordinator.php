@@ -406,12 +406,14 @@ class DurableChildSwarmCoordinator
      * parent. Returns false when the wait was no longer open or the outcome was already
      * delivered.
      *
-     * Inside an application's own transaction (a recover() call the application makes
-     * there) the delivery takes its own savepoint, as a signal's acceptance does: a failure
-     * part-way — a lock-wait timeout on the context write the application catches before
-     * committing — undoes the closed wait, the parent's move and the history together,
-     * without relying on Laravel to roll the nested transaction back. The wait stays open
-     * and a later recovery delivers the outcome once.
+     * Inside an application's own transaction — a recover() call the application makes
+     * there, or a child run finishing there (a sync queue reaches this through
+     * markChildTerminalIfNeeded()) — the delivery takes its own savepoint, as a signal's
+     * acceptance does: a failure part-way (say a lock-wait timeout on the context write)
+     * undoes the closed wait, the parent's move and the history together, without relying
+     * on Laravel to roll the nested transaction back. The failure still reaches the caller,
+     * so an application that catches it and commits commits none of the delivery; the wait
+     * stays open and a later recovery delivers the outcome once.
      *
      * @param  array<string, mixed>  $parent
      * @param  array<string, mixed>  $child
@@ -466,6 +468,8 @@ class DurableChildSwarmCoordinator
      * Reports a savepoint that could not be rolled back after a failed child outcome
      * delivery inside an application transaction (after a real deadlock MySQL has already
      * rolled the whole transaction back): the application must not commit it.
+     *
+     * @return Closure(Throwable): void
      */
     protected function reportChildRollbackFailure(string $parentRunId, string $childRunId, string $waitName): Closure
     {

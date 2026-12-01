@@ -12,9 +12,10 @@ use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
+use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\Boundary\RecordingLogger;
+use Illuminate\Database\DeadlockException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
-use Psr\Log\AbstractLogger;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -24,9 +25,11 @@ use Psr\Log\LoggerInterface;
  * back — the closer reports it, naming the run and the wait, so the application knows
  * not to commit, and its usual failure handling still runs.
  *
- * The context write here ends the whole transaction underneath, as such a deadlock does
- * (see ApplicationTransactionBoundaryTest). The real lock-wait timeout, whose savepoint
- * does roll back, is covered on MySQL and Postgres in
+ * The context write here does what a MySQL deadlock does: the whole transaction is rolled
+ * back underneath and the driver error is a deadlock, so Laravel takes its concurrency
+ * path (its own savepoint rollback fails and is swallowed; DeadlockException is thrown)
+ * and the closer's savepoint no longer exists. The real lock-wait timeout, whose
+ * savepoint does roll back, is covered on MySQL and Postgres in
  * tests/ProcessConcurrency/DurableCloserApplicationBoundaryTest.php.
  */
 beforeEach(function (): void {
@@ -48,28 +51,17 @@ afterEach(function (): void {
     DB::purge();
 });
 
+const CLOSER_ROLLBACK_FAILURE_DEADLOCK = 'SQLSTATE[40001]: Serialization failure: 1213 Deadlock found when trying to get lock; try restarting transaction';
+
 /**
- * Binds, before anything resolves the manager (its collaborators capture both), a logger
- * that records every entry and a context store whose write for $runId ends the whole
- * transaction underneath and then fails.
- *
- * @return ArrayObject<int, array{level: string, message: string, context: array<string, mixed>}>
+ * Binds, before anything resolves the manager (its collaborators capture both), a
+ * recording logger and a context store whose write for $runId ends the whole transaction
+ * underneath and then fails with a deadlock.
  */
-function closerRollbackFailureBind(string $runId): ArrayObject
+function closerRollbackFailureBind(string $runId): RecordingLogger
 {
-    /** @var ArrayObject<int, array{level: string, message: string, context: array<string, mixed>}> $entries */
-    $entries = new ArrayObject;
-
-    app()->instance(LoggerInterface::class, new class($entries) extends AbstractLogger
-    {
-        /** @param ArrayObject<int, array{level: string, message: string, context: array<string, mixed>}> $entries */
-        public function __construct(private ArrayObject $entries) {}
-
-        public function log($level, string|Stringable $message, array $context = []): void
-        {
-            $this->entries[] = ['level' => (string) $level, 'message' => (string) $message, 'context' => $context];
-        }
-    });
+    $logger = new RecordingLogger;
+    app()->instance(LoggerInterface::class, $logger);
 
     app()->instance(ContextStore::class, new class($runId, DB::connection(), config(), app(SwarmPersistenceCipher::class)) extends DatabaseContextStore
     {
@@ -81,11 +73,9 @@ function closerRollbackFailureBind(string $runId): ArrayObject
         public function put(RunContext $context, int $ttlSeconds): void
         {
             if ($context->runId === $this->failFor && $this->connection->transactionLevel() > 1) {
-                // What a MySQL deadlock does: the whole transaction is rolled back
-                // underneath, so the closer's savepoint no longer exists.
                 $this->connection->getPdo()->rollBack();
 
-                throw new RuntimeException('deadlock on the context write');
+                throw new PDOException(CLOSER_ROLLBACK_FAILURE_DEADLOCK);
             }
 
             parent::put($context, $ttlSeconds);
@@ -94,16 +84,7 @@ function closerRollbackFailureBind(string $runId): ArrayObject
 
     app()->forgetInstance(DurableSwarmManager::class);
 
-    return $entries;
-}
-
-/**
- * @param  ArrayObject<int, array{level: string, message: string, context: array<string, mixed>}>  $entries
- * @return array<int, array{level: string, message: string, context: array<string, mixed>}>
- */
-function closerRollbackFailureEntries(ArrayObject $entries, string $contains): array
-{
-    return array_values(array_filter($entries->getArrayCopy(), fn (array $entry): bool => str_contains($entry['message'], $contains)));
+    return $logger;
 }
 
 test('a wait timeout whose savepoint cannot be rolled back reports it, and recovery still skips the wait', function (): void {
@@ -114,22 +95,28 @@ test('a wait timeout whose savepoint cannot be rolled back reports it, and recov
     DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'approval')->update(['timeout_at' => $past]);
     DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['wait_timeout_at' => $past]);
 
-    $entries = closerRollbackFailureBind($runId);
+    $logger = closerRollbackFailureBind($runId);
 
     DB::beginTransaction();
     // Recovery catches a failed timeout and goes on: nothing escapes.
     app(DurableSwarmManager::class)->recover(runId: $runId);
 
-    $reported = closerRollbackFailureEntries($entries, 'could not roll a failed durable wait timeout back to its savepoint');
-    $skipped = closerRollbackFailureEntries($entries, 'skipping a timed-out durable wait during recovery');
+    $dump = json_encode($logger->entries);
+    $reported = $logger->containing('could not roll a failed durable wait timeout back to its savepoint');
+    $skipped = $logger->containing('skipping a timed-out durable wait during recovery');
 
-    expect($reported)->toHaveCount(1, json_encode($entries->getArrayCopy()))
+    expect($reported)->toHaveCount(1, $dump)
         ->and($reported[0]['level'])->toBe('warning')
         ->and($reported[0]['context']['run_id'])->toBe($runId)
         ->and($reported[0]['context']['wait_name'])->toBe('approval')
-        ->and($reported[0]['context']['exception'])->toBeString()
-        ->and($skipped)->toHaveCount(1)
-        ->and($skipped[0]['context']['run_id'])->toBe($runId);
+        // The savepoint's own rollback failed: the transaction was already gone.
+        ->and($reported[0]['context']['exception'])->toBe(PDOException::class)
+        // The original failure is what recovery logs and skips.
+        ->and($skipped)->toHaveCount(1, $dump)
+        ->and($skipped[0]['context']['run_id'])->toBe($runId)
+        ->and($skipped[0]['context']['wait_name'])->toBe('approval')
+        ->and($skipped[0]['context']['exception'])->toBe(DeadlockException::class)
+        ->and($skipped[0]['context']['message'])->toBe(CLOSER_ROLLBACK_FAILURE_DEADLOCK);
 });
 
 test('a child outcome whose savepoint cannot be rolled back reports it, and the failure still reaches the caller', function (): void {
@@ -142,7 +129,7 @@ test('a child outcome whose savepoint cannot be rolled back reports it, and the 
     expect(app(DurableRunStore::class)->updateChildRun($childRunId, 'completed', 'child-output'))->toBeTrue()
         ->and(array_column(app(DurableRunStore::class)->parentsWaitingOnTerminalChildren(runId: $runId), 'run_id'))->toBe([$runId]);
 
-    $entries = closerRollbackFailureBind($runId);
+    $logger = closerRollbackFailureBind($runId);
     $escaped = null;
 
     DB::beginTransaction();
@@ -153,14 +140,17 @@ test('a child outcome whose savepoint cannot be rolled back reports it, and the 
         $escaped = $e;
     }
 
-    $reported = closerRollbackFailureEntries($entries, 'could not roll a failed durable child outcome delivery back to its savepoint');
+    $reported = $logger->containing('could not roll a failed durable child outcome delivery back to its savepoint');
 
-    // As before #666, a failed delivery escapes recover(); only the report is new.
-    expect($escaped)->toBeInstanceOf(Throwable::class)
-        ->and($reported)->toHaveCount(1, json_encode($entries->getArrayCopy()))
+    // As before #666, a failed delivery escapes recover() — the original deadlock, not
+    // the savepoint's rollback failure; only the report is new.
+    expect($escaped)->toBeInstanceOf(DeadlockException::class)
+        ->and($escaped?->getMessage())->toBe(CLOSER_ROLLBACK_FAILURE_DEADLOCK)
+        ->and($escaped?->getPrevious())->toBeInstanceOf(PDOException::class)
+        ->and($reported)->toHaveCount(1, json_encode($logger->entries))
         ->and($reported[0]['level'])->toBe('warning')
         ->and($reported[0]['context']['parent_run_id'])->toBe($runId)
         ->and($reported[0]['context']['child_run_id'])->toBe($childRunId)
         ->and($reported[0]['context']['wait_name'])->toBe('child:'.$childRunId)
-        ->and($reported[0]['context']['exception'])->toBeString();
+        ->and($reported[0]['context']['exception'])->toBe(PDOException::class);
 });
