@@ -295,8 +295,8 @@ interface DurableRunStore
 
     /**
      * Close the named open wait with an outcome (a child swarm finishing), with the
-     * same last-wait rule as releaseWaitWithSignal(). Returns true when the outcome was
-     * applied to at least one open wait of the name. Only a status that moves the row
+     * same last-wait rule as releaseWaitWithSignal(). Returns true when its update reports at
+     * least one affected row among the open waits of the name. Only a status that moves the row
      * out of `waiting` (every `child_*` status the package writes) closes it; another
      * status can leave it open.
      *

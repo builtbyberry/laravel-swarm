@@ -329,8 +329,8 @@ alone, as before this release, including on the close that sets it. Calling
 `releaseWaitWithOutcome()` with a status that does not start with `child_` sets that
 run's count to `NULL` whenever its update reports at least one row, because such a status
 may leave the wait open. The method still
-returns the same affected-row result as before for a single wait; a call that reaches
-several open waits of the name returns `true` (see
+returns `true` exactly when its update reports at least one affected row, now also
+when that update reaches several open waits of the name (see
 [Closing several waits of one name](#closing-several-waits-of-one-name-664)). The run-row write the count makes
 (`NULL` or a decrement) means later ordinary reads in the same transaction see the
 current run row, for example `cancelled` instead of a stale `waiting`.
@@ -344,8 +344,10 @@ for this release: drain first.
 `releaseWaitWithSignal()`, `releaseTimedOutWait()` and `releaseWaitWithOutcome()` close
 every open wait of the given name. A timeout closes only those whose deadline has passed.
 When the call closes more than one, it now returns `true` and decides the run as a
-single close does: the run moves on when no open wait is left, or stays `waiting`
-otherwise. Before, it returned `false` and left the run as it was. A caller that reads
+single close does. A waiting run with no open wait left moves to `pending`, unless it is
+at a branch boundary, where it stays `waiting` for its join. A paused run stays paused
+until it is resumed. A run with another wait still open stays `waiting`. The package's
+own callers queue the next step only for a run that moved to `pending`. Before, it returned `false` and left the run as it was. A caller that reads
 `false` as "this close did not happen" now gets `true` for a close that did.
 
 What `true` means for each method:
@@ -354,8 +356,10 @@ What `true` means for each method:
   signal was consumed and linked to each closed wait.
 - `releaseTimedOutWait()`: at least one open wait of the name whose deadline had passed
   was closed. Waits of that name still within their deadline stay open.
-- `releaseWaitWithOutcome()`: the outcome was applied to at least one open wait of the
-  name. Only a status that moves the row out of `waiting` (every `child_*` status the
+- `releaseWaitWithOutcome()`: the update reported at least one affected row among the
+  open waits of the name. A status that leaves the row `waiting` can report none: on
+  MySQL, a repeat of the same outcome within the same second changes no value and
+  returns `false`. Only a status that moves the row out of `waiting` (every `child_*` status the
   package writes) closes it. As before, any other status sets the run's open-wait count
   to `NULL`.
 

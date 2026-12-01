@@ -303,15 +303,21 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   the run's context or history. The run was also not moved on, and when those were
   its last open waits it stayed `waiting` with nothing left to wait for.
   `releaseWaitWithSignal()`, `releaseTimedOutWait()` and `releaseWaitWithOutcome()`
-  now return `true` for such a close, decide the run exactly as for a single close,
-  and their callers publish the outcome and queue the next step once. Signal
+  now return `true` for such a close and decide the run exactly as a single close
+  does. Their callers write the outcome, and continue the run only when that close
+  lets it go on: they queue the next step once when no open wait is left, or release
+  a branch join once it is ready. A run with another wait still open keeps waiting,
+  and a paused run stays paused until it is resumed. Signal
   acceptance through `acceptSignal()` still refuses a name with more than one open
   wait. See
   [Closing several waits of one name](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#closing-several-waits-of-one-name-664).
 
 - **A child wait opened again after its child's outcome was delivered continues
   the parent when it closes (#664).** The child-outcome event is still announced
-  once per child. Before, the second delivery closed the wait and wrote the
+  only on the child's first committed delivery. As before, a delivery made by
+  `recover()` inside your application's transaction announces the event before that
+  transaction commits. If your application then rolls the transaction back, a later
+  recovery delivers and announces it again. Before, the second delivery closed the wait and wrote the
   outcome, but queued no step and released no branch join, so the parent could be
   left waiting.
 
