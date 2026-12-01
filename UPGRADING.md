@@ -347,7 +347,9 @@ When the call closes more than one, it now returns `true` and decides the run as
 single close does. A waiting run with no open wait left moves to `pending`, unless it is
 at a branch boundary, where it stays `waiting` for its join. A paused run stays paused
 until it is resumed. A run with another wait still open stays `waiting`. The package's
-own callers queue the next step only for a run that moved to `pending`. Before, it returned `false` and left the run as it was. A caller that reads
+own callers queue the next step only for a run that moved to `pending` with no retry
+deadline still ahead of it. A run that holds one (#653) is queued by recovery once the
+deadline is due. Before, it returned `false` and left the run as it was. A caller that reads
 `false` as "this close did not happen" now gets `true` for a close that did.
 
 What `true` means for each method:
@@ -358,8 +360,9 @@ What `true` means for each method:
   was closed. Waits of that name still within their deadline stay open.
 - `releaseWaitWithOutcome()`: the update reported at least one affected row among the
   open waits of the name. A status that leaves the row `waiting` can report none: on
-  MySQL, a repeat of the same outcome within the same second changes no value and
-  returns `false`. Only a status that moves the row out of `waiting` (every `child_*` status the
+  MySQL, a repeat of the same outcome within the same second changes no value, so it
+  returns `false` unless the connection reports matched rows
+  (`PDO::MYSQL_ATTR_FOUND_ROWS`), in which case it returns `true`. Only a status that moves the row out of `waiting` (every `child_*` status the
   package writes) closes it. As before, any other status sets the run's open-wait count
   to `NULL`.
 

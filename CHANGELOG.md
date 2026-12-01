@@ -305,8 +305,9 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   `releaseWaitWithSignal()`, `releaseTimedOutWait()` and `releaseWaitWithOutcome()`
   now return `true` for such a close and decide the run exactly as a single close
   does. Their callers write the outcome, and continue the run only when that close
-  lets it go on: they queue the next step once when no open wait is left, or release
-  a branch join once it is ready. A run with another wait still open keeps waiting,
+  lets it go on: they queue the next step once when no open wait is left (a run that
+  still holds a retry deadline ahead of it, #653, is queued by recovery once the
+  deadline is due), or release a branch join once it is ready. A run with another wait still open keeps waiting,
   and a paused run stays paused until it is resumed. Signal
   acceptance through `acceptSignal()` still refuses a name with more than one open
   wait. See
