@@ -295,6 +295,19 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **A wait timeout or child outcome delivered inside your application's own
+  transaction takes its own savepoint, as a signal's acceptance does (#666).**
+  When `recover()` runs inside a database transaction your application opened, and
+  closing a timed-out wait or delivering a finished child's outcome fails part-way
+  (for example a lock-wait timeout on the run's context that your application
+  catches before it commits), the closed wait, the run's move and the history are
+  now undone together. The wait stays open and a later recovery delivers it exactly
+  once. This is a safety net: Laravel 13.40 and later, which this package requires,
+  already roll the inner transaction back in that case. The closers no longer rely
+  on that, and older handling, which rethrew without the rollback, is covered by an
+  emulated test. If the savepoint itself cannot be rolled back (after a real
+  deadlock the database has already ended the whole transaction), a warning names
+  the run and the wait: do not commit that transaction.
 - **A durable step's checkpoint takes the run row first, so it no longer deadlocks
   with a signal, wait timeout or child outcome closing a wait on the same run
   (#655).** The sequential checkpoint wrote the run's history row before its run row,

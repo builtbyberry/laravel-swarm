@@ -17,7 +17,9 @@ use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableChildRun;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
+use BuiltByBerry\LaravelSwarm\Support\ApplicationTransactionBoundary;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Carbon\CarbonImmutable;
 use Closure;
@@ -35,6 +37,8 @@ use Throwable;
  */
 class DurableChildSwarmCoordinator
 {
+    use SafeReporting;
+
     protected mixed $afterChildIntentHook = null;
 
     public function __construct(
@@ -402,49 +406,78 @@ class DurableChildSwarmCoordinator
      * parent. Returns false when the wait was no longer open or the outcome was already
      * delivered.
      *
+     * Inside an application's own transaction (a recover() call the application makes
+     * there) the delivery takes its own savepoint, as a signal's acceptance does: a failure
+     * part-way — a lock-wait timeout on the context write the application catches before
+     * committing — undoes the closed wait, the parent's move and the history together,
+     * without relying on Laravel to roll the nested transaction back. The wait stays open
+     * and a later recovery delivers the outcome once.
+     *
      * @param  array<string, mixed>  $parent
      * @param  array<string, mixed>  $child
      */
     protected function reconcileTerminalChild(array $parent, array $child, string $waitName): bool
     {
-        return $this->connection->transaction(function () use ($parent, $child, $waitName): bool {
-            if (! $this->durableRuns->releaseWaitWithOutcome($parent['run_id'], $waitName, 'child_'.$child['status'], [
-                'status' => $child['status'],
-                'child_run_id' => $child['child_run_id'],
-                'timed_out' => false,
-            ])) {
-                return false;
-            }
+        return ApplicationTransactionBoundary::run(
+            $this->connection,
+            fn (): bool => $this->connection->transaction(function () use ($parent, $child, $waitName): bool {
+                if (! $this->durableRuns->releaseWaitWithOutcome($parent['run_id'], $waitName, 'child_'.$child['status'], [
+                    'status' => $child['status'],
+                    'child_run_id' => $child['child_run_id'],
+                    'timed_out' => false,
+                ])) {
+                    return false;
+                }
 
-            $context = $this->runs->loadContextForUpdate($parent['run_id']);
-            $children = is_array($context->metadata['durable_child_runs'] ?? null) ? $context->metadata['durable_child_runs'] : [];
-            $children[$child['child_run_id']] = [
-                'status' => $child['status'],
-                'child_swarm_class' => $child['child_swarm_class'],
-            ];
-            $context->mergeMetadata(['durable_child_runs' => $children]);
-            $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
+                $context = $this->runs->loadContextForUpdate($parent['run_id']);
+                $children = is_array($context->metadata['durable_child_runs'] ?? null) ? $context->metadata['durable_child_runs'] : [];
+                $children[$child['child_run_id']] = [
+                    'status' => $child['status'],
+                    'child_swarm_class' => $child['child_swarm_class'],
+                ];
+                $context->mergeMetadata(['durable_child_runs' => $children]);
+                $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
 
-            // History follows the parent: it stays waiting while another wait is open or
-            // the parent is still at its branch boundary, and is written before any join
-            // is released.
-            $updated = $this->runs->requireRun($parent['run_id']);
-            $this->historyStore->syncDurableState($parent['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
+                // History follows the parent: it stays waiting while another wait is open or
+                // the parent is still at its branch boundary, and is written before any join
+                // is released.
+                $updated = $this->runs->requireRun($parent['run_id']);
+                $this->historyStore->syncDurableState($parent['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
 
-            if (! $this->durableRuns->markChildTerminalEventDispatched((string) $child['child_run_id'])) {
-                return false;
-            }
+                if (! $this->durableRuns->markChildTerminalEventDispatched((string) $child['child_run_id'])) {
+                    return false;
+                }
 
-            if ($this->runs->closerDispatchesStep($updated)) {
-                $this->eager->enqueueStep($parent['run_id'], (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
-            } elseif ($updated['status'] === 'waiting') {
-                // Never inside this transaction: the join release locks the parent's other
-                // open waits, and this transaction already holds the parent row.
-                $this->joinRelease->releaseAfterCommit($parent['run_id']);
-            }
+                if ($this->runs->closerDispatchesStep($updated)) {
+                    $this->eager->enqueueStep($parent['run_id'], (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
+                } elseif ($updated['status'] === 'waiting') {
+                    // Never inside this transaction: the join release locks the parent's other
+                    // open waits, and this transaction already holds the parent row.
+                    $this->joinRelease->releaseAfterCommit($parent['run_id']);
+                }
 
-            return true;
-        });
+                return true;
+            }),
+            $this->reportChildRollbackFailure((string) $parent['run_id'], (string) $child['child_run_id'], $waitName),
+        );
+    }
+
+    /**
+     * Reports a savepoint that could not be rolled back after a failed child outcome
+     * delivery inside an application transaction (after a real deadlock MySQL has already
+     * rolled the whole transaction back): the application must not commit it.
+     */
+    protected function reportChildRollbackFailure(string $parentRunId, string $childRunId, string $waitName): Closure
+    {
+        return function (Throwable $rollbackFailure) use ($parentRunId, $childRunId, $waitName): void {
+            $this->safeLog($this->logger, 'warning', 'laravel-swarm: could not roll a failed durable child outcome delivery back to its savepoint inside the application transaction; do not commit that transaction.', [
+                'parent_run_id' => $parentRunId,
+                'child_run_id' => $childRunId,
+                'wait_name' => $waitName,
+                'exception' => $rollbackFailure::class,
+                'message' => $rollbackFailure->getMessage(),
+            ]);
+        };
     }
 
     public function cancelActiveChildren(string $parentRunId, callable $cancelChild): void
