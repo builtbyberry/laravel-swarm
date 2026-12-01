@@ -170,9 +170,10 @@ test('an outcome that is not a child outcome stops counting the run and keeps to
         ->and(openWaitCountIntents($runId))->toBe([]);
 });
 
-test('closing several open waits of one name subtracts all of them and still returns false', function (string $closer): void {
-    $runId = openWaitCountRun(['twin', 'twin', 'other'], timeoutSeconds: 60);
+test('closing several open waits of one name closes all of them and moves the run like any close (#664)', function (string $closer, array $waits, int $count, string $status): void {
+    $runId = openWaitCountRun($waits, timeoutSeconds: 60);
     $store = openWaitCountStore();
+    $before = openWaitCountIntents($runId);
 
     $result = match ($closer) {
         'recorded signal' => $store->releaseWaitWithSignal($runId, 'twin', (int) $store->recordSignal($runId, 'twin', ['ok' => true])['id']),
@@ -184,19 +185,29 @@ test('closing several open waits of one name subtracts all of them and still ret
         })(),
     };
 
-    expect($result)->toBeFalse()
-        ->and(openWaitCountReal($runId))->toBe(1)
-        ->and(openWaitCount($runId))->toBe(1);
-})->with(['recorded signal', 'child outcome', 'timeout']);
+    // The store moves the run; queueing the step is its publisher's job, so a direct
+    // close queues nothing (as the single-wait close below).
+    expect($result)->toBeTrue()
+        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'twin')->where('status', 'waiting')->count())->toBe(0)
+        ->and(openWaitCountReal($runId))->toBe($count)
+        ->and(openWaitCount($runId))->toBe($count)
+        ->and(openWaitCountStatus($runId))->toBe($status)
+        ->and(openWaitCountIntents($runId))->toBe($before);
+})->with(['recorded signal', 'child outcome', 'timeout'])->with([
+    'the last waits' => [['twin', 'twin'], 0, 'pending'],
+    'with another wait open' => [['twin', 'twin', 'other'], 1, 'waiting'],
+]);
 
-test('a timeout subtracts only the expired waits of the name', function (): void {
+test('a timeout closes only the expired waits of the name and reports the close (#664)', function (): void {
     $runId = openWaitCountRun(['timer', 'timer', 'timer'], timeoutSeconds: 60);
     $ids = DB::table('swarm_durable_waits')->where('run_id', $runId)->orderBy('id')->pluck('id')->all();
     DB::table('swarm_durable_waits')->whereIn('id', [$ids[0], $ids[1]])->update(['timeout_at' => Carbon::now('UTC')->subMinute()]);
 
-    expect(openWaitCountStore()->releaseTimedOutWait($runId, 'timer'))->toBeFalse()
+    expect(openWaitCountStore()->releaseTimedOutWait($runId, 'timer'))->toBeTrue()
+        ->and(DB::table('swarm_durable_waits')->where('id', $ids[2])->value('status'))->toBe('waiting')
         ->and(openWaitCountReal($runId))->toBe(1)
-        ->and(openWaitCount($runId))->toBe(1);
+        ->and(openWaitCount($runId))->toBe(1)
+        ->and(openWaitCountStatus($runId))->toBe('waiting');
 });
 
 test('a signal that is not accepted leaves the count as it was', function (string $case): void {

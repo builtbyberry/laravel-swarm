@@ -2331,16 +2331,10 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 return false;
             }
 
-            if ($closed !== 1) {
-                // Several open waits of this name were closed and commit as they are; the
-                // run's count still has to lose them.
-                $this->accountClosedWaits($runId, $closed);
-
-                return false;
-            }
-
+            // Every open wait of this name closes with the signal, linked to it (#664): when
+            // several were open, the run is decided and reported exactly as for one.
             $this->consumeSignal($signalId, $timestamp);
-            $this->accountClosedWaits($runId, 1);
+            $this->accountClosedWaits($runId, $closed);
             $this->syncRunWaitSummary($runId, $timestamp);
 
             return true;
@@ -2413,10 +2407,8 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             // its wait rows alone.
             $this->accountClosedWaits($runId, $updated, str_starts_with($status, 'child_'));
 
-            if ($updated !== 1) {
-                return false;
-            }
-
+            // Several open waits of this name take the outcome together, and the run is
+            // decided and reported exactly as for one (#664).
             $this->syncRunWaitSummary($runId, $timestamp);
 
             return true;
@@ -2517,12 +2509,9 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 return false;
             }
 
+            // Every expired open wait of this name closes; the run is decided and reported
+            // exactly as for one (#664). A wait of the name still within its deadline stays open.
             $this->accountClosedWaits($runId, $updated);
-
-            if ($updated !== 1) {
-                return false;
-            }
-
             $this->syncRunWaitSummary($runId, $timestamp);
 
             return true;

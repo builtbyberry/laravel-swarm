@@ -388,6 +388,9 @@ class DurableChildSwarmCoordinator
                 continue;
             }
 
+            // The event is announced once per child, on its first delivery. A wait of the
+            // child opened again later still closes and continues the parent (#664), but
+            // the child did not finish again.
             if (! $released) {
                 continue;
             }
@@ -403,8 +406,10 @@ class DurableChildSwarmCoordinator
     /**
      * Deliver one terminal child's outcome to its parent in one transaction: close the
      * child's wait, publish the outcome to the context and history, and continue the
-     * parent. Returns false when the wait was no longer open or the outcome was already
-     * delivered.
+     * parent. Returns whether the child's outcome is to be announced as an event: false
+     * when the wait was no longer open, or when the outcome was already delivered once.
+     * Every close continues the parent, the second delivery to a child wait opened
+     * again included (#664); only the event is announced once.
      *
      * Inside an application's own transaction — a recover() call the application makes
      * there, or a child run finishing there (a sync queue reaches this through
@@ -446,9 +451,9 @@ class DurableChildSwarmCoordinator
                 $updated = $this->runs->requireRun($parent['run_id']);
                 $this->historyStore->syncDurableState($parent['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
 
-                if (! $this->durableRuns->markChildTerminalEventDispatched((string) $child['child_run_id'])) {
-                    return false;
-                }
+                // The marker decides only the event: the continuation below runs for every
+                // close (#664).
+                $firstDelivery = $this->durableRuns->markChildTerminalEventDispatched((string) $child['child_run_id']);
 
                 if ($this->runs->closerDispatchesStep($updated)) {
                     $this->eager->enqueueStep($parent['run_id'], (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
@@ -458,7 +463,7 @@ class DurableChildSwarmCoordinator
                     $this->joinRelease->releaseAfterCommit($parent['run_id']);
                 }
 
-                return true;
+                return $firstDelivery;
             }),
             $this->reportChildRollbackFailure((string) $parent['run_id'], (string) $child['child_run_id'], $waitName),
         );
