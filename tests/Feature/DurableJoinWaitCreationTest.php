@@ -379,6 +379,32 @@ test('wait generation migration preserves populated legacy runs and waits (#614 
     expect((string) DB::table('swarm_durable_runs')->where('run_id', $runId)->value('wait_generation'))->toBe('1');
 });
 
+test('the wait generation migration reads the configured runs table and can run twice (#673)', function (): void {
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('task')->runId;
+    $migration = require dirname(__DIR__, 2).'/database/migrations/2026_11_07_000001_add_wait_generation_to_swarm_durable_runs.php';
+    $schema = DB::getSchemaBuilder();
+    $migration->down();
+    $schema->rename('swarm_durable_runs', 'custom_durable_runs');
+    config()->set('swarm.tables.durable', 'custom_durable_runs');
+
+    try {
+        $migration->up();
+        expect($schema->hasColumn('custom_durable_runs', 'wait_generation'))->toBeTrue()
+            ->and((string) DB::table('custom_durable_runs')->where('run_id', $runId)->value('wait_generation'))->toBe('0');
+
+        $migration->up();
+        $migration->down();
+        expect($schema->hasColumn('custom_durable_runs', 'wait_generation'))->toBeFalse();
+
+        $migration->down();
+        $migration->up();
+        expect($schema->hasColumn('custom_durable_runs', 'wait_generation'))->toBeTrue();
+    } finally {
+        config()->set('swarm.tables.durable', 'swarm_durable_runs');
+        $schema->rename('custom_durable_runs', 'swarm_durable_runs');
+    }
+});
+
 test('failed wait persistence rolls back its creation generation (#614 review)', function (): void {
     $runId = FakeSequentialSwarm::make()->dispatchDurable('task')->runId;
     expect(fn () => app(DurableRunStore::class)->createWait($runId, 'invalid-metadata', metadata: ['not-json' => NAN]))->toThrow(JsonException::class);
