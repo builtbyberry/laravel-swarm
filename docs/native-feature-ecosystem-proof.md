@@ -186,10 +186,10 @@ Each of these is documented in place with a reopen trigger; none is a silent dro
   `PHP 8.4/8.5 - Laravel 13.16 compatibility (Pest 4)` lane was configured with
   lane-scoped ignores for advisories `PKSA-d5tc-s1qs-h781`, `PKSA-b41t-wbzk-9q51`
   and `PKSA-4hy6-m98j-dz9f`. Its reopen trigger fired: the declared Laravel floor
-  moved to 13.40.0, a release none of those advisories affects. The lane and
+  moved to 13.40.0 (since raised to 13.43.0), a release none of those advisories affects. The lane and
   every advisory ignore were removed, and the lowest-dependency jobs now prove
-  the floor at exactly 13.40.0. See
-  [UPGRADING.md](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravel-1340-is-now-the-minimum).
+  the floor at exactly 13.43.0. See
+  [UPGRADING.md](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravel-1343-is-now-the-minimum).
 - **Companion `^0.28` support (release readiness `P12-ECO1`).** The shipped companions
   capped core at `^0.27`; this component's four sanctioned siblings add `^0.28`. Until
   those siblings are merged, tagged, and published, a default-Packagist five-package

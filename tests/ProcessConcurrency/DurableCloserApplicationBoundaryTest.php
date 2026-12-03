@@ -22,7 +22,7 @@ use Illuminate\Support\Facades\DB;
  * delivers the outcome exactly once. The same scenario as DurableSignalAcceptanceAbortTest
  * (#611) for a signal.
  *
- * Laravel 13.40+ (this package's floor) rolls a nested transaction back to its savepoint
+ * Laravel 13.40+ (this package's floor is 13.43) rolls a nested transaction back to its savepoint
  * on a MySQL lock-wait timeout itself, so on a stock connection these tests pass with or
  * without the closers' own savepoint. The "Laravel before 13.40" cases run the worker on
  * a MySQL connection that handles that timeout as Laravel 13.35 did — rethrown without a
