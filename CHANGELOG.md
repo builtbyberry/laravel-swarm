@@ -166,9 +166,9 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Changed
 
-- **BREAKING: the minimum Laravel is 13.40 (#640).** `illuminate/concurrency` is
-  now required at `^13.40`; it was `^13.0`, with an effective floor of 13.16.
-  Laravel 13.0 through 13.39 are affected by `PKSA-yxbx-3c9s-cjt9`
+- **BREAKING: the minimum Laravel is 13.43 (#640, #671).** `illuminate/concurrency`
+  is now required at `^13.43`; it was `^13.0`, with an effective floor of 13.16.
+  Two advisories set the floor. Laravel 13.0 through 13.39 are affected by `PKSA-yxbx-3c9s-cjt9`
   (CVE-2026-128083, "Task Output Injection - Concurrency Process", fixed in
   13.40.0): the `process` concurrency driver treated everything a worker wrote
   to standard output as its result. Swarm writes nothing there itself, but it
@@ -179,9 +179,13 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   made the run return forged text as both agents' output. Live parallel
   streaming, also on 13.16.0, ended with an error on the stray byte and on the
   object envelope, and built no object. On 13.43.0 each of those runs returned
-  its real result. Run
-  `composer update laravel/framework` first if your lock is below 13.40. See
-  [Laravel 13.40 is now the minimum](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravel-1340-is-now-the-minimum).
+  its real result. Laravel 13.0 through 13.42 are also affected by
+  `PKSA-nbbk-znnv-3y2b` (CVE-2026-142611, "Empty array key validation bypass",
+  fixed in 13.43.0). Composer's default advisory policy refuses every affected
+  release, so a 13.40 floor could no longer be installed. We have not assessed
+  whether Swarm's own code reaches the affected validation. Run
+  `composer update laravel/framework` first if your lock is below 13.43. See
+  [Laravel 13.43 is now the minimum](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravel-1343-is-now-the-minimum).
 
 - **Anthropic web-search citations follow `laravel/ai` 1.4.1 (#641).** Swarm
   reports the citations `laravel/ai` reports, and its projection is unchanged.
@@ -714,7 +718,7 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   compatibility lane, which ignored three advisories and needed a fourth to keep
   installing the release it proved, is removed along with its ignores. The lowest-dependency
   jobs are the floor proof instead, and their dependency verification fails
-  unless they ran exactly Laravel 13.40.0, so the floor can no longer drift
+  unless they ran exactly Laravel 13.43.0, so the floor can no longer drift
   upward unnoticed when an advisory excludes it.
 - CI's moving-development lanes (the PR/nightly lane and the moving-dev rows of
   the real-database jobs) now run Laravel `13.x-dev` with the latest stable
