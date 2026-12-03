@@ -19,7 +19,8 @@ function providerNative(array $data = []): ProviderToolEvent
 
 it('maps exact native provider identity and status separately from the Swarm discriminator', function () {
     $native = providerNative(['a' => [false, null, 0, 1.5, 'Ω']]);
-    expect($native->toArray())->not->toHaveKey('invocation_id');
+    // laravel/ai's own wire carries invocation_id from v1.4.3 but not before. The mapper reads the
+    // native property, never the native wire, so nothing here may depend on the native wire's keys.
     $bytes = 0;
     $event = app(ProviderToolEventMapper::class)->map($native, RunContext::from('task', 'run'), 3, 'Agent', $bytes);
     $event->withNodeId('node')->withAttemptEpoch(4);
