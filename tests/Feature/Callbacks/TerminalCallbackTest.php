@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use BuiltByBerry\LaravelSwarm\Audit\SwarmAuditDispatcher;
+use BuiltByBerry\LaravelSwarm\Commands\SwarmRelayCommand;
 use BuiltByBerry\LaravelSwarm\Contracts\CallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\ReadableCallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
@@ -1708,7 +1709,7 @@ it('reports callback delivery health as ok when enabled with no failures and war
     Artisan::call('swarm:health', ['--json' => true]);
     $ok = collect(json_decode(Artisan::output(), true)['checks'] ?? [])->firstWhere('component', 'Callback delivery');
     expect($ok['status'])->toBe('ok')
-        ->and($ok['details'])->not->toContain('is swarm:relay scheduled?');
+        ->and($ok['details'])->not->toContain(SwarmRelayCommand::NOT_RUNNING_HINT);
 
     // warning: a dead-lettered row present.
     callbackTable()->insert([

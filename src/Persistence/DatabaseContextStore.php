@@ -70,10 +70,68 @@ class DatabaseContextStore implements ContextStore
         /** @var object|null $record */
         $record = $this->table()->where('run_id', $runId)->first();
 
+        return $record !== null ? $this->hydrateContextRow($record, $runId) : null;
+    }
+
+    /**
+     * Read the context row with a locking read, which holds the row until the caller's
+     * transaction ends. Call it inside a transaction that already holds the run row, so
+     * the context is read and then written back in the fan-out's lock order: run row,
+     * then context.
+     *
+     * A caller reads the context this way before it writes the row back with put(), or
+     * publishes history from it. A plain find() inside an application transaction on MySQL
+     * (REPEATABLE READ) reads that transaction's snapshot, which can predate a fan-out
+     * committed since; writing it back would erase the fan-out's data, metadata and
+     * artifacts. A locking read returns the latest committed row instead. Postgres
+     * (READ COMMITTED) reads each statement fresh. SQLite drops the lock clause, so
+     * there the caller's transaction must already hold the database's write lock: it
+     * has written before this read.
+     *
+     * The row is decoded exactly as find() decodes it, through hydrateContextRow().
+     *
+     * @return array<string, mixed>|null
+     */
+    public function findForUpdate(string $runId): ?array
+    {
+        /** @var object|null $record */
+        $record = $this->table()->where('run_id', $runId)->lockForUpdate()->first();
+
+        return $record !== null ? $this->hydrateContextRow($record, $runId) : null;
+    }
+
+    /**
+     * Read only the context row's metadata, with the same locking read as
+     * findForUpdate(), and decode it exactly as hydrateContextRow() decodes it. A durable
+     * step merges what wait closers committed (signal payloads, wait outcomes, child
+     * statuses) from it before writing its own context back (#652). It reads nothing
+     * else: no input decrypt, no data or artifacts decode, so a row whose input cannot
+     * be decrypted does not stop a terminal write that only needs the metadata.
+     *
+     * @return array<string, mixed>|null null when the run has no context row
+     */
+    public function findMetadataForUpdate(string $runId): ?array
+    {
+        /** @var object|null $record */
+        $record = $this->table()->where('run_id', $runId)->lockForUpdate()->first(['metadata']);
+
         if ($record === null) {
             return null;
         }
 
+        $metadata = $this->decodeJson($record->metadata, []);
+
+        return is_array($metadata) ? $metadata : [];
+    }
+
+    /**
+     * Decode one context row for find() and findForUpdate(). A subclass that changes how
+     * a row is decoded overrides this, so both reads keep the same shape.
+     *
+     * @return array<string, mixed>
+     */
+    protected function hydrateContextRow(object $record, string $runId): array
+    {
         return [
             'run_id' => $record->run_id,
             // swarm_contexts.input is the run's top-level resume prompt — operational

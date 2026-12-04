@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use BuiltByBerry\LaravelSwarm\Commands\SwarmRelayCommand;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -43,7 +44,7 @@ describe('warnIfRelayNotRunning', function (): void {
 
         expect($exitCode)->toBe(0);
         expect($output)->toContain('outbox row(s) aging');
-        expect($output)->toContain('is swarm:relay scheduled?');
+        expect($output)->toContain(SwarmRelayCommand::NOT_RUNNING_HINT);
     });
 
     test('no warning when the outbox table is empty', function (): void {
@@ -54,7 +55,7 @@ describe('warnIfRelayNotRunning', function (): void {
         $output = Artisan::output();
 
         expect($exitCode)->toBe(0);
-        expect($output)->not->toContain('is swarm:relay scheduled?');
+        expect($output)->not->toContain(SwarmRelayCommand::NOT_RUNNING_HINT);
     });
 
     test('no warning when persistence driver is not database', function (): void {
@@ -64,7 +65,7 @@ describe('warnIfRelayNotRunning', function (): void {
         $output = Artisan::output();
 
         expect($exitCode)->toBe(0);
-        expect($output)->not->toContain('is swarm:relay scheduled?');
+        expect($output)->not->toContain(SwarmRelayCommand::NOT_RUNNING_HINT);
     });
 
     test('command exits successfully when the outbox table does not exist', function (): void {

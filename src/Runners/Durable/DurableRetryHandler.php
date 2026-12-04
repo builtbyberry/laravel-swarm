@@ -6,13 +6,13 @@ namespace BuiltByBerry\LaravelSwarm\Runners\Durable;
 
 use BuiltByBerry\LaravelSwarm\Attributes\DurableRetry;
 use BuiltByBerry\LaravelSwarm\Contracts\ConfiguresDurableRetries;
-use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\Swarm;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\UnsupportedNativeApprovalException;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableRetryPolicy;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
@@ -35,7 +35,7 @@ class DurableRetryHandler
         protected Connection $connection,
         protected SwarmCapture $capture,
         protected DurableRunContext $runs,
-        protected DurableOutbox $outbox,
+        protected DurableEagerDispatcher $eager,
         protected LoggerInterface $logger,
     ) {}
 
@@ -74,17 +74,34 @@ class DurableRetryHandler
             'message' => $exception->getMessage(),
         ]);
 
+        $held = false;
+
         try {
-            $this->connection->transaction(function () use ($run, $token, $policy, $attempt, $nextRetryAt, $context, $stepLeaseSeconds, $isZeroDelay): void {
+            $this->connection->transaction(function () use ($run, $token, $policy, $attempt, $nextRetryAt, $context, $stepLeaseSeconds, $isZeroDelay, &$held): void {
+                $held = false;
                 $this->durableRuns->scheduleRetry($run['run_id'], $token, $policy->toArray(), $attempt, $nextRetryAt);
-                $this->historyStore->syncDurableState($run['run_id'], 'pending', $this->capture->context($context), array_merge($context->metadata, [
+                $retryMetadata = [
                     'durable_retry_attempt' => $attempt,
                     'durable_next_retry_at' => $nextRetryAt->toJSON(),
-                ]), $this->runs->ttlSeconds(), false, $token, $stepLeaseSeconds);
+                ];
+
+                // The store left the run waiting rather than pending: it holds the retry
+                // for an open wait (#653; see DatabaseDurableRunStore::scheduleRetry()). The
+                // status is read in this transaction, after the store's own write, so it is
+                // the one that write left. History follows the run, and nothing is enqueued
+                // here.
+                if ($this->retryStatus((string) $run['run_id']) === 'waiting') {
+                    $this->historyStore->holdDurableRetryWhileWaiting($run['run_id'], $retryMetadata, $this->runs->ttlSeconds());
+                    $held = true;
+
+                    return;
+                }
+
+                $this->historyStore->syncDurableState($run['run_id'], 'pending', $this->capture->context($context), array_merge($context->metadata, $retryMetadata), $this->runs->ttlSeconds(), false, $token, $stepLeaseSeconds);
                 // Zero-delay retries are enqueued inside the transaction so the
                 // outbox row and the retry state change are always atomic.
                 if ($isZeroDelay) {
-                    $this->outbox->enqueueStep($run['run_id'], (int) $run['next_step_index'], $run['queue_connection'], $run['queue_name']);
+                    $this->eager->enqueueStep($run['run_id'], (int) $run['next_step_index'], $run['queue_connection'], $run['queue_name']);
                 }
             });
         } catch (LostDurableLeaseException|LostSwarmLeaseException) {
@@ -95,7 +112,31 @@ class DurableRetryHandler
             return ['scheduled' => true];
         }
 
+        if ($held) {
+            $this->logger->info('Durable swarm step retry held until the run\'s open wait closes.', [
+                'run_id' => (string) $run['run_id'],
+                'step_index' => $stepIndex,
+                'retry_attempt' => $attempt,
+                'next_retry_at' => $nextRetryAt->toJSON(),
+            ]);
+        }
+
         return ['scheduled' => true];
+    }
+
+    /**
+     * The status the store's retry write left on the run, read in that write's
+     * transaction. The bundled store reads the status column alone.
+     */
+    protected function retryStatus(string $runId): ?string
+    {
+        if ($this->durableRuns instanceof DatabaseDurableRunStore) {
+            return $this->durableRuns->statusOf($runId);
+        }
+
+        $status = $this->durableRuns->find($runId)['status'] ?? null;
+
+        return is_string($status) ? $status : null;
     }
 
     /**
@@ -139,12 +180,9 @@ class DurableRetryHandler
             $this->connection->transaction(function () use ($run, $branch, $token, $policy, $attempt, $nextRetryAt, $isZeroDelay): void {
                 $this->durableRuns->scheduleBranchRetry($run['run_id'], (string) $branch['branch_id'], $token, $policy->toArray(), $attempt, $nextRetryAt);
                 if ($isZeroDelay) {
-                    $this->outbox->enqueueBranch(
-                        $run['run_id'],
-                        (string) $branch['branch_id'],
-                        $branch['queue_connection'] ?? $run['queue_connection'],
-                        $branch['queue_name'] ?? $run['queue_name'],
-                    );
+                    $connection = $branch['queue_connection'] ?? $run['queue_connection'];
+                    $queue = $branch['queue_name'] ?? $run['queue_name'];
+                    $this->eager->enqueueBranch($run['run_id'], (string) $branch['branch_id'], $connection, $queue);
                 }
             });
         } catch (LostDurableLeaseException|LostSwarmLeaseException) {
