@@ -19,6 +19,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\StreamStepCheckpointStore;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
 use BuiltByBerry\LaravelSwarm\Enums\NativeToolFailurePolicy;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableOutbox;
+use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableEagerDispatcher;
 use BuiltByBerry\LaravelSwarm\Streaming\Parallel\ParallelProcessStreamTransport;
 use BuiltByBerry\LaravelSwarm\Streaming\Parallel\ParallelStreamLimits;
 use Carbon\CarbonInterface;
@@ -89,13 +90,7 @@ class SwarmHealthCommand extends Command
             if ($this->option('durable') === true) {
                 $results[] = $this->runActiveContextCaptureCheck($config);
                 $results[] = $this->runCommandOverlapCheck($overlapGuard, $config);
-                $results[] = [
-                    'component' => 'Relay scheduling',
-                    'driver' => 'n/a',
-                    'store' => 'n/a',
-                    'status' => 'note',
-                    'details' => 'swarm:relay must drain the durable lane (a bare swarm:relay, or --type=step --type=branch --type=queued_resume) every minute for durable execution to advance — derive withoutOverlapping() minutes from swarm.commands.overlap.lease_seconds',
-                ];
+                array_push($results, ...$this->runDispatchModeChecks($app, $config));
                 $results[] = $this->runOutboxStalenessCheck($config, $connection);
                 $results[] = $this->runHeldBranchesCheck($config, $connection);
                 $results[] = $this->runQueueRoutingCheck($config, $connection);
@@ -317,6 +312,52 @@ class SwarmHealthCommand extends Command
                 'details' => 'native input readiness check failed: '.$exception->getMessage(),
             ];
         }
+    }
+
+    /**
+     * The durable dispatch mode and the relay guidance that is true for it. Eager
+     * dispatch is reported as it takes effect: the flag is ignored on the sync queue
+     * driver, where every step and branch still waits for the relay. In every mode the
+     * relay may run on a schedule or as one long-lived --daemon process.
+     *
+     * @return list<array{component: string, driver: string, store: string, status: string, details: string}>
+     */
+    protected function runDispatchModeChecks(Application $app, ConfigRepository $config): array
+    {
+        $flag = (bool) $config->get('swarm.durable.eager_dispatch', false);
+        $configured = $config->get('swarm.durable.queue.connection');
+        $queueConnection = is_string($configured) && $configured !== '' ? $configured : null;
+        $connectionName = $queueConnection ?? (string) $config->get('queue.default', 'sync');
+        $eager = $app->make(DurableEagerDispatcher::class)->directFor($queueConnection);
+
+        $eagerDetails = match (true) {
+            $eager => "on (swarm.durable.eager_dispatch) — durable steps and branches on queue connection [{$connectionName}] are pushed when the transaction that makes them runnable commits",
+            $flag => "inactive — swarm.durable.eager_dispatch is on, but queue connection [{$connectionName}] uses the sync driver, so nothing is pushed eagerly and every step and branch waits for swarm:relay",
+            default => 'off (swarm.durable.eager_dispatch) — each durable step and branch reaches the queue when swarm:relay drains its outbox row',
+        };
+
+        $howToRun = 'run swarm:relay for the durable lane (a bare swarm:relay, or --type=step --type=branch --type=queued_resume) either scheduled every minute — derive withoutOverlapping() minutes from swarm.commands.overlap.lease_seconds — or as one long-lived swarm:relay --daemon under a process supervisor';
+
+        $relayDetails = $eager
+            ? "Eager dispatch pushes steps and branches, but the relay is still required: it reclaims lost pushes and drives queued hierarchical resume jobs — {$howToRun}"
+            : "Durable execution advances only through swarm:relay — {$howToRun}";
+
+        return [
+            [
+                'component' => 'Eager dispatch',
+                'driver' => 'n/a',
+                'store' => 'n/a',
+                'status' => 'note',
+                'details' => $eagerDetails,
+            ],
+            [
+                'component' => 'Relay scheduling',
+                'driver' => 'n/a',
+                'store' => 'n/a',
+                'status' => 'note',
+                'details' => $relayDetails,
+            ],
+        ];
     }
 
     /**
@@ -636,7 +677,7 @@ class SwarmHealthCommand extends Command
         if ($deadLetter > 0 || $stalePending > 0 || $staleDelivering > 0 || $agedEligible > 0) {
             return $base + [
                 'status' => 'warning',
-                'details' => "{$counts}; {$stalePending} stale pending, {$staleDelivering} stale delivering, {$agedEligible} aged eligible — is swarm:relay scheduled? Inspect callback duration and dead letters; a worker must consume the callback queue/connection",
+                'details' => "{$counts}; {$stalePending} stale pending, {$staleDelivering} stale delivering, {$agedEligible} aged eligible — ".SwarmRelayCommand::NOT_RUNNING_HINT.' Inspect callback duration and dead letters; a worker must consume the callback queue/connection',
             ];
         }
 
@@ -710,7 +751,7 @@ class SwarmHealthCommand extends Command
                     'driver' => 'database',
                     'store' => 'n/a',
                     'status' => 'warning',
-                    'details' => "{$agingCount} row(s) aging past {$warningThresholdSeconds}s — is swarm:relay scheduled?",
+                    'details' => "{$agingCount} row(s) aging past {$warningThresholdSeconds}s — ".SwarmRelayCommand::NOT_RUNNING_HINT,
                 ];
             }
 
@@ -945,7 +986,7 @@ class SwarmHealthCommand extends Command
                     'driver' => 'database',
                     'store' => 'n/a',
                     'status' => 'warning',
-                    'details' => implode('; ', $signals).' — is swarm:relay scheduled?',
+                    'details' => implode('; ', $signals).' — '.SwarmRelayCommand::NOT_RUNNING_HINT,
                 ];
             }
 

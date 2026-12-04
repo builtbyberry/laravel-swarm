@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use BuiltByBerry\LaravelSwarm\Commands\Concerns\CommandOverlapGuard;
 use BuiltByBerry\LaravelSwarm\Commands\SwarmHealthCommand;
+use BuiltByBerry\LaravelSwarm\Commands\SwarmRelayCommand;
 use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\CallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\CapturePolicy;
@@ -425,7 +426,7 @@ test('callback health warns about aged and stale work and reports paused counts'
     expect($enabled['status'])->toBe('warning')
         ->and($enabled['details'])->toContain('1 registered', '2 pending', '1 delivering', '1 dead-lettered')
         ->and($enabled['details'])->toContain('1 stale pending', '1 stale delivering', '1 aged eligible')
-        ->and($enabled['details'])->toContain('is swarm:relay scheduled?')
+        ->and($enabled['details'])->toContain(SwarmRelayCommand::NOT_RUNNING_HINT)
         ->and($enabled['details'])->toContain('a worker must consume the callback queue/connection');
 
     config()->set('swarm.callbacks.enabled', false);
@@ -696,6 +697,66 @@ describe('relay scheduling note', function (): void {
             ->toContain('note');
     });
 
+    test('the relay hint names a scheduled relay and a daemon relay (#674)', function (): void {
+        expect(SwarmRelayCommand::NOT_RUNNING_HINT)
+            ->toContain('swarm:relay')
+            ->toContain('schedule')
+            ->toContain('--daemon');
+    });
+
+    test('with eager dispatch off, health reports it and says durable work advances only through the relay (#674)', function (): void {
+        config()->set('swarm.durable.eager_dispatch', false);
+
+        $exitCode = Artisan::call('swarm:health', ['--durable' => true, '--json' => true]);
+        $checks = collect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['checks']);
+        $eager = $checks->firstWhere('component', 'Eager dispatch');
+        $relay = $checks->firstWhere('component', 'Relay scheduling');
+
+        expect($exitCode)->toBe(0)
+            ->and($eager['status'])->toBe('note')
+            ->and($eager['details'])->toStartWith('off')
+            ->and($relay['status'])->toBe('note')
+            ->and($relay['details'])->toContain('only through swarm:relay')
+            ->and($relay['details'])->toContain('every minute', 'withoutOverlapping()', 'swarm:relay --daemon')
+            ->and($relay['details'])->not->toContain('reclaim');
+    });
+
+    test('with eager dispatch on, health reports it and says the relay is still the recovery sweep (#674)', function (): void {
+        config()->set('queue.connections.eager-health', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
+        config()->set('swarm.durable.queue.connection', 'eager-health');
+        config()->set('swarm.durable.eager_dispatch', true);
+
+        $exitCode = Artisan::call('swarm:health', ['--durable' => true, '--json' => true]);
+        $checks = collect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['checks']);
+        $eager = $checks->firstWhere('component', 'Eager dispatch');
+        $relay = $checks->firstWhere('component', 'Relay scheduling');
+
+        expect($exitCode)->toBe(0)
+            ->and($eager['status'])->toBe('note')
+            ->and($eager['details'])->toStartWith('on')
+            ->and($eager['details'])->toContain('eager-health')
+            ->and($relay['details'])->toContain('still required')
+            ->and($relay['details'])->toContain('lost pushes', 'queued hierarchical resume')
+            ->and($relay['details'])->toContain('every minute', 'swarm:relay --daemon')
+            ->and($relay['details'])->not->toContain('only through swarm:relay');
+    });
+
+    test('with eager dispatch on over the sync driver, health says nothing is pushed eagerly (#674)', function (): void {
+        config()->set('queue.connections.eager-health-sync', ['driver' => 'sync']);
+        config()->set('swarm.durable.queue.connection', 'eager-health-sync');
+        config()->set('swarm.durable.eager_dispatch', true);
+
+        Artisan::call('swarm:health', ['--durable' => true, '--json' => true]);
+        $checks = collect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['checks']);
+        $eager = $checks->firstWhere('component', 'Eager dispatch');
+        $relay = $checks->firstWhere('component', 'Relay scheduling');
+
+        expect($eager['status'])->toBe('note')
+            ->and($eager['details'])->toStartWith('inactive')
+            ->and($eager['details'])->toContain('sync', 'eager-health-sync')
+            ->and($relay['details'])->toContain('only through swarm:relay');
+    });
+
     test('exit code is 0 when only the note row is present alongside clean checks', function (): void {
         // Outbox is empty; all stores are healthy — only note rows, no failures.
         $exitCode = Artisan::call('swarm:health', ['--durable' => true]);
@@ -876,6 +937,7 @@ describe('audit outbox checks', function (): void {
         expect(Artisan::output())
             ->toContain('Audit outbox staleness')
             ->toContain('warning')
+            ->toContain(SwarmRelayCommand::NOT_RUNNING_HINT)
             ->toContain('unclaimed pending row(s) aging')
             ->not->toContain('relay appears active');
     });
@@ -975,7 +1037,8 @@ describe('audit outbox checks', function (): void {
             ->toContain('Audit outbox staleness')
             ->toContain('warning')
             ->toContain('stale reservations')
-            ->toContain('unclaimed pending row(s) aging');
+            ->toContain('unclaimed pending row(s) aging')
+            ->toContain(SwarmRelayCommand::NOT_RUNNING_HINT);
     });
 
     test('dead-letter audit rows produce a warning status (Part 11 compliance signal)', function (): void {
