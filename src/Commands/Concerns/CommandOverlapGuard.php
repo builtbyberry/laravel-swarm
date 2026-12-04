@@ -80,6 +80,25 @@ class CommandOverlapGuard
     }
 
     /**
+     * Release a lease whoever holds it: swarm:relay --release-lease, for a lane
+     * lease left behind by a relay killed mid-batch.
+     */
+    public function forceRelease(string $key): void
+    {
+        $resolved = $this->resolve();
+
+        try {
+            $resolved['store']->lock($key, $resolved['lease_seconds'])->forceRelease();
+        } catch (Throwable $exception) {
+            throw new SwarmException(
+                "Laravel Swarm could not release command overlap lease [{$key}] "
+                ."using store [{$resolved['store_name']}]: ".$exception->getMessage(),
+                previous: $exception,
+            );
+        }
+    }
+
+    /**
      * Validate and describe the configured lease without acquiring it.
      *
      * @return array{store: string, driver: string, lease_seconds: int}

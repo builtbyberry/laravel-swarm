@@ -27,7 +27,9 @@ use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Store;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
+use Illuminate\Contracts\Foundation\MaintenanceMode;
 use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Foundation\MaintenanceModeManager;
 use Illuminate\Queue\Worker;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
@@ -899,16 +901,20 @@ test('a failing audit sink cannot feed the daemon its own evidence', function ()
     // 100 ms after the productive first cycle, then 200, 400 ... while idle.
     expect(Artisan::call('swarm:relay', ['--daemon' => true, '--type' => ['step', 'audit'], '--memory' => 0, '--max-time' => 30]))->toBe(0);
 
-    // One row, the first cycle's own evidence, retried each later cycle until it
-    // is dead-lettered at the cap, and never joined by a second row.
-    $rows = array_map(static fn (array $snapshot): string => $snapshot[0] ?? 'none', $rowsAfterCycle);
+    // One command.relay row, the first cycle's own evidence, retried each later
+    // cycle until it is dead-lettered at the cap, and never joined by a second one.
+    // The daemon's own start event is queued once too and is never repeated.
+    $relayRows = array_map(static fn (array $snapshot): array => array_values(array_filter($snapshot, static fn (string $row): bool => str_contains($row, ':command.relay:'))), $rowsAfterCycle);
+    $daemonRows = array_map(static fn (array $snapshot): int => count(array_filter($snapshot, static fn (string $row): bool => str_contains($row, ':command.relay_daemon:'))), $rowsAfterCycle);
+    $rows = array_map(static fn (array $snapshot): string => preg_replace('/^\d+:/', '', $snapshot[0] ?? 'none'), $relayRows);
 
-    expect(array_unique(array_map('count', $rowsAfterCycle)))->toBe([1])
+    expect(array_unique(array_map('count', $relayRows)))->toBe([1])
+        ->and(array_values(array_unique($daemonRows)))->toBe([1])
         ->and(array_values(array_unique($rows)))->toBe([
-            '1:command.relay:0:pending',
-            '1:command.relay:1:pending',
-            '1:command.relay:2:pending',
-            '1:command.relay:3:dead_letter',
+            'command.relay:0:pending',
+            'command.relay:1:pending',
+            'command.relay:2:pending',
+            'command.relay:3:dead_letter',
         ])
         ->and($sleeps[0])->toBe(100)
         ->and(array_slice($sleeps, 1, 4))->toBe([200, 400, 500, 300]);
@@ -1019,6 +1025,138 @@ test('idle cycles over the bundled database outboxes do not grow the daemon\'s m
         ->and($run['samples'][3000] - $run['samples'][500])->toBeLessThan(16 * 1024);
 })->skip(! extension_loaded('pcntl'), 'swarm:relay --daemon requires the pcntl extension.');
 
+/**
+ * Run maintenance mode on the per-process array driver, so a parallel test
+ * process never sees another's down state.
+ */
+function relayDaemonArrayMaintenance(): void
+{
+    config()->set('app.maintenance.driver', 'array');
+    app()->forgetInstance(MaintenanceModeManager::class);
+    app()->forgetInstance(MaintenanceMode::class);
+}
+
+test('in maintenance mode the daemon pauses, drains nothing and takes no lease, then resumes when the application is up', function (): void {
+    relayDaemonArrayMaintenance();
+    $sink = relayDaemonRecordingSink();
+    $outboxes = relayDaemonOutboxes();
+    app()->maintenanceMode()->activate([]);
+
+    $state = new class
+    {
+        public ?int $drainsWhileDown = null;
+
+        public bool $leaseFreeWhileDown = true;
+    };
+
+    Sleep::fake(syncWithCarbon: true);
+    Sleep::whenFakingSleep(static function () use ($state, $outboxes): void {
+        if (! app()->maintenanceMode()->active()) {
+            return;
+        }
+
+        $state->leaseFreeWhileDown = $state->leaseFreeWhileDown && relayDaemonLaneLeaseFree(RelayLane::Durable);
+
+        // Bring the application up after two seconds of paused sleeping.
+        if (Carbon::now()->greaterThanOrEqualTo(Carbon::parse('2026-01-01 00:00:02'))) {
+            $state->drainsWhileDown = $outboxes['durable']->drains;
+            app()->maintenanceMode()->deactivate();
+        }
+    });
+
+    try {
+        expect(Artisan::call('swarm:relay', ['--daemon' => true, '--memory' => 0, '--max-time' => 4]))->toBe(0);
+    } finally {
+        app()->maintenanceMode()->deactivate();
+    }
+
+    $output = Artisan::output();
+    $daemonEvents = array_column($sink->recordsForCategory('command.relay_daemon'), 'status');
+
+    expect($state->drainsWhileDown)->toBe(0)
+        ->and($state->leaseFreeWhileDown)->toBeTrue()
+        ->and($outboxes['durable']->drains)->toBeGreaterThan(0)
+        ->and(substr_count($output, 'is in maintenance mode, so the daemon is paused'))->toBe(1)
+        ->and(substr_count($output, 'Maintenance mode has ended; the daemon is draining again.'))->toBe(1)
+        ->and($daemonEvents)->toBe(['started', 'paused', 'resumed', 'stopped']);
+})->skip(! extension_loaded('pcntl'), 'swarm:relay --daemon requires the pcntl extension.');
+
+test('a paused daemon still stops on max-time, and while paused it backs off to the idle ceiling', function (): void {
+    relayDaemonArrayMaintenance();
+    $outboxes = relayDaemonOutboxes();
+    $sleeps = relayDaemonFakeSleep();
+    app()->maintenanceMode()->activate([]);
+
+    try {
+        expect(Artisan::call('swarm:relay', ['--daemon' => true, '--memory' => 0, '--max-time' => 3]))->toBe(0);
+    } finally {
+        app()->maintenanceMode()->deactivate();
+    }
+
+    expect($outboxes['durable']->drains)->toBe(0)
+        ->and($sleeps->getArrayCopy())->toBe(relayDaemonSlices([200, 400, 800, 1000, 600]))
+        ->and(Artisan::output())->toContain('stopping after 0 cycles: max_time');
+})->skip(! extension_loaded('pcntl'), 'swarm:relay --daemon requires the pcntl extension.');
+
+test('with --force the daemon keeps draining in maintenance mode', function (): void {
+    relayDaemonArrayMaintenance();
+    $sink = relayDaemonRecordingSink();
+    $outboxes = relayDaemonOutboxes();
+    Sleep::fake(syncWithCarbon: true);
+    app()->maintenanceMode()->activate([]);
+
+    try {
+        expect(Artisan::call('swarm:relay', ['--daemon' => true, '--force' => true, '--memory' => 0, '--max-time' => 1]))->toBe(0);
+    } finally {
+        app()->maintenanceMode()->deactivate();
+    }
+
+    expect($outboxes['durable']->drains)->toBeGreaterThan(0)
+        ->and(Artisan::output())->not->toContain('maintenance mode, so the daemon is paused')
+        ->and(array_column($sink->recordsForCategory('command.relay_daemon'), 'status'))->toBe(['started', 'stopped'])
+        ->and($sink->recordsForCategory('command.relay_daemon')[0]['force'])->toBeTrue();
+})->skip(! extension_loaded('pcntl'), 'swarm:relay --daemon requires the pcntl extension.');
+
+test('the daemon audits its start and its stop with the reason, the lanes and the cycles it ran', function (): void {
+    $sink = relayDaemonRecordingSink();
+    relayDaemonOutboxes();
+    Sleep::fake(syncWithCarbon: true);
+
+    expect(Artisan::call('swarm:relay', ['--daemon' => true, '--type' => ['step', 'callback'], '--limit' => 7, '--memory' => 0, '--max-time' => 1]))->toBe(0);
+
+    $events = $sink->recordsForCategory('command.relay_daemon');
+
+    expect($events)->toHaveCount(2)
+        ->and($events[0])->toMatchArray(['status' => 'started', 'types' => ['step', 'callback'], 'lanes' => ['durable', 'callback'], 'limit' => 7, 'force' => false, 'max_time' => 1, 'memory' => 0])
+        ->and($events[0]['metadata']['actor'] ?? [])->toMatchArray(['id' => 'artisan', 'type' => 'system'])
+        ->and($events[1])->toMatchArray(['status' => 'stopped', 'reason' => 'max_time', 'types' => ['step', 'callback'], 'lanes' => ['durable', 'callback'], 'limit' => 7]);
+    expect($events[1]['cycles'])->toBeGreaterThan(0);
+})->skip(! extension_loaded('pcntl'), 'swarm:relay --daemon requires the pcntl extension.');
+
+test('a daemon that fails audits its stop with reason error before rethrowing', function (): void {
+    $sink = relayDaemonRecordingSink();
+    relayDaemonOutboxes(durable: static fn (): DrainResult => throw new RuntimeException('drain exploded'));
+    Sleep::fake(syncWithCarbon: true);
+
+    expect(fn () => Artisan::call('swarm:relay', ['--daemon' => true, '--memory' => 0, '--max-time' => 1]))
+        ->toThrow(RuntimeException::class, 'drain exploded');
+
+    $events = $sink->recordsForCategory('command.relay_daemon');
+
+    expect(array_column($events, 'status'))->toBe(['started', 'stopped'])
+        ->and($events[1]['reason'])->toBe('error')
+        ->and($events[1]['exception_class'])->toBe(RuntimeException::class)
+        ->and($sink->recordsForCategory('command.relay')[0]['status'])->toBe('error');
+})->skip(! extension_loaded('pcntl'), 'swarm:relay --daemon requires the pcntl extension.');
+
+test('a daemon that fails validation audits no start or stop', function (): void {
+    $sink = relayDaemonRecordingSink();
+    relayDaemonOutboxes();
+
+    expect(Artisan::call('swarm:relay', ['--daemon' => true, '--max-time' => 'soon']))->toBe(1)
+        ->and($sink->recordsForCategory('command.relay_daemon'))->toBe([]);
+});
+
 test('swarm:relay --help documents daemon mode', function (): void {
     Artisan::call('swarm:relay', ['--help' => true]);
     $help = Artisan::output();
@@ -1027,5 +1165,8 @@ test('swarm:relay --help documents daemon mode', function (): void {
         ->and($help)->toContain('--max-time')
         ->and($help)->toContain('--memory')
         ->and($help)->toContain('DAEMON MODE')
-        ->and($help)->toContain('queue:restart');
+        ->and($help)->toContain('queue:restart')
+        ->and($help)->toContain('--force')
+        ->and($help)->toContain('maintenance mode')
+        ->and($help)->toContain('--release-lease');
 });

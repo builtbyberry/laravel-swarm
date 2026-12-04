@@ -1017,6 +1017,18 @@ return [
             'stale_warning_threshold_seconds' => (int) env('SWARM_DURABLE_RELAY_STALE_WARNING_THRESHOLD_SECONDS', 0),
 
             /*
+             * Opt-in. When true, a scheduled or one-shot swarm:relay run emits its
+             * command.relay audit event only when the durable or callback lane moved
+             * or failed rows, or a selected lane was held — the rule a
+             * swarm:relay --daemon cycle already follows. Idle runs and runs whose
+             * only work was in the audit lane then emit nothing. Turn it on when a
+             * failing audit sink under failure_policy=queue would otherwise collect
+             * one command.relay row per relay run in the audit outbox (each is
+             * replayed, then dead-lettered). Off keeps one event per run.
+             */
+            'skip_idle_run_evidence' => (bool) env('SWARM_DURABLE_RELAY_SKIP_IDLE_RUN_EVIDENCE', false),
+
+            /*
              * Adaptive idle sleep for `swarm:relay --daemon`, the long-lived relay
              * process (see docs/maintenance.md, "Daemon relay"). After a cycle that
              * moved durable or callback rows the daemon sleeps min_sleep_ms; after
