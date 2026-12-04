@@ -520,9 +520,9 @@ callbacks when you want to attach behavior to *this* run at the call site.
 - **Queue and durable callbacks are delivered asynchronously, at-least-once**, by
   `swarm:relay --type=callback` after the run settles — in a separate process from the run.
   Never exactly-once: a crash after the callback runs but before its delivery row is removed
-  re-delivers it. **Make your callbacks idempotent.** Schedule `swarm:relay` for them to fire
-  at all. Relay reservations and queue-dispatch failures do not consume delivery attempts;
-  an attempt begins only when a delivery job atomically acquires its current claim token and
+  re-delivers it. **Make your callbacks idempotent.** Run `swarm:relay`, on a schedule or as a
+  [daemon](maintenance.md#daemon-relay), for them to fire at all. Relay reservations and
+  queue-dispatch failures do not consume delivery attempts; an attempt begins only when a delivery job atomically acquires its current claim token and
   starts processing the callback. Duplicate or stale jobs with an obsolete token are no-ops.
   The stream `catch()` runs in-process, synchronously, on the failing iteration.
 - **A queue/durable callback receives a `SwarmTerminalContext`**, not the full `SwarmResponse`:
@@ -551,11 +551,12 @@ callbacks when you want to attach behavior to *this* run at the call site.
 
 Callback deliveries are persisted in `swarm_callback_deliveries`.
 
-- **Schedule the relay.** Delivery only happens through `swarm:relay` — a plain `queue()`
-  app that had no reason to schedule the relay before **must schedule it now** once callbacks
-  are enabled, or callbacks never fire (and their rows are eventually pruned as orphans once
-  the run's history expires). When eligible work ages, `swarm:health` asks "is
-  swarm:relay scheduled?"; a clean row reports counts without that warning.
+- **Run the relay.** Delivery only happens through `swarm:relay` — a plain `queue()`
+  app that had no reason to run the relay before **must run it now**, on a schedule or as a
+  [daemon](maintenance.md#daemon-relay), once callbacks are enabled, or callbacks never fire
+  (and their rows are eventually pruned as orphans once the run's history expires). When
+  eligible work ages, `swarm:health` asks "is swarm:relay running (on a schedule, or as
+  swarm:relay --daemon)?"; a clean row reports counts without that warning.
 - **Deliver:** `swarm:relay --type=callback` (or a bare `swarm:relay`, which drains every lane).
 - **Queue routing.** `swarm.callbacks.queue.connection` and `swarm.callbacks.queue.name` route
   `DeliverSwarmCallback` jobs; null values use the application's defaults. A worker must consume
@@ -629,7 +630,7 @@ Callback deliveries are persisted in `swarm_callback_deliveries`.
   reclaimable by the relay. It honors `swarm.retention.prevent_prune`.
 - **Rollback / drain:** undelivered rows are lost on the down-migration, and draining only moves
   rows into delivery jobs. To revert safely: stop dispatching new runs, run
-  `swarm:relay --type=callback --drain-until-empty` (re-run until it exits 0: a scheduled relay
+  `swarm:relay --type=callback --drain-until-empty` (re-run until it exits 0: a scheduled or daemon relay
   holding the callback lane makes it skip the lane and exit 1), **wait for the callback queue workers to
   finish** the dispatched `DeliverSwarmCallback` jobs, confirm health has no pending, delivering,
   or dead-letter rows, then stop or restart every long-lived worker before running the down migration
@@ -752,7 +753,7 @@ Note: for `queue()` and `broadcastOnQueue()`, input guardrails run twice — onc
 `swarm:recover` is the safety net for durable runs that stall due to worker crashes, lease expiry, or missed relay dispatches. It:
 
 - Redispatches runs where the lease has expired and the status is `pending` or `running`
-- Releases branch parents that are waiting on branches that have all reached terminal state. The release and the continuation's outbox row commit together; `swarm:relay` pushes the continuation (or eager dispatch, for step-durable runs), so schedule the relay as well
+- Releases branch parents that are waiting on branches that have all reached terminal state. The release and the continuation's outbox row commit together; `swarm:relay` pushes the continuation (or eager dispatch, for step-durable runs), so run the relay as well, on a schedule or as a daemon
 - Dispatches due retries (runs where `next_retry_at` has passed)
 - Releases timed-out durable waits
 

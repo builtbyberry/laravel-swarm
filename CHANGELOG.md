@@ -166,6 +166,18 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Changed
 
+- **`swarm:health --durable` reports eager dispatch, and the relay hints cover a daemon (#674).**
+  A new `Eager dispatch` note row says whether `swarm.durable.eager_dispatch` is on, off,
+  or inactive because the durable queue connection uses the `sync` driver. The
+  `Relay scheduling` note now matches that mode: with eager dispatch off, durable execution
+  advances only through the relay; with it on, the relay is still required to reclaim lost
+  pushes and drive queued hierarchical resume jobs. In both cases it can run every minute
+  on a schedule or as one long-lived `swarm:relay --daemon`. The warnings in `swarm:health`
+  (outbox relay, audit outbox staleness, callback delivery) and `swarm:recover` that asked
+  "is swarm:relay scheduled?" now ask "is swarm:relay running (on a schedule, or as
+  swarm:relay --daemon)?". Update any alert that matches the old text. Row names, statuses
+  and exit codes are unchanged.
+
 - **BREAKING: the minimum Laravel is 13.44.1 (#640, #671, #686).** `illuminate/concurrency`
   is now required at `^13.44.1`; it was `^13.0`, with an effective floor of 13.16.
   13.44.1 is the first Laravel 13 release no published `laravel/framework`

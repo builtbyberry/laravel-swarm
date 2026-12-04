@@ -144,7 +144,7 @@ class SwarmRecoverCommand extends Command
                 ->count();
 
             if ($agingCount > 0) {
-                $this->components->warn("{$agingCount} outbox row(s) aging past {$warningThresholdSeconds}s without being relayed — is swarm:relay scheduled?");
+                $this->components->warn("{$agingCount} outbox row(s) aging past {$warningThresholdSeconds}s without being relayed — ".SwarmRelayCommand::NOT_RUNNING_HINT);
             }
         } catch (Throwable) {
             // This check must never crash recover.

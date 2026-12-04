@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use BuiltByBerry\LaravelSwarm\Commands\SwarmRelayCommand;
 use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
@@ -316,7 +317,7 @@ test('a direct-dispatch row is born reserved: drain skips it for one timeout and
     expect(eagerHealthRelayLine())->toContain('no pending rows');
 
     $this->travel(2)->seconds();
-    expect(eagerHealthRelayLine())->toContain('1 row(s) aging past 120s');
+    expect(eagerHealthRelayLine())->toContain('1 row(s) aging past 120s', SwarmRelayCommand::NOT_RUNNING_HINT);
 
     $reclaim = $outbox->drain([DurableDispatchType::Step], 100);
     expect($reclaim->claimed)->toBe(1)

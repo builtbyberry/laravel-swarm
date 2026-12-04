@@ -33,6 +33,14 @@ use Throwable;
 class SwarmRelayCommand extends Command
 {
     /**
+     * The hint swarm:health and swarm:recover append when relay work is aging. The
+     * relay may run on a schedule or as one long-lived daemon, so it names both.
+     *
+     * @internal
+     */
+    public const NOT_RUNNING_HINT = 'is swarm:relay running (on a schedule, or as swarm:relay --daemon)?';
+
+    /**
      * The cache key queue:restart writes to the default cache store.
      */
     private const RESTART_CACHE_KEY = 'illuminate:queue:restart';
