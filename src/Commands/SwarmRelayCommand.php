@@ -7,6 +7,7 @@ namespace BuiltByBerry\LaravelSwarm\Commands;
 use BuiltByBerry\LaravelSwarm\Audit\Actor;
 use BuiltByBerry\LaravelSwarm\Audit\SwarmAuditDispatcher;
 use BuiltByBerry\LaravelSwarm\Commands\Concerns\CommandOverlapGuard;
+use BuiltByBerry\LaravelSwarm\Commands\Concerns\DetachesUnanswerableStdin;
 use BuiltByBerry\LaravelSwarm\Contracts\AuditOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\CallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
@@ -32,6 +33,10 @@ use Throwable;
 #[AsCommand(name: 'swarm:relay')]
 class SwarmRelayCommand extends Command
 {
+    // --release-lease asks before releasing; with no terminal to answer it the
+    // question takes its default (no) instead of waiting on stdin.
+    use DetachesUnanswerableStdin;
+
     /**
      * The hint swarm:health and swarm:recover append when relay work is aging. The
      * relay may run on a schedule or as one long-lived daemon, so it names both.
@@ -69,7 +74,9 @@ class SwarmRelayCommand extends Command
                             {--max-attempts= : Maximum drain iterations when using --drain-until-empty. Includes retrying transient failures. Must be >= 1.}
                             {--daemon : Run as one long-lived relay process with an adaptive idle sleep instead of exiting after one pass. Requires pcntl.}
                             {--max-time= : With --daemon, stop gracefully after this many seconds so a process supervisor restarts it (0 for no limit; default 0).}
-                            {--memory= : With --daemon, stop gracefully once memory use reaches this many megabytes (0 for no limit; default 128).}';
+                            {--memory= : With --daemon, stop gracefully once memory use reaches this many megabytes (0 for no limit; default 128).}
+                            {--force : With --daemon, keep draining while the application is in maintenance mode. With --release-lease, release without asking.}
+                            {--release-lease= : Release the command overlap lease of one lane (durable, audit or callback) left behind by a relay killed mid-batch, then exit without draining.}';
 
     protected $description = 'Drain the durable, audit, and callback swarm outboxes (durable dispatches queue jobs; audit re-emits failed evidence records through the bound sink; callback delivers terminal workflow then/catch)';
 
@@ -99,7 +106,9 @@ class SwarmRelayCommand extends Command
           exits 1. (A daemon instead skips a held lane for that cycle only and
           keeps running; see DAEMON MODE.) Configure the store and duration with
           swarm.commands.overlap; the lease must exceed the worst-case single
-          drain batch.
+          drain batch. A lease is not renewed while its batch runs, so the relay
+          warns when a lane's batch took more than half its lease, and again when
+          it took longer than the lease: raise the lease or lower --limit.
 
           To keep step dispatch on a fast cadence and audit and callback work on a
           slow one, schedule the lanes separately (queued_resume belongs with the
@@ -115,6 +124,17 @@ class SwarmRelayCommand extends Command
           longer than twice the reservation timeout (120s by default). Raise the
           warning thresholds above the interval as described under "Split-cadence
           relay schedule" in docs/maintenance.md.
+
+        RELEASING A LANE LEASE (--release-lease=LANE)
+          A relay killed mid-batch leaves its lane's lease held until
+          swarm.commands.overlap.lease_seconds expires. --release-lease=durable
+          (or audit, callback) releases that one lane's lease whoever holds it,
+          drains nothing and exits. It asks first unless you pass --force, reports
+          a lane that is not held, and records a command.relay_lease_release audit
+          event. Warning: releasing the lease of a relay that is still running lets
+          a second relay drain the same lane alongside it. Make sure no relay is
+          draining that lane first. It cannot be combined with the drain options.
+          Exits 0 when the lease was released or was not held, 1 when you decline.
 
         EXIT CODES (scheduled and one-shot runs; for --daemon see DAEMON MODE)
           0 (success)  All claimed entries were dispatched or permanently removed.
@@ -167,16 +187,29 @@ class SwarmRelayCommand extends Command
           it, and restart it on every deploy: code and configuration are loaded
           once at start. Daemon mode requires the pcntl extension.
 
+          Maintenance mode. Like queue:work, the daemon pauses while the
+          application is down (php artisan down): it drains nothing, takes no
+          lane lease and backs its sleep off to max_sleep_ms, then drains again
+          once the application is up. Signals, queue:restart, --max-time and
+          --memory still stop it while paused. Pass --force to keep draining
+          during maintenance.
+
           Evidence. Each cycle that moved or failed durable or callback rows, or
           found a lane held, emits one command.relay event for that cycle; idle and
           audit-only cycles emit nothing. Console lines are timestamped; a cycle
-          with audit-lane activity only is printed but not audited.
+          with audit-lane activity only is printed but not audited. The daemon
+          also emits command.relay_daemon as it starts, pauses and resumes around
+          maintenance mode, and stops (with its reason). A daemon killed outright
+          (SIGKILL) emits no stop event. To apply the same rule to scheduled and
+          one-shot runs, set swarm.durable.relay.skip_idle_run_evidence (opt-in).
 
           Exit codes. 0 when stopped by a signal, queue:restart, --max-time or
           --memory. Non-zero only on genuine failure: invalid options or
           configuration, missing pcntl, an exception from a drain (audited as
           status error, then rethrown), or a failure reading the queue:restart
-          key from the default cache store (not audited, as with queue:work).
+          key from the default cache store (no command.relay event, as with
+          queue:work). Either exception also emits a command.relay_daemon stopped
+          event with reason error.
 
         When --drain-until-empty encounters permanently invalid entries, each loop
         iteration reports and deletes the bad rows and continues until the table is
@@ -191,12 +224,18 @@ class SwarmRelayCommand extends Command
           php artisan swarm:relay --drain-until-empty --max-attempts=10
           php artisan swarm:relay --daemon --max-time=3600
           php artisan swarm:relay --daemon --type=step --type=branch --type=queued_resume
+          php artisan swarm:relay --release-lease=durable
         HELP;
 
     public function handle(DurableOutbox $outbox, AuditOutbox $auditOutbox, CallbackDeliveryOutbox $callbackOutbox, SwarmAuditDispatcher $audit, ConfigRepository $config, CommandOverlapGuard $overlap): int
     {
         $daemon = (bool) $this->option('daemon');
         $drainUntilEmpty = (bool) $this->option('drain-until-empty');
+        $releaseLease = $this->option('release-lease');
+
+        if ($releaseLease !== null) {
+            return $this->releaseLease((string) $releaseLease, $overlap, $audit);
+        }
 
         if ($daemon && $drainUntilEmpty) {
             $this->components->error('--daemon and --drain-until-empty cannot be combined: the daemon already drains continuously. Use --drain-until-empty on its own for a one-off backlog clear.');
@@ -257,6 +296,16 @@ class SwarmRelayCommand extends Command
             }
         }
 
+        if ((bool) $this->option('force')) {
+            $this->components->warn('--force has no effect without --daemon or --release-lease.');
+        }
+
+        $leaseSeconds = $this->leaseSeconds($config);
+        // Opt-in (RDM-AUDIT-FEEDBACK): a run with no durable or callback activity and
+        // no held lane emits no command.relay, the rule the daemon applies to its cycles.
+        $skipIdleEvidence = filter_var($config->get('swarm.durable.relay.skip_idle_run_evidence', false), FILTER_VALIDATE_BOOLEAN);
+        $workSeen = false;
+
         $totals = $this->emptyTotals();
         $attempts = 0;
         // The last batch each lane actually drained; a lane dropped for contention
@@ -286,9 +335,11 @@ class SwarmRelayCommand extends Command
                         $overlap,
                         $batch,
                         fn (RelayLane $lane) => $this->components->warn("Another swarm:relay invocation holds the [{$lane->value}] lane's command overlap lease; skipping that lane's remaining batches this run."),
+                        $leaseSeconds,
                     );
                 } finally {
                     $this->addBatchToTotals($batch, $totals);
+                    $workSeen = $workSeen || $this->workRemoved($batch) > 0 || $this->workFailed($batch) > 0;
 
                     foreach ($batch['results'] as $lane => $result) {
                         $last[$lane] = $result;
@@ -342,11 +393,13 @@ class SwarmRelayCommand extends Command
         ];
         $hasUnresolvedTransient = array_sum($lastFailed) > 0;
 
-        $audit->emit('command.relay', [
-            ...$this->relayEvidence($selectedTypeValues, $limit, $drainUntilEmpty, $maxAttempts, $attempts, $totals, $contended),
-            'status' => $this->totalsStatus($totals, $hasUnresolvedTransient),
-            ...$audit->metadata($actorMetadata),
-        ]);
+        if (! $skipIdleEvidence || $workSeen || $contended !== []) {
+            $audit->emit('command.relay', [
+                ...$this->relayEvidence($selectedTypeValues, $limit, $drainUntilEmpty, $maxAttempts, $attempts, $totals, $contended),
+                'status' => $this->totalsStatus($totals, $hasUnresolvedTransient),
+                ...$audit->metadata($actorMetadata),
+            ]);
+        }
 
         $exitCode = $contended === [] ? self::SUCCESS : self::FAILURE;
 
@@ -374,6 +427,24 @@ class SwarmRelayCommand extends Command
     private function runDaemon(array $drainers, array $selectedTypeValues, int $limit, array $settings, CommandOverlapGuard $overlap, SwarmAuditDispatcher $audit, ConfigRepository $config): int
     {
         $actorMetadata = ['actor' => Actor::system('artisan')->toArray()];
+        $force = (bool) $this->option('force');
+        $leaseSeconds = $this->leaseSeconds($config);
+
+        // One command.relay_daemon event per lifecycle change: started, paused and
+        // resumed around maintenance mode, and stopped with its reason.
+        $lifecycle = function (string $status, array $fields = []) use ($audit, $actorMetadata, $selectedTypeValues, $drainers, $limit, $force, $settings): void {
+            $audit->emit('command.relay_daemon', [
+                'status' => $status,
+                'types' => $selectedTypeValues,
+                'lanes' => array_keys($drainers),
+                'limit' => $limit,
+                'force' => $force,
+                'max_time' => $settings['max_time'],
+                'memory' => $settings['memory'],
+                ...$fields,
+                ...$audit->metadata($actorMetadata),
+            ]);
+        };
 
         // The stop request is a local captured by reference: the command keeps no
         // mutable daemon state of its own. Command::run() untraps afterwards.
@@ -450,63 +521,102 @@ class SwarmRelayCommand extends Command
 
         $sleepMs = $settings['min_sleep_ms'];
         $cycles = 0;
+        $paused = false;
+        $lifecycle('started');
 
-        while (true) {
-            $cycles++;
-            $batch = $this->emptyBatch();
+        try {
+            while (true) {
+                // Like queue:work, a daemon pauses while the application is in
+                // maintenance mode unless --force: it drains nothing and takes no
+                // lane lease, and still stops on a signal, queue:restart or a limit.
+                if (! $force && $this->laravel->isDownForMaintenance()) {
+                    if (! $paused) {
+                        $paused = true;
+                        $this->components->warn("[{$this->daemonTimestamp()}] The application is in maintenance mode, so the daemon is paused: no lane is drained until it is up again. Run the daemon with --force to keep draining during maintenance.");
+                        $lifecycle('paused', ['cycles' => $cycles]);
+                    }
 
-            try {
-                $this->drainBatch(
-                    $drainers,
-                    $overlap,
-                    $batch,
-                    fn (RelayLane $lane) => $this->components->warn("[{$this->daemonTimestamp()}] The [{$lane->value}] lane's command overlap lease ({$lane->leaseKey()}) is held, so that lane is skipped this cycle. Either another swarm:relay is draining it, or a relay that was killed mid-batch still holds it until swarm.commands.overlap.lease_seconds expires; see \"Command overlap leases\" in docs/maintenance.md to release it."),
-                );
-            } catch (Throwable $exception) {
-                $totals = $this->emptyTotals();
-                $this->addBatchToTotals($batch, $totals);
+                    $sleepMs = (int) min((float) $settings['max_sleep_ms'], ceil($sleepMs * $settings['backoff_multiplier']));
+                } else {
+                    if ($paused) {
+                        $paused = false;
+                        $this->components->info("[{$this->daemonTimestamp()}] Maintenance mode has ended; the daemon is draining again.");
+                        $lifecycle('resumed', ['cycles' => $cycles]);
+                    }
 
-                $audit->emit('command.relay', [
-                    ...$this->daemonCycleEvidence($selectedTypeValues, $limit, 1, $totals, $batch),
-                    'status' => 'error',
-                    'exception_class' => $exception::class,
-                    ...$audit->metadata($actorMetadata),
-                ]);
+                    $cycles++;
+                    $batch = $this->emptyBatch();
 
-                throw $exception;
+                    try {
+                        $this->drainBatch(
+                            $drainers,
+                            $overlap,
+                            $batch,
+                            fn (RelayLane $lane) => $this->components->warn("[{$this->daemonTimestamp()}] The [{$lane->value}] lane's command overlap lease ({$lane->leaseKey()}) is held, so that lane is skipped this cycle. Either another swarm:relay is draining it, or a relay that was killed mid-batch still holds it until swarm.commands.overlap.lease_seconds expires; release that one with swarm:relay --release-lease={$lane->value}."),
+                            $leaseSeconds,
+                        );
+                    } catch (Throwable $exception) {
+                        $totals = $this->emptyTotals();
+                        $this->addBatchToTotals($batch, $totals);
+
+                        $audit->emit('command.relay', [
+                            ...$this->daemonCycleEvidence($selectedTypeValues, $limit, 1, $totals, $batch),
+                            'status' => 'error',
+                            'exception_class' => $exception::class,
+                            ...$audit->metadata($actorMetadata),
+                        ]);
+
+                        throw $exception;
+                    }
+
+                    $this->reportDaemonCycle($batch, $cycles, $selectedTypeValues, $limit, $audit, $actorMetadata);
+
+                    // Only durable and callback work keeps the cadence short. Audit-lane
+                    // replays, transient failures and contention back off, so a failing sink
+                    // cannot hold the daemon at its floor replaying its own evidence.
+                    $sleepMs = $this->workRemoved($batch) > 0
+                        ? $settings['min_sleep_ms']
+                        : (int) min((float) $settings['max_sleep_ms'], ceil($sleepMs * $settings['backoff_multiplier']));
+                }
+
+                if (($reason = $stopReason()) !== null) {
+                    break;
+                }
+
+                $wait = $sleepMs;
+
+                if ($settings['max_time'] > 0) {
+                    $wait = (int) max(0, min($wait, ceil($settings['max_time'] * 1000 - $elapsedMs())));
+                }
+
+                // Sliced so a stop requested just before or during the wait is acted on
+                // within one slice; the signal also interrupts the slice in progress.
+                while ($wait > 0 && ! $signalled()) {
+                    $slice = min(self::DAEMON_SLEEP_SLICE_MS, $wait);
+                    Sleep::for($slice)->milliseconds();
+                    $wait -= $slice;
+                }
+
+                if (($reason = $stopReason()) !== null) {
+                    break;
+                }
             }
+        } catch (Throwable $exception) {
+            $lifecycle('stopped', [
+                'reason' => 'error',
+                'cycles' => $cycles,
+                'ran_seconds' => (int) floor($elapsedMs() / 1000),
+                'exception_class' => $exception::class,
+            ]);
 
-            $this->reportDaemonCycle($batch, $cycles, $selectedTypeValues, $limit, $audit, $actorMetadata);
-
-            // Only durable and callback work keeps the cadence short. Audit-lane
-            // replays, transient failures and contention back off, so a failing sink
-            // cannot hold the daemon at its floor replaying its own evidence.
-            $sleepMs = $this->workRemoved($batch) > 0
-                ? $settings['min_sleep_ms']
-                : (int) min((float) $settings['max_sleep_ms'], ceil($sleepMs * $settings['backoff_multiplier']));
-
-            if (($reason = $stopReason()) !== null) {
-                break;
-            }
-
-            $wait = $sleepMs;
-
-            if ($settings['max_time'] > 0) {
-                $wait = (int) max(0, min($wait, ceil($settings['max_time'] * 1000 - $elapsedMs())));
-            }
-
-            // Sliced so a stop requested just before or during the wait is acted on
-            // within one slice; the signal also interrupts the slice in progress.
-            while ($wait > 0 && ! $signalled()) {
-                $slice = min(self::DAEMON_SLEEP_SLICE_MS, $wait);
-                Sleep::for($slice)->milliseconds();
-                $wait -= $slice;
-            }
-
-            if (($reason = $stopReason()) !== null) {
-                break;
-            }
+            throw $exception;
         }
+
+        $lifecycle('stopped', [
+            'reason' => $reason,
+            'cycles' => $cycles,
+            'ran_seconds' => (int) floor($elapsedMs() / 1000),
+        ]);
 
         $this->components->info(sprintf(
             '[%s] swarm:relay daemon stopping after %d cycle%s: %s (ran %d s, memory %s MB).',
@@ -605,14 +715,19 @@ class SwarmRelayCommand extends Command
      * later exception (including a failed lease release) leaves everything
      * already done in $batch for the caller to report.
      *
+     * A lane's lease is not renewed while its single drain() call runs, and an
+     * in-process deadline cannot interrupt a drain that hangs, so a batch that
+     * outlives half its lease, or all of it, is reported instead (RDM-LEASE-RENEWAL).
+     *
      * @param  array<string, Closure(): (DrainResult|AuditDrainResult|CallbackDrainResult)>  $drainers
      * @param  RelayBatch  $batch
      * @param  Closure(RelayLane): void  $onContended
      */
-    private function drainBatch(array $drainers, CommandOverlapGuard $overlap, array &$batch, Closure $onContended): void
+    private function drainBatch(array $drainers, CommandOverlapGuard $overlap, array &$batch, Closure $onContended, int $leaseSeconds): void
     {
         foreach ($drainers as $laneValue => $drain) {
             $lane = RelayLane::from($laneValue);
+            $startedAt = Carbon::now();
 
             $result = $overlap->run($lane->leaseKey(), static function () use ($drain, $laneValue, &$batch): int {
                 $batch['results'][$laneValue] = $drain();
@@ -623,8 +738,104 @@ class SwarmRelayCommand extends Command
             if ($result === null) {
                 $batch['contended'][] = $laneValue;
                 $onContended($lane);
+
+                continue;
             }
+
+            $this->warnIfBatchNearedLease($lane, (int) floor($startedAt->diffInSeconds(Carbon::now(), true)), $leaseSeconds);
         }
+    }
+
+    private function warnIfBatchNearedLease(RelayLane $lane, int $tookSeconds, int $leaseSeconds): void
+    {
+        if ($leaseSeconds <= 0 || $tookSeconds * 2 <= $leaseSeconds) {
+            return;
+        }
+
+        $this->components->warn($tookSeconds >= $leaseSeconds
+            ? "The [{$lane->value}] lane's drain batch took {$tookSeconds} s, longer than its {$leaseSeconds} s lease (swarm.commands.overlap.lease_seconds), so another swarm:relay could have drained that lane alongside it. Raise the lease above the slowest batch, or lower --limit."
+            : "The [{$lane->value}] lane's drain batch took {$tookSeconds} s, more than half its {$leaseSeconds} s lease (swarm.commands.overlap.lease_seconds). Raise the lease or lower --limit before a batch outlives it.");
+    }
+
+    /**
+     * The configured lane lease, read as CommandOverlapGuard reads it. The guard
+     * itself rejects a non-positive value when a lane is taken.
+     */
+    private function leaseSeconds(ConfigRepository $config): int
+    {
+        return (int) $config->get('swarm.commands.overlap.lease_seconds', 3600);
+    }
+
+    /**
+     * swarm:relay --release-lease=LANE: release one lane's lease, which a relay
+     * killed mid-batch leaves held until it expires, and drain nothing.
+     */
+    private function releaseLease(string $laneValue, CommandOverlapGuard $overlap, SwarmAuditDispatcher $audit): int
+    {
+        $draining = array_filter([
+            '--type' => (array) $this->option('type') !== [],
+            '--limit' => $this->option('limit') !== null,
+            '--drain-until-empty' => (bool) $this->option('drain-until-empty'),
+            '--max-attempts' => $this->option('max-attempts') !== null,
+            '--daemon' => (bool) $this->option('daemon'),
+            '--max-time' => $this->option('max-time') !== null,
+            '--memory' => $this->option('memory') !== null,
+        ]);
+
+        if ($draining !== []) {
+            $this->components->error('--release-lease cannot be combined with '.implode(', ', array_keys($draining)).': it only releases a lease and drains nothing. Run swarm:relay again afterwards to drain.');
+
+            return self::FAILURE;
+        }
+
+        $lane = RelayLane::tryFrom($laneValue);
+
+        if ($lane === null) {
+            $this->components->error("Unknown relay lane [{$laneValue}]. Valid lanes: ".implode(', ', array_column(RelayLane::cases(), 'value')).'.');
+
+            return self::FAILURE;
+        }
+
+        $key = $lane->leaseKey();
+        $force = (bool) $this->option('force');
+        $actorMetadata = ['actor' => Actor::system('artisan')->toArray()];
+        $evidence = static fn (string $status, array $fields = []): array => [
+            'lane' => $lane->value,
+            'lease_key' => $key,
+            'status' => $status,
+            'force' => $force,
+            ...$fields,
+            ...$audit->metadata($actorMetadata),
+        ];
+
+        try {
+            // Taking and returning the lease at once tells a free lane from a held one.
+            if ($overlap->run($key, static fn (): int => self::SUCCESS) !== null) {
+                $audit->emit('command.relay_lease_release', $evidence('not_held'));
+                $this->components->info("The [{$lane->value}] lane's command overlap lease ({$key}) is not held; nothing to release.");
+
+                return self::SUCCESS;
+            }
+
+            $this->components->warn("The [{$lane->value}] lane's command overlap lease ({$key}) is held. Release it only when no swarm:relay is draining that lane: a relay that is still running keeps draining, and another relay could then drain the same lane alongside it.");
+
+            if (! $force && ! $this->confirm("Release the [{$lane->value}] lane's lease anyway?", false)) {
+                $this->components->error('Nothing was released. Re-run with --force to release it without asking.');
+
+                return self::FAILURE;
+            }
+
+            $overlap->forceRelease($key);
+        } catch (Throwable $exception) {
+            $audit->emit('command.relay_lease_release', $evidence('failed', ['exception_class' => $exception::class]));
+
+            throw $exception;
+        }
+
+        $audit->emit('command.relay_lease_release', $evidence('released'));
+        $this->components->info("Released the [{$lane->value}] lane's command overlap lease ({$key}). The next swarm:relay can drain that lane.");
+
+        return self::SUCCESS;
     }
 
     /**

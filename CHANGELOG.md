@@ -112,6 +112,26 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   replaying its own evidence. Scheduled relays are unchanged. See
   [Daemon relay](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay).
 
+- **Relay operability: maintenance mode, lifecycle evidence, lease release and
+  lease warnings (#675).** `swarm:relay --daemon` now pauses while the
+  application is in maintenance mode, as `queue:work` does: it drains nothing and
+  takes no lane lease until the application is up, and still stops on a signal,
+  `queue:restart`, `--max-time` and `--memory`; `--force` keeps it draining. The
+  daemon records its own lifecycle as the new `command.relay_daemon` audit
+  category (`started`, `paused`, `resumed`, `stopped` with its `reason`). New
+  `swarm:relay --release-lease=<lane>` releases one lane's command overlap lease
+  left behind by a relay killed mid-batch, instead of a tinker call; it asks
+  first unless `--force`, drains nothing, and records the new
+  `command.relay_lease_release` category. Every relay now warns when a lane's
+  drain batch took more than half its lease, and when it outlived it. New opt-in
+  `swarm.durable.relay.skip_idle_run_evidence`
+  (`SWARM_DURABLE_RELAY_SKIP_IDLE_RUN_EVIDENCE`, default `false`) makes scheduled
+  and one-shot runs follow the daemon's evidence rule, so a failing audit sink
+  under `failure_policy=queue` stops collecting one `command.relay` row per run;
+  off, every run still emits one event. Audit sinks that filter by category
+  should expect the two new categories. See
+  [Daemon relay](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay).
+
 - **Batched causal-log writes for durable per-node streaming.** New
   `swarm.durable.stream_batching` keys: `enabled`
   (`SWARM_DURABLE_STREAM_BATCHING`, default `false`), `max_events` (50, capped at

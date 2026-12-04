@@ -243,7 +243,12 @@ than the worst-case recovery sweep — with
 every run holding branches, outside `--limit`, so count those runs too; `swarm:relay` holds a lane's lease for one
 drain batch (below), so it must also exceed the worst-case single batch. Work that
 outlives its lease is no longer protected from overlap, while a hard-crashed
-process becomes startable when the lease expires. Array, null, failover, and non-lock-capable
+process becomes startable when the lease expires. A lane's lease is not renewed
+while its batch runs, and a drain that hangs cannot be interrupted from inside the
+relay, so `swarm:relay` warns instead: when a lane's batch took more than half its
+lease, and again, more loudly, when it took longer than the lease and another relay
+could have drained that lane alongside it. Raise the lease above the slowest batch
+or lower `--limit` when you see either. Array, null, failover, and non-lock-capable
 stores fail before any sweep. File locks cover processes on one host only;
 multi-host deployments require a shared atomic store such as Redis, Memcached,
 DynamoDB, or database cache. When `swarm:recover` finds its lease held it warns,
@@ -259,10 +264,13 @@ select the same lane still exclude each other. The lane lease keys are
 `swarm:commands:relay:durable`, `swarm:commands:relay:audit` and
 `swarm:commands:relay:callback` (`swarm:recover` uses `swarm:commands:recover`).
 A relay that is hard-killed mid-batch leaves its lane's key held until the lease
-expires; to free it sooner, make sure no relay is running and release that key
-in the overlap store (for example
-`Cache::store(config('swarm.commands.overlap.store'))->lock('swarm:commands:relay:durable')->forceRelease()`).
-These key names are an operational detail, not a stable API. Within one invocation the
+expires. To free it sooner, make sure no relay is draining that lane, then run
+`php artisan swarm:relay --release-lease=durable` (or `audit`, `callback`). It
+releases that one lane's lease whoever holds it and drains nothing; it asks first
+unless you pass `--force`, reports a lane that is not held, and records a
+`command.relay_lease_release` audit event. Releasing the lease of a relay that is
+still running lets a second relay drain the same lane alongside it, so check
+first. These key names are an operational detail, not a stable API. Within one invocation the
 selected lanes still drain one after another: a bare `swarm:relay` waits for its
 own audit batch before its next durable batch, which is why a split schedule
 (below) is the way to keep step dispatch on its own cadence.
@@ -341,13 +349,27 @@ the sleep grows by `backoff_multiplier` (2) up to `max_sleep_ms` (3000 ms). See
 found a lane held, emits one `command.relay` event describing that cycle. Idle
 cycles and cycles whose only work was in the audit lane emit nothing, so a
 failing audit sink cannot keep the daemon replaying its own evidence (an
-audit-only cycle is still printed to the console). See the
-[Audit Evidence Contract](audit-evidence-contract.md). Because idle cycles are
-silent, a stopped daemon and an idle one look the same in the evidence stream:
-watch the process through your supervisor, and keep `swarm:health --durable`
-in your monitoring, whose stale-row warnings
-(`swarm.durable.relay.stale_warning_threshold_seconds`) are the signal that no
-relay is draining.
+audit-only cycle is still printed to the console). The daemon also records its
+own lifecycle as `command.relay_daemon` events: `started` once its options
+validate, `paused` and `resumed` around maintenance mode (below), and `stopped`
+with its `reason` (`signal`, `restart`, `max_time`, `memory`, or `error` with
+`exception_class`). See the [Audit Evidence Contract](audit-evidence-contract.md).
+A daemon killed outright (`SIGKILL`, an out-of-memory kill, a lost host) records
+no `stopped` event, and idle cycles stay silent, so a `started` with no later
+`stopped` means either a running daemon or a killed one: watch the process
+through your supervisor, and keep `swarm:health --durable` in your monitoring,
+whose stale-row warnings (`swarm.durable.relay.stale_warning_threshold_seconds`)
+are the signal that no relay is draining.
+
+**Maintenance mode.** Like `queue:work`, the daemon pauses while the application
+is in maintenance mode (`php artisan down`): it drains nothing and takes no lane
+lease, backs its sleep off to `max_sleep_ms`, and drains again once the
+application is up. A paused daemon still stops on a signal, `queue:restart`,
+`--max-time` and `--memory`. It prints one line and emits one
+`command.relay_daemon` event as it pauses and as it resumes. Run it with
+`--force` to keep draining during maintenance. Scheduled relays already skip
+maintenance mode through Laravel's scheduler unless you mark the entry
+`evenInMaintenanceMode()`.
 
 **Stopping and restarting.** The daemon requires the `pcntl` extension and
 refuses to start without it.
@@ -373,9 +395,10 @@ refuses to start without it.
 
 Every one of these stops exits 0. The daemon exits non-zero only for a genuine
 failure: invalid options or configuration, missing `pcntl`, an exception
-escaping a drain (audited as `status: error`, then rethrown), or a failure
-reading the `queue:restart` key from the default cache store (not audited, as
-with `queue:work`). Code **and
+escaping a drain (audited as a `command.relay` `status: error`, then rethrown), or
+a failure reading the `queue:restart` key from the default cache store (no
+`command.relay` event, as with `queue:work`). Either exception also records a
+`command.relay_daemon` `stopped` event with `reason: error`. Code **and
 configuration** are loaded once at start, so restart the daemon on every deploy
 and after changing any `swarm.*` setting.
 
@@ -416,8 +439,9 @@ grace period — Docker's `docker stop` (10 s) and Kubernetes'
 middle of a batch leaves that lane's lease held until
 `swarm.commands.overlap.lease_seconds` expires (3600 s by default): the restarted
 daemon warns on every cycle that the lane is held and skips it, and with eager
-dispatch off its durable runs wait. To free the lane sooner, release its key as
-described under [Command overlap leases](#command-overlap-leases).
+dispatch off its durable runs wait. To free the lane sooner, run
+`swarm:relay --release-lease=<lane>` as described under
+[Command overlap leases](#command-overlap-leases).
 
 Run exactly one daemon per set of lanes across **all** your hosts, not one per
 host: `numprocs=1` only limits a single machine. A Supervisor program deployed to
