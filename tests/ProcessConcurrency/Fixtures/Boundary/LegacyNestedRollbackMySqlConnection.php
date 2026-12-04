@@ -17,7 +17,7 @@ use Throwable;
  * transaction. A MySQL lock-wait timeout aborts only the statement, so an application
  * that catches the error and commits would commit the nested work's earlier writes.
  *
- * Laravel 13.40+ (this package's floor is 13.43) rolls the savepoint back itself, so the package's
+ * Laravel 13.40+ (this package's floor is 13.44.1) rolls the savepoint back itself, so the package's
  * own ApplicationTransactionBoundary cannot be proven on a stock connection; this
  * emulation is what makes removing the boundary observable. Every other path is
  * Laravel's own. Installed only in a worker process, before any connection is made.

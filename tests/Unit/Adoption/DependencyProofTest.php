@@ -13,7 +13,7 @@ function adoptionProofInputs(string $lane = 'minimum'): array
     $packages = [
         ['name' => 'laravel/ai', 'version' => 'v1.0.0', 'source' => ['type' => 'git', 'url' => 'https://github.com/laravel/ai.git', 'reference' => '101c7ea33cd8569d82570f753fbf38e48b7d3d95']],
         // Stable lanes carry the exact floor release; the moving lane carries the captured branch head.
-        ['name' => 'laravel/framework', 'version' => $lane === 'moving-dev' ? '13.x-dev' : 'v13.43.0', 'source' => ['type' => 'git', 'url' => 'https://github.com/laravel/framework.git', 'reference' => $lane === 'moving-dev' ? str_repeat('a', 40) : '72aa7e151062e218704d8660f407e6070040d8bc']],
+        ['name' => 'laravel/framework', 'version' => $lane === 'moving-dev' ? '13.x-dev' : 'v13.44.1', 'source' => ['type' => 'git', 'url' => 'https://github.com/laravel/framework.git', 'reference' => $lane === 'moving-dev' ? str_repeat('a', 40) : '8a8c4a84852869e13190d89f9da873cd9a70f14c']],
     ];
 
     // Expected observations are fixture inputs independent of the lock under test.
@@ -29,23 +29,23 @@ it('accepts only the official supported production manifest and matching install
 it('rejects a minimum lane that does not execute the exact declared floor', function (string $mutation, string $expected) {
     $args = adoptionProofInputs('minimum');
     match ($mutation) {
-        'framework-version' => $args[1]['packages'][1]['version'] = 'v13.44.0',
-        'framework-below-floor' => $args[1]['packages'][1]['version'] = 'v13.42.0',
+        'framework-version' => $args[1]['packages'][1]['version'] = 'v13.45.0',
+        'framework-below-floor' => $args[1]['packages'][1]['version'] = 'v13.44.0',
         'framework-ref' => $args[1]['packages'][1]['source']['reference'] = str_repeat('a', 40),
         'framework-source' => $args[1]['packages'][1]['source']['url'] = 'https://github.com/fork/framework.git',
         'ai-version' => $args[1]['packages'][0]['version'] = 'v1.0.1',
         'ai-ref' => $args[1]['packages'][0]['source']['reference'] = str_repeat('a', 40),
         'unrestored-pest' => $args[0]['require-dev']['pestphp/pest'] = '^4.7',
         'unrestored-plugin' => $args[0]['require-dev']['pestphp/pest-plugin-laravel'] = '^4.1',
-        'unrestored-framework' => $args[0]['require-dev']['laravel/framework'] = '13.43.0',
+        'unrestored-framework' => $args[0]['require-dev']['laravel/framework'] = '13.44.1',
     };
     // Matching installed metadata cannot rescue an invalid lock identity.
     $args[2] = $args[1];
     expect(implode(' ', adoptionDependencyErrors(...$args)))->toContain($expected);
 })->with([
-    ['framework-version', 'exact official Laravel v13.43.0'],
-    ['framework-below-floor', 'exact official Laravel v13.43.0'],
-    ['framework-ref', 'exact official Laravel v13.43.0'],
+    ['framework-version', 'exact official Laravel v13.44.1'],
+    ['framework-below-floor', 'exact official Laravel v13.44.1'],
+    ['framework-ref', 'exact official Laravel v13.44.1'],
     ['framework-source', 'official source'],
     ['ai-version', 'exact official AI v1.0.0'], ['ai-ref', 'exact official AI v1.0.0'],
     ['unrestored-pest', 'restore the normal Pest 5'], ['unrestored-plugin', 'restore the normal Pest 5'],
@@ -60,7 +60,7 @@ it('holds only the minimum lane to the exact floor release', function () {
     expect(adoptionDependencyErrors(...$args))->toBe([]);
 
     $args[3] = 'minimum';
-    expect(adoptionDependencyErrors(...$args))->toBe(['Minimum lane must execute the exact official Laravel v13.43.0 release.']);
+    expect(adoptionDependencyErrors(...$args))->toBe(['Minimum lane must execute the exact official Laravel v13.44.1 release.']);
 });
 
 it('requires every minimum dependency to be installed from its verified lock', function (int $package, string $mutation) {

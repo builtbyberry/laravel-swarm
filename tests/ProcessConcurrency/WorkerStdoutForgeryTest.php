@@ -11,8 +11,8 @@ pest()->group('process-concurrency');
  * Why the floor is at least Laravel 13.40 (CVE-2026-128083). Before it, the process
  * concurrency driver read a worker's whole standard output as its result, so
  * anything an agent or tool wrote there could break the run or stand in for
- * the result. The floor is now 13.43 (CVE-2026-142611, unrelated to this path), and the
- * lowest-dependency CI lane runs this at exactly 13.43.0.
+ * the result. The floor is now 13.44.1 (CVE-2026-142611 and CVE-2026-142610, both unrelated
+ * to this path), and the lowest-dependency CI lane runs this at exactly 13.44.1.
  *
  * This pins the parallel-swarm caller only. Hierarchical parallel groups and
  * static-hierarchical parallel nodes hand their workers to the same driver.
