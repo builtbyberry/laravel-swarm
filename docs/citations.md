@@ -84,6 +84,6 @@ Stores without a citation capability preserve execution; evidence they cannot re
 
 Rolling back package code is not evidence-loss-safe: older writers/readers can omit the new data or skip citation events. Preserve the database and replay data, keep added columns during a code rollback, and assess evidence loss before restarting older workers. Dropping the migration deletes citation evidence. See [upgrading](../UPGRADING.md).
 
-Provider-tool progress events remain separate work for v0.26.3. Native approval continuation remains unsupported and fail-closed.
+Provider-tool activity is reported separately from citations, as [provider-tool events](provider-tool-events.md) (since v0.26.3). Native approval continuation remains unsupported and fail-closed.
 
 A byte budget smaller than the fixed partial-status envelope still retains that envelope so truncation is observable; no source payload is retained. Capture redaction retains structural event occurrences and native event identity, while withholding URLs, titles, ranges, and source-item counts.

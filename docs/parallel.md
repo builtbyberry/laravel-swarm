@@ -243,9 +243,9 @@ class ResearchSwarm implements Swarm
 
 The three options from `DurableParallelFailurePolicy` enum:
 
-- **`CollectFailures`** (`collect_failures`) — Default. Collect all results including failures. The run completes and the failed branch outputs are included in the steps collection.
+- **`CollectFailures`** (`collect_failures`) — Default. Every branch runs to a terminal state; then, if any branch failed, the run fails with "Durable parallel branches failed:" and the failed branch ids, and the context carries every branch's outcome in `durable_parallel_branches`. A run whose branches all completed continues with their outputs.
 - **`FailRun`** (`fail_run`) — Fail the whole run on first branch failure. Use when every agent's output is required.
-- **`PartialSuccess`** (`partial_success`) — Succeed with whatever completed. Branches that failed are omitted from the steps collection; the run itself is not marked failed.
+- **`PartialSuccess`** (`partial_success`) — Continue with whatever completed. Failed branches are left out of the outputs and the run carries on with the completed ones. If no branch completed, the run fails as under `collect_failures`.
 
 Without this attribute, durable parallel runs default to `CollectFailures`.
 

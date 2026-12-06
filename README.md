@@ -449,6 +449,13 @@ deployments require a shared atomic default cache store, or must set
 duration with `SWARM_COMMAND_OVERLAP_LEASE_SECONDS`. See
 [Command overlap leases](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#command-overlap-leases).
 
+Instead of the `swarm:relay` schedule entry, you can run the relay as one
+long-lived process under a supervisor, in the style of `queue:work`:
+`php artisan swarm:relay --daemon`. It polls continuously with an adaptive sleep,
+pauses in maintenance mode unless `--force`, and must be restarted on every
+deploy. Do not also schedule `swarm:relay` for the same lanes. See
+[Daemon relay](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay).
+
 Start with [Durable Execution](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md), then use the topic guides for [waits and signals](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md), [retries and progress](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-retries-and-progress.md), [child swarms](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-child-swarms.md), and [webhooks](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-webhooks.md).
 
 ### Durable per-node streaming (v0.15.0)
@@ -693,7 +700,8 @@ Use [Persistence And History](https://github.com/builtbyberry/laravel-swarm/blob
   only lost pushes and relay-driven work), queued audit failures accumulate
   without retry, and enabled terminal callbacks remain pending. Use
   `swarm:relay --type=audit` or `swarm:relay --type=callback` to drain one lane
-  during focused recovery. See [Durable Execution](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md),
+  during focused recovery. To poll without a framework boot per tick, run
+  `swarm:relay --daemon` under a supervisor instead of the schedule entry. See [Durable Execution](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md),
   [Audit Evidence Contract](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/audit-evidence-contract.md), and
   [Terminal workflow callbacks](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/error-handling.md#terminal-workflow-callbacks).
 - Run `php artisan migrate` on database persistence to create `swarm_audit_outbox` — required for the v0.5 default `SWARM_AUDIT_FAILURE_POLICY=queue` (sink failures persist for retry instead of being silently dropped). Cache persistence detects the missing outbox and falls back to log-and-swallow automatically.

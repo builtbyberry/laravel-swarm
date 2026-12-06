@@ -13,15 +13,17 @@ use Throwable;
  * so that, when it fails, its writes are undone and the application's transaction stays
  * usable.
  *
- * Laravel rolls a nested transaction back to its savepoint on most errors, but on a
- * concurrency error (a deadlock, a MySQL lock-wait timeout) it rethrows without rolling
- * back, on the premise that the database has aborted the whole transaction. A lock-wait
- * timeout aborts only the statement, so an application that caught the exception and
- * committed would commit half of the package's work. A savepoint taken here, outside
- * Laravel's transaction counter, is rolled back on any failure. After a real deadlock
- * MySQL has already rolled the whole transaction back and the savepoint is gone: that
- * rollback's own failure is reported to $onRollbackFailure and the original error is
- * rethrown.
+ * Laravel rolls a nested transaction back to its savepoint on most errors. On a
+ * concurrency error (a deadlock, a MySQL lock-wait timeout) Laravel before 13.40
+ * rethrew without rolling back, on the premise that the database had aborted the whole
+ * transaction; a lock-wait timeout aborts only the statement, so an application that
+ * caught the exception and committed committed half of the package's work. Laravel 13.40
+ * and later attempt that rollback too, but discard its failure. A savepoint taken here,
+ * outside Laravel's transaction counter, is rolled back on any failure whatever the
+ * framework does, and a failure of that rollback is not lost: after a real deadlock
+ * MySQL has already rolled the whole transaction back and the savepoint is gone, so
+ * that rollback's own failure is reported to $onRollbackFailure and the original error
+ * is rethrown.
  *
  * Outside a transaction it only runs the work: the work's own transaction is then the
  * outermost one, and Laravel rolls that back whole.

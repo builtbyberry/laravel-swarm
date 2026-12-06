@@ -770,6 +770,30 @@ nothing (#610).
 - **During a rolling deploy** a resume handled by a worker still on the old code
   can still run early. Replace all workers together.
 
+### A queued-hierarchical join applies the parallel failure policy (#612)
+
+No configuration or schema change. A `queue()` `multi_worker` hierarchical run now
+applies `swarm.durable.parallel.failure_policy` (or `#[DurableParallelFailurePolicy]`)
+at its join, as a `dispatchDurable()` hierarchical run always has. Before, it
+continued with whichever branches completed and ignored the failed ones.
+
+- **Under `collect_failures` (the default)** a run with any failed branch now
+  fails once all its branches have finished, instead of completing. **Under
+  `partial_success`** a run whose every branch failed now fails; with at least one
+  completed branch it still continues with their outputs. `fail_run` is unchanged.
+- **The failure matches the step-durable one:** history and durable row `failed`
+  with "Durable parallel branches failed:" and the failed branch ids,
+  `durable_parallel_branches` in the context, a `durable.failed` audit event, and
+  `SwarmFailed` dispatched once with execution mode `queue`. The resume job returns
+  normally, so the failure is not retried.
+- **Runs already waiting at a join when you deploy** follow the new rule: one with
+  a failed branch fails when its resume arrives.
+- **If you relied on these runs completing,** handle `SwarmFailed`, or use
+  `partial_success` to keep going whenever at least one branch completed.
+- **During a rolling deploy** the policy is applied by the worker that handles the
+  join's resume job: a resume taken by a worker still on the old code completes the
+  run past its failed branches. Replace all workers together.
+
 ### Rolling out the open-wait join rule
 
 No configuration or schema change (#615). Read this before replacing workers that
