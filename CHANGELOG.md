@@ -822,8 +822,8 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   transaction, after the wait and run rows are locked, so a failed acceptance
   leaves nothing and the same key is accepted once. Inside an application
   transaction that catches the failure and commits, the acceptance is rolled back
-  to its own savepoint too: Laravel does not roll a nested transaction back on a
-  lock-wait timeout. Every outcome that does not fail returns what it returned
+  to its own savepoint too, independently of the nested-transaction rollback
+  Laravel attempts on a lock-wait timeout since 13.40. Every outcome that does not fail returns what it returned
   before, `$result->signal` included. Atomic acceptance is the new optional store
   capability `Contracts\AcceptsDurableSignals`; a custom store without it keeps
   the earlier behaviour. See

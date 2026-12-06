@@ -98,6 +98,10 @@ By default each step waits for the next relay run before it is queued, so steps
 start at most once per relay interval. For real-time workflows, turn on
 [eager dispatch](#eager-dispatch) rather than scheduling the relay more often.
 
+Instead of the schedule entry, the relay can run as one long-lived process under a
+supervisor: `php artisan swarm:relay --daemon`. Use one or the other for a lane,
+not both. See [Daemon relay](maintenance.md#daemon-relay).
+
 ### 4. Schedule recovery
 
 The recovery command finds runs whose queue workers died after checkpointing but
@@ -1089,6 +1093,18 @@ re-run until the command exits 0.
 
 `--max-attempts` iterations run consecutively with no sleep. Size N for a short
 recovery window rather than a large one-off number during a sustained outage.
+
+**Running the relay as a daemon:** `php artisan swarm:relay --daemon` replaces the
+schedule entry with one long-lived process, in the style of `queue:work`. Each
+cycle drains every selected lane once, then sleeps
+`swarm.durable.relay.daemon.min_sleep_ms` after moving durable or callback rows and
+backs off toward `max_sleep_ms` otherwise. It stops with exit 0 on `SIGTERM`,
+`queue:restart`, `--max-time` or `--memory`, so run it under a supervisor that
+always restarts it, and restart it on every deploy. It pauses while the
+application is in maintenance mode unless you pass `--force`, and records its
+start, pauses and stop as `command.relay_daemon` audit events. Requires `pcntl`.
+Do not also schedule `swarm:relay` for the same lanes. See
+[Daemon relay](maintenance.md#daemon-relay).
 
 ### Eager dispatch
 
