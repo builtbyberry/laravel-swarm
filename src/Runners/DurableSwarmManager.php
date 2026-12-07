@@ -305,6 +305,29 @@ class DurableSwarmManager
         return true;
     }
 
+    /**
+     * Mark a queued-hierarchical coordination run completed under a freshly
+     * acquired durable lease, sealing its streamed events when it pinned durable
+     * streaming (#678). No-op when no durable row exists or another worker holds
+     * the lease.
+     *
+     * @internal Called by SwarmRunner::resumeQueuedHierarchicalAfterJoin().
+     */
+    public function completeQueueHierarchicalCoordination(string $runId): void
+    {
+        $run = $this->durableRuns->find($runId);
+
+        if ($run === null) {
+            return;
+        }
+
+        $lease = LeaseManager::acquireCoordinationLease($this->durableRuns, $run);
+
+        if ($lease !== null) {
+            $this->recorder->completeCoordination($runId, $lease['token'], (bool) ($run['durable_streaming'] ?? false));
+        }
+    }
+
     public function updateQueueRouting(string $runId, ?string $connection, ?string $queue): void
     {
         $this->lifecycle->updateQueueRouting($runId, $connection, $queue);

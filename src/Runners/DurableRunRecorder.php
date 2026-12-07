@@ -103,13 +103,22 @@ class DurableRunRecorder
         ]);
     }
 
-    public function complete(string $runId, string $token, RunContext $context, SwarmResponse $capturedResponse, int $stepLeaseSeconds, ?SwarmStep $step = null, ?callable $withTransaction = null): void
+    public function complete(string $runId, string $token, RunContext $context, SwarmResponse $capturedResponse, int $stepLeaseSeconds, ?SwarmStep $step = null, ?callable $withTransaction = null, bool $durableStreaming = false): void
     {
-        $this->connection->transaction(function () use ($runId, $token, $context, $capturedResponse, $stepLeaseSeconds, $step, $withTransaction): void {
+        $this->connection->transaction(function () use ($runId, $token, $context, $capturedResponse, $stepLeaseSeconds, $step, $withTransaction, $durableStreaming): void {
             $this->persistStepArtifacts($runId, $step);
             $this->durableRuns->markCompleted($runId, $token);
             $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
             $this->historyStore->complete($runId, $capturedResponse, $this->ttlSeconds(), $token, $stepLeaseSeconds);
+            // Seal the final node (#678). The terminal step completes the run instead
+            // of checkpointing it, so without this barrier its streamed events, and a
+            // fan-out generation whose join completes the run, would stay above every
+            // barrier and never graduate. It is written in the same lease-fenced
+            // transaction as markCompleted(), after it, so a worker that lost its lease
+            // writes no barrier. Only the step advancer passes the pinned value: a
+            // top-level Topology::Parallel run keeps its documented unsealed branch
+            // events (docs/durable-execution.md).
+            $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
             if ($withTransaction !== null) {
                 ($withTransaction)();
             }
@@ -123,6 +132,22 @@ class DurableRunRecorder
             'status' => 'completed',
             'duration_ms' => $this->runs->durationMillisecondsFor($runId),
         ]);
+    }
+
+    /**
+     * Complete a queued-hierarchical coordination run after its join (#678). The
+     * branches ran through the durable branch advancer and the post-join walk ran
+     * on the queue, so the run is completed here rather than by complete(). The
+     * seal is written in the same transaction as markCompleted(), after it, so a
+     * lease lost to another worker writes neither. `$durableStreaming` is the value
+     * pinned on the run row (#310). No-op seal unless the run pinned it on.
+     */
+    public function completeCoordination(string $runId, string $token, bool $durableStreaming): void
+    {
+        $this->connection->transaction(function () use ($runId, $token, $durableStreaming): void {
+            $this->durableRuns->markCompleted($runId, $token);
+            $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
+        });
     }
 
     public function checkpointHierarchical(

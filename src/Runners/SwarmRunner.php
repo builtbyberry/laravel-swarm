@@ -799,7 +799,7 @@ class SwarmRunner
             return null;
         }
 
-        $this->leases->markCoordinationRunCompleted($runId);
+        $this->durable->completeQueueHierarchicalCoordination($runId);
 
         try {
             return $this->finalizeSuccessfulSwarmExecution($state, $swarm, $topology, ExecutionMode::Queue, $outcome, $startedAt, $contextTtl);
