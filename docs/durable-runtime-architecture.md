@@ -100,7 +100,23 @@ push. The job carries the row's id, and the advancer deletes (settles) the row
 immediately after the job acquires its lease, before any work. On the normal path
 the relay never sees the row; a lost push leaves it reserved until it goes stale,
 and the relay's ordinary reclaim then dispatches it. A duplicate skips a step that
-is already advanced or still leased. See [Concurrent relays](configuration.md#concurrent-relays)
+is already advanced or still leased. A job whose lease is refused while the retry
+it carries was not yet due by this worker's clock (a zero-delay retry
+stamped by a worker whose clock is ahead) is pushed again with the same row id,
+delayed until that retry is due (#677). The cause is judged from this worker's
+clock just before and after the lease attempt, at the store's whole-second
+precision: a lease that had not ended before the attempt began rules it out, and
+an attempt that straddled the second the retry fell due is pushed again in one
+second. The job does not know which retry it was pushed for, so an old delivery
+waits for whatever retry is scheduled now; it never runs one early. This happens
+only with the flag on, off the `sync` driver, when the retry is due within the
+reservation timeout, and at most three times per job. Otherwise, or if that push
+is lost, the relay's stale reclaim delivers the row as before. The bundled store
+re-reads the retry gate on the write connection, since a refused lease changes no
+row and so does not make a sticky connection read its own writes. A custom store,
+which is re-read through `find()` / `findBranch()` and may keep its own clock or
+precision, can miss the push (the relay then delivers the row) or make one
+needlessly (a no-op delivery). See [Concurrent relays](configuration.md#concurrent-relays)
 for the execution-lease and delivery limits. Queued hierarchical resume rows
 stay on the relay path.
 

@@ -1313,6 +1313,45 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     }
 
     /**
+     * The run row's retry-gate columns, read on the write connection (#677). A refused
+     * lease UPDATE changes no row, so it does not make a sticky read/write connection
+     * read its own writes; an ordinary read just after a retry commits could see a
+     * replica that has not caught up. Used only to decide whether a refused eager job
+     * is pushed again.
+     *
+     * @internal
+     *
+     * @return array<string, mixed>|null
+     */
+    public function retryGateRow(string $runId): ?array
+    {
+        $record = $this->table()
+            ->useWritePdo()
+            ->where('run_id', $runId)
+            ->first(['run_id', 'status', 'next_step_index', 'leased_until', 'next_retry_at', 'queue_connection', 'queue_name']);
+
+        return $record !== null ? (array) $record : null;
+    }
+
+    /**
+     * The branch counterpart of retryGateRow().
+     *
+     * @internal
+     *
+     * @return array<string, mixed>|null
+     */
+    public function branchRetryGateRow(string $runId, string $branchId): ?array
+    {
+        $record = $this->branchTable()
+            ->useWritePdo()
+            ->where('run_id', $runId)
+            ->where('branch_id', $branchId)
+            ->first(['run_id', 'branch_id', 'status', 'leased_until', 'next_retry_at', 'queue_connection', 'queue_name']);
+
+        return $record !== null ? (array) $record : null;
+    }
+
+    /**
      * The run's status alone, by an ordinary read: a status check that needs none of
      * find()'s run state or node states.
      */

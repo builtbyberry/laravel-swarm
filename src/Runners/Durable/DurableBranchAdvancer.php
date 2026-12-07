@@ -25,6 +25,7 @@ use BuiltByBerry\LaravelSwarm\Memory\MemoryReplayCoordinator;
 use BuiltByBerry\LaravelSwarm\Memory\MemorySnapshot;
 use BuiltByBerry\LaravelSwarm\Memory\ReplaySwarmMemory;
 use BuiltByBerry\LaravelSwarm\Memory\SnapshotToolCallNormalizer;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\CitationEvidence;
 use BuiltByBerry\LaravelSwarm\Responses\NativeStepResult;
@@ -44,8 +45,10 @@ use BuiltByBerry\LaravelSwarm\Support\MonotonicTime;
 use BuiltByBerry\LaravelSwarm\Support\NativeAgentInvoker;
 use BuiltByBerry\LaravelSwarm\Support\NativeInputManager;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use BuiltByBerry\LaravelSwarm\Support\SwarmExecutionState;
+use Carbon\CarbonInterface;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Database\Connection;
@@ -61,6 +64,7 @@ use Throwable;
 class DurableBranchAdvancer
 {
     use RecordsUnknownStreamEvents;
+    use SafeReporting;
 
     public function __construct(
         protected DurableRunStore $durableRuns,
@@ -89,9 +93,10 @@ class DurableBranchAdvancer
         protected NativeCitationEvidence $citations,
         protected NativeInputManager $nativeInputs,
         protected DurableBranchAdmission $admission,
+        protected DurableEagerDispatcher $eager,
     ) {}
 
-    public function advanceBranch(string $runId, string $branchId, ?int $outboxEntryId = null): void
+    public function advanceBranch(string $runId, string $branchId, ?int $outboxEntryId = null, int $retryDueRedeliveries = 0): void
     {
         $run = $this->runs->requireRun($runId);
         $branch = $this->durableRuns->findBranch($runId, $branchId);
@@ -111,9 +116,17 @@ class DurableBranchAdvancer
         }
 
         $stepLeaseSeconds = $this->runs->validateStepTimeoutSeconds((int) $run['step_timeout_seconds']);
-        $token = $this->acquireAdmittedBranchLease($runId, $branchId, $stepLeaseSeconds);
+        $attemptStartedAt = Carbon::now('UTC');
+        $token = $this->acquireAdmittedBranchLease($runId, $branchId, $stepLeaseSeconds, $held);
 
         if ($token === null) {
+            // A directly pushed retry this worker's clock does not yet see as due is
+            // pushed again for when it falls due (#677). A branch the fan-out cap held
+            // was leased and rolled back, so its retry was due: nothing to re-push.
+            if ($outboxEntryId !== null && ! $held) {
+                $this->redeliverWhenRetryDue($run, $branchId, $outboxEntryId, $attemptStartedAt, Carbon::now('UTC'), $retryDueRedeliveries);
+            }
+
             return;
         }
 
@@ -356,6 +369,25 @@ class DurableBranchAdvancer
     }
 
     /**
+     * @param  array<string, mixed>  $run
+     */
+    protected function redeliverWhenRetryDue(array $run, string $branchId, int $outboxEntryId, CarbonInterface $attemptStartedAt, CarbonInterface $attemptEndedAt, int $retryDueRedeliveries): void
+    {
+        try {
+            // The bundled store reads the gate on the write connection; see retryGateRow().
+            $branch = $this->durableRuns instanceof DatabaseDurableRunStore
+                ? $this->durableRuns->branchRetryGateRow((string) $run['run_id'], $branchId)
+                : $this->durableRuns->findBranch((string) $run['run_id'], $branchId);
+
+            if (is_array($branch)) {
+                $this->eager->branchWhenRetryDue($outboxEntryId, $run, $branch, $attemptStartedAt, $attemptEndedAt, $retryDueRedeliveries);
+            }
+        } catch (Throwable $e) {
+            $this->safeReport($e);
+        }
+    }
+
+    /**
      * Lease the branch unless the fan-out cap is holding it. The held check is made
      * after the lease UPDATE, in the same transaction, and reads committed state even
      * when this runs inside a caller's older snapshot (see isHeld()); a held
@@ -363,8 +395,10 @@ class DurableBranchAdvancer
      * happens — no settle, no agent. Covers stale and duplicate deliveries, including
      * a job from an earlier loop pass that reuses the branch id.
      */
-    protected function acquireAdmittedBranchLease(string $runId, string $branchId, int $stepLeaseSeconds): ?string
+    protected function acquireAdmittedBranchLease(string $runId, string $branchId, int $stepLeaseSeconds, ?bool &$held = null): ?string
     {
+        $held = false;
+
         if (! $this->admission->leaseNeedsHeldCheck($runId)) {
             return $this->durableRuns->acquireBranchLease($runId, $branchId, $stepLeaseSeconds);
         }
@@ -380,6 +414,8 @@ class DurableBranchAdvancer
                 return $token;
             });
         } catch (DurableBranchHeldException) {
+            $held = true;
+
             return null;
         }
     }

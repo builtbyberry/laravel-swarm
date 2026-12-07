@@ -9,11 +9,14 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Runners\DurableHierarchicalStepResult;
 use BuiltByBerry\LaravelSwarm\Runners\NativeOutcomeValidator;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmExecutionState;
+use Carbon\CarbonInterface;
+use Illuminate\Support\Carbon;
 use Psr\Log\LoggerInterface;
 use Throwable;
 
@@ -37,6 +40,7 @@ class DurableStepAdvancer
         protected DurableStepCheckpointCoordinator $checkpoints,
         protected DurableOutbox $outbox,
         protected LoggerInterface $logger,
+        protected DurableEagerDispatcher $eager,
     ) {}
 
     /**
@@ -80,7 +84,26 @@ class DurableStepAdvancer
         $this->checkpoints->beforeStepCheckpointForTesting($hook);
     }
 
-    public function advance(string $runId, int $expectedStepIndex, callable $enterDurableBoundary, ?int $outboxEntryId = null): void
+    /**
+     * A failure here is reported, never thrown: the relay still reclaims the entry.
+     */
+    protected function redeliverWhenRetryDue(string $runId, int $expectedStepIndex, int $outboxEntryId, CarbonInterface $attemptStartedAt, CarbonInterface $attemptEndedAt, int $retryDueRedeliveries): void
+    {
+        try {
+            // The bundled store reads the gate on the write connection; see retryGateRow().
+            $run = $this->durableRuns instanceof DatabaseDurableRunStore
+                ? $this->durableRuns->retryGateRow($runId)
+                : $this->durableRuns->find($runId);
+
+            if (is_array($run)) {
+                $this->eager->stepWhenRetryDue($outboxEntryId, $run, $expectedStepIndex, $attemptStartedAt, $attemptEndedAt, $retryDueRedeliveries);
+            }
+        } catch (Throwable $e) {
+            $this->safeReport($e);
+        }
+    }
+
+    public function advance(string $runId, int $expectedStepIndex, callable $enterDurableBoundary, ?int $outboxEntryId = null, int $retryDueRedeliveries = 0): void
     {
         $run = $this->runs->requireRun($runId);
 
@@ -98,9 +121,17 @@ class DurableStepAdvancer
         }
 
         $stepLeaseSeconds = $this->runs->validateStepTimeoutSeconds((int) $run['step_timeout_seconds']);
+        $attemptStartedAt = Carbon::now('UTC');
         $token = $this->durableRuns->acquireLease($runId, $expectedStepIndex, $stepLeaseSeconds);
 
         if ($token === null) {
+            // A job pushed directly on commit for a retry this worker's clock does not
+            // yet see as due is pushed again for when it falls due (#677), instead of
+            // leaving its entry to the relay's stale reclaim.
+            if ($outboxEntryId !== null) {
+                $this->redeliverWhenRetryDue($runId, $expectedStepIndex, $outboxEntryId, $attemptStartedAt, Carbon::now('UTC'), $retryDueRedeliveries);
+            }
+
             return;
         }
 

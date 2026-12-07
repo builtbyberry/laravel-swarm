@@ -301,6 +301,7 @@ class DurableManagerCollaboratorFactory
             'sequential' => $sequentialAdvancer,
             'checkpoints' => $checkpointCoordinator,
             'outbox' => $outbox,
+            'eager' => $eager,
         ]);
         $branchAdvancer = $this->application->makeWith(DurableBranchAdvancer::class, [
             'durableRuns' => $durableRuns,
@@ -321,6 +322,7 @@ class DurableManagerCollaboratorFactory
             'coordinator' => $memoryReplayCoordinator,
             'nodeStream' => $this->application->make(DurableNodeStreamRecorder::class),
             'admission' => $admission,
+            'eager' => $eager,
         ]);
 
         return new DurableManagerCollaborators(
