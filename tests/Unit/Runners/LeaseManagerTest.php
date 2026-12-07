@@ -24,9 +24,3 @@ test('failCoordinationRunIfQueueHierarchicalParallel is a no-op when no row exis
 
     expect(true)->toBeTrue();
 });
-
-test('markCoordinationRunCompleted is a no-op when no row exists', function (): void {
-    $this->leases->markCoordinationRunCompleted('missing-run-id');
-
-    expect(true)->toBeTrue();
-});

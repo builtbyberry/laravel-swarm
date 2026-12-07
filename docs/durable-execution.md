@@ -310,9 +310,13 @@ top-level parallel branch, its stable `branch_id` (e.g. `parallel:2`) — and un
 its own branch attempt epoch, so a branch that crashes and resumes retracts only its
 own prior attempt and never a committed sibling. Seal-on-join is by topology: a
 **hierarchical** fan-out's branch generation is sealed at the parent's post-join
-checkpoint (never at branch commit), so its events graduate and compact. A
+checkpoint (never at branch commit), or, when the join completes the run, by the
+seal written at completion, so its events graduate and compact. The final node of
+a sequential or hierarchical run is sealed the same way when the run completes. A queued
+`multi_worker` hierarchical run has no step checkpoints between joins, so all of its
+fan-out generations are sealed together when the run completes. A
 **top-level `Topology::Parallel`** run instead converges by completing the run with no
-post-join checkpoint, so its streamed branch events are **never sealed** — they are
+post-join checkpoint and no completion seal, so its streamed branch events are **never sealed** — they are
 retained-but-uncompacted in `swarm_stream_events` and expire with the rest of the run
 at its data TTL (`swarm.context.ttl`) rather than graduating to cold storage. This is
 deliberate: a top-level parallel run has no subsequent node to fence, so there is no
@@ -373,6 +377,20 @@ cache and restart workers (`php artisan config:cache` then `php artisan
 queue:restart`) for the change to reach them. Turning batching
 off returns to one `INSERT` per event, exactly as before. Batching does not
 change the table, the seal barriers, compaction or the cold archive.
+
+Two database limits apply to durable streaming, with or without batching:
+
+- **On PostgreSQL, keep the `swarm_stream_events` id sequence at `CACHE 1`**,
+  the default. Compaction moves every row whose id is below a seal barrier to
+  the cold archive, so it relies on ids rising across connections in the order
+  rows are written. A sequence with a larger cache hands each connection its
+  own block of ids, and a node's row can then get an id below a barrier written
+  after it.
+- **A node attempt keeps the table and the connection it resolved when it
+  started, but not that connection's session state.** If your tenancy switches
+  tenants by changing session state on a shared connection (a PostgreSQL
+  `search_path`, for example), do not switch it during a durable step: the
+  attempt's remaining rows would be written under the new tenant's state.
 
 ## Durable Hierarchical Parallel Flow
 

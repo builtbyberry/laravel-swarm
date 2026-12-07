@@ -335,6 +335,24 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **A durable streaming run's final node is sealed when the run completes
+  (#678).** The last step completes the run instead of checkpointing it, and
+  only checkpoints wrote a seal barrier, so the final node's streamed events, and
+  every branch of a hierarchical fan-out whose join completes the run, stayed
+  above every barrier: compaction never moved them to the cold archive and they
+  sat in `swarm_stream_events` until the run's data TTL. Completion now writes the
+  barrier in the same transaction that marks the durable run completed, under
+  the same lease, so a worker that lost that lease writes none. This covers the
+  queued `multi_worker` hierarchical profile too, whose join completed the run
+  without a barrier; there the barrier is written with the durable coordination
+  row's completion, which precedes the run history's own completion. Stream
+  replay already leaves seal barriers out, so clients see no new event. A
+  top-level `Topology::Parallel` run is unchanged: its branch events
+  are still left unsealed, as documented. The durable execution guide now also
+  documents two database limits of durable streaming: PostgreSQL's stream-event
+  id sequence must keep `CACHE 1`, and a node attempt does not freeze its
+  connection's session state, such as a tenant `search_path`.
+
 - **An eagerly pushed zero-delay retry runs once it is due on a worker whose
   clock is behind (#677).** With `swarm.durable.eager_dispatch` on, a step or
   branch retry with no backoff is pushed the moment it is scheduled, and its

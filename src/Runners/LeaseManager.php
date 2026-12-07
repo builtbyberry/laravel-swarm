@@ -67,26 +67,6 @@ class LeaseManager
     }
 
     /**
-     * Mark the coordination run completed inside a freshly acquired durable
-     * lease. No-op when no durable row exists or another worker holds the
-     * lease.
-     */
-    public function markCoordinationRunCompleted(string $runId): void
-    {
-        $fresh = $this->durableRuns->find($runId);
-
-        if ($fresh === null) {
-            return;
-        }
-
-        $lease = self::acquireCoordinationLease($this->durableRuns, $fresh);
-
-        if ($lease !== null) {
-            $this->durableRuns->markCompleted($runId, $lease['token']);
-        }
-    }
-
-    /**
      * Take the durable lease on a run's coordination row so a queued-hierarchical
      * continuation can settle it: at its current step, for its step timeout. Null when
      * another holder has the lease or the row cannot be leased.

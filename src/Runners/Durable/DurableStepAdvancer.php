@@ -256,7 +256,7 @@ class DurableStepAdvancer
 
         if ($isComplete) {
             try {
-                $this->terminal->completeRun($run, $token, $context, $stepLeaseSeconds, $step ?? null, $hierarchicalResult, nativeSettingsAttempt: $state->nativeSettingsAttempt);
+                $this->terminal->completeRun($run, $token, $context, $stepLeaseSeconds, $step ?? null, $hierarchicalResult, nativeSettingsAttempt: $state->nativeSettingsAttempt, sealFinalNode: true);
             } catch (LostDurableLeaseException|LostSwarmLeaseException) {
                 return;
             }
