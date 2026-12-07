@@ -9,11 +9,8 @@ use BuiltByBerry\LaravelSwarm\Contracts\IdentifiesSigningKey;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSigner;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseAuditOutbox;
-use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\CountingThrowingSink;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\RecordingSwarmAuditSink;
-use Illuminate\Contracts\Config\Repository;
-use Illuminate\Database\Connection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -485,37 +482,6 @@ test('a batch of failed entries retains each entry\'s own attempts and error, no
     expect($rows['r-c']->reserved_at)->toBeNull();
 });
 
-test('a failing batch upsert falls back to per-row writes and still persists every entry in the group', function (): void {
-    $sink = new CountingThrowingSink(failFirstN: PHP_INT_MAX);
-    app()->instance(SwarmAuditSink::class, $sink);
-
-    $outbox = new class(app(Connection::class), app(Repository::class), app(SwarmAuditSink::class), app(SwarmPersistenceCipher::class)) extends DatabaseAuditOutbox
-    {
-        public int $upsertCalls = 0;
-
-        protected function upsertBatch(array $rows, array $updateColumns): void
-        {
-            $this->upsertCalls++;
-
-            // Fail every batch call once to force the fallback path.
-            throw new RuntimeException('simulated batch upsert failure');
-        }
-    };
-
-    $outbox->enqueue('category.a', ['run_id' => 'r-fallback-a']);
-    $outbox->enqueue('category.b', ['run_id' => 'r-fallback-b']);
-
-    $result = $outbox->drain(100);
-
-    expect($result->failed)->toBe(2);
-    expect($outbox->upsertCalls)->toBeGreaterThan(0);
-
-    $rows = DB::table('swarm_audit_outbox')->orderBy('run_id')->get()->keyBy('run_id');
-    expect($rows)->toHaveCount(2);
-    expect((int) $rows['r-fallback-a']->attempts)->toBe(1);
-    expect((int) $rows['r-fallback-b']->attempts)->toBe(1);
-});
-
 test('a batch with both a failed entry and a dead-lettered entry writes each to its correct final state', function (): void {
     config()->set('swarm.audit.outbox.max_attempts', 2);
 
@@ -531,8 +497,7 @@ test('a batch with both a failed entry and a dead-lettered entry writes each to 
 
     // Second entry enters fresh, so this drain call processes both:
     // r-repeat-fail reaches attempts=2 (dead-lettered), r-fresh-fail reaches
-    // attempts=1 (stays failed/pending) — writeFailedGroup() and
-    // writeDeadLetterGroup() both run in the same drain() call.
+    // attempts=1 and stays pending.
     $outbox->enqueue('category.b', ['run_id' => 'r-fresh-fail']);
     $result = $outbox->drain(100);
 

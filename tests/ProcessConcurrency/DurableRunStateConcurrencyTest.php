@@ -126,8 +126,7 @@ function durableRunStateRaceRunRow(string $runId, Carbon $now, array $overrides 
  * to the child PHP process, which runs `php artisan invoke-serialized-closure`
  * against bare testbench (no Pest runtime, no this test file). Everything the
  * child needs is bootstrapped inline; only FQCN class references (resolved via
- * the composer autoloader) and framework globals are used. See
- * AuditOutboxConcurrencyTest::auditOutboxConcurrencyWorker for the full rationale.
+ * the composer autoloader) and framework globals are used.
  *
  * @param  array<int, string>  $runIds
  */

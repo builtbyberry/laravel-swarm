@@ -2,6 +2,18 @@
 
 ## Upgrading to realtime-dispatch
 
+### v0.29.0 outbox changes (#676)
+
+If you pass a run ID to `DurableOutbox::settle()`, pass the run that owns the
+entry. A mismatched ID leaves the row in the outbox for the relay to redispatch
+once it becomes eligible. Omitting the run ID still settles by entry ID alone.
+
+If you subclass the internal `DatabaseCallbackDeliveryOutbox` and override
+`releaseClaimAfterDispatchFailure()`, add `?\Illuminate\Support\Carbon $reservedAt = null`
+as the fourth parameter.
+Pass the stamp through to the parent to preserve a newer claim after a late push
+failure. Existing three-argument calls still work.
+
 ### Anthropic web-search citations on `laravel/ai` 1.4.1
 
 Swarm reports the citations `laravel/ai` reports. `laravel/ai` v1.4.1 changed two
@@ -514,9 +526,9 @@ signatures when the class loads.
   written. When `$directDispatch` is `true`, write the row already reserved
   (`reserved_at` set to now) so your relay leaves it alone until the reservation
   goes stale.
-- Add `settle(int $entryId, ?string $runId = null): void`, which deletes the row
-  with that id. `$runId` is context for reporting a failure only. It must not
-  throw: a failed settle should be reported and swallowed.
+- Add `settle(int $entryId, ?string $runId = null): void`. Delete by entry ID.
+  When `$runId` is non-null, include it in the delete predicate so only that
+  run's entry can be removed. Report and swallow any storage error.
 
 `enqueueQueuedResume()` is unchanged.
 

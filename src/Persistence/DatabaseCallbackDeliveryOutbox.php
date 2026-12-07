@@ -196,10 +196,10 @@ class DatabaseCallbackDeliveryOutbox implements CallbackDeliveryOutbox, Readable
 
         $reservationTimeoutSeconds = $this->reservationTimeoutSeconds();
         $maxAttempts = $this->maxAttempts();
-        $now = Carbon::now('UTC');
-        $staleThreshold = $now->copy()->subSeconds($reservationTimeoutSeconds);
+        $selectedAt = Carbon::now('UTC');
+        $staleThreshold = $selectedAt->copy()->subSeconds($reservationTimeoutSeconds);
 
-        $result = $this->connection->transaction(function () use ($now, $staleThreshold, $limit, $maxAttempts): array {
+        $result = $this->connection->transaction(function () use ($selectedAt, $staleThreshold, $limit, $maxAttempts): array {
             $query = $this->table()
                 ->where(function ($query) use ($staleThreshold): void {
                     $query->where(function ($pending) use ($staleThreshold): void {
@@ -214,9 +214,9 @@ class DatabaseCallbackDeliveryOutbox implements CallbackDeliveryOutbox, Readable
                             ->where('reserved_at', '<', $staleThreshold);
                     });
                 })
-                ->where(function ($available) use ($now): void {
+                ->where(function ($available) use ($selectedAt): void {
                     $available->whereNull('available_at')
-                        ->orWhere('available_at', '<=', $now);
+                        ->orWhere('available_at', '<=', $selectedAt);
                 })
                 ->orderBy('id')
                 ->limit($limit);
@@ -226,6 +226,8 @@ class DatabaseCallbackDeliveryOutbox implements CallbackDeliveryOutbox, Readable
             }
 
             $entries = $query->get();
+            // Stamp after the locking read so a delayed claimant cannot reuse an earlier drain's time.
+            $now = Carbon::now('UTC');
 
             $claims = [];
             $deadLetters = [];
@@ -264,7 +266,7 @@ class DatabaseCallbackDeliveryOutbox implements CallbackDeliveryOutbox, Readable
                 $claims[] = ['row' => $entry, 'token' => $token, 'reclaimed' => $reclaimed];
             }
 
-            return ['claims' => $claims, 'dead_letters' => $deadLetters];
+            return ['claims' => $claims, 'dead_letters' => $deadLetters, 'reserved_at' => $now];
         });
 
         $claims = $result['claims'];
@@ -306,7 +308,7 @@ class DatabaseCallbackDeliveryOutbox implements CallbackDeliveryOutbox, Readable
                 $dispatched++;
             } catch (Throwable $exception) {
                 $this->safeReport($exception);
-                $this->releaseClaimAfterDispatchFailure((int) $entry->id, $token, mb_substr($exception->getMessage(), 0, 1000));
+                $this->releaseClaimAfterDispatchFailure((int) $entry->id, $token, mb_substr($exception->getMessage(), 0, 1000), $result['reserved_at']);
                 $failed++;
             }
         }
@@ -578,7 +580,7 @@ class DatabaseCallbackDeliveryOutbox implements CallbackDeliveryOutbox, Readable
             ]);
     }
 
-    protected function releaseClaimAfterDispatchFailure(int $id, string $claimToken, string $error): void
+    protected function releaseClaimAfterDispatchFailure(int $id, string $claimToken, string $error, ?Carbon $reservedAt = null): void
     {
         $now = Carbon::now('UTC');
 
@@ -586,6 +588,7 @@ class DatabaseCallbackDeliveryOutbox implements CallbackDeliveryOutbox, Readable
             ->where('id', $id)
             ->where('status', 'pending')
             ->where('claim_token', $claimToken)
+            ->when($reservedAt !== null, fn (Builder $query) => $query->where('reserved_at', $reservedAt))
             ->update([
                 'last_error' => $this->cipher->seal($error),
                 'reserved_at' => null,

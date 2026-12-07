@@ -450,6 +450,36 @@ Supervisor example, and deploy guidance.
 | `swarm.durable.relay.stale_warning_threshold_seconds` | int | `0` | `SWARM_DURABLE_RELAY_STALE_WARNING_THRESHOLD_SECONDS` | How old an unclaimed outbox row must be before `swarm:health` reports a warning — applies to both the durable outbox (`swarm:health --durable`) and the audit outbox (checked on bare `swarm:health`). `0` uses `2 × reservation_timeout_seconds` as the threshold. |
 | `swarm.durable.relay.skip_idle_run_evidence` | bool | `false` | `SWARM_DURABLE_RELAY_SKIP_IDLE_RUN_EVIDENCE` | Opt-in. A scheduled or one-shot `swarm:relay` run emits `command.relay` only when the durable or callback lane moved or failed rows or a lane was held, as a daemon cycle does. Idle and audit-lane-only runs emit nothing, so a failing audit sink under `failure_policy=queue` stops collecting one `command.relay` row per run. Off keeps one event per run. |
 
+### Concurrent relays
+
+When two drains reach the same lane on MySQL or PostgreSQL, each claim uses
+`FOR UPDATE SKIP LOCKED` to select unlocked rows. Call `drain()` outside an
+application transaction, as `swarm:relay` does, so the claim commits before
+queue pushes or sink calls begin. An outer rollback can otherwise make work
+that already reached the queue or sink eligible again. Size
+`swarm.durable.relay.reservation_timeout_seconds` above the longest **whole
+batch**. For callbacks, `swarm.callbacks.reservation_timeout_seconds` overrides
+that setting when configured. Allow for queue delay and callback execution too.
+
+If a reservation expires mid-batch, another drain can dispatch or emit the
+same row. Drains stamp reservations after selecting the rows and compare that
+stamp during cleanup. This comparison assumes synchronized worker clocks and
+consistent database session time zones. A late audit failure still increments
+the surviving row's attempts and records its error. Only the drain that owns
+the reservation can release it or dead-letter the row after a failed emit.
+A duplicate durable job skips work that another worker still leases or that
+has already advanced.
+A step that outlives `swarm.durable.step_timeout` can still execute again under
+the existing recovery rules. An audit sink can receive the same evidence twice.
+A callback can execute twice, including concurrently if its delivery lease
+expires while the closure is running. Make callbacks idempotent.
+
+SQLite has no `SKIP LOCKED`. It allows one writer at a time. Overlapping claim
+transactions can raise `database is locked`; the failed claim rolls back and the
+error propagates. A later relay invocation can claim any remaining eligible
+rows. The reservation still protects a committed claim while its batch runs,
+until the reservation expires.
+
 ### Durable Eager Dispatch
 
 By default a durable step or branch reaches the queue only when `swarm:relay`
@@ -474,7 +504,8 @@ With the flag on:
   scheduled.
 - The reservation clock starts when the row is written, not when the job is
   pushed. A job that waits in the queue longer than `reservation_timeout_seconds`
-  is pushed a second time by the relay; the duplicate is a safe no-op. Raising the
+  can be pushed a second time by the relay. The execution lease and cursor
+  guard duplicate jobs as described above. Raising the
   timeout means fewer duplicates under a queue backlog, but slower recovery of a
   lost push and slower health detection.
 - A pushed job deletes its row only once it holds its lease, so a job that finds

@@ -89,7 +89,7 @@ change. There are two ways that row reaches the queue.
 
 **Relay path (default).** `swarm:relay` drains the outbox: it claims rows (setting
 `reserved_at`), dispatches a job for each through `DurableJobDispatcher`, and
-deletes the row on success. A row whose `reserved_at` is older than
+deletes the row on success only if its reservation still matches. A row whose `reserved_at` is older than
 `swarm.durable.relay.reservation_timeout_seconds` is treated as abandoned and
 reclaimed by the next run. Per-step latency is bounded by the relay schedule.
 
@@ -99,8 +99,9 @@ once the swarm connection's outermost transaction commits; a rollback drops the
 push. The job carries the row's id, and the advancer deletes (settles) the row
 immediately after the job acquires its lease, before any work. On the normal path
 the relay never sees the row; a lost push leaves it reserved until it goes stale,
-and the relay's ordinary reclaim then dispatches it. A duplicate push is a no-op
-because lease acquisition is a conditional update. Queued hierarchical resume rows
+and the relay's ordinary reclaim then dispatches it. A duplicate skips a step that
+is already advanced or still leased. See [Concurrent relays](configuration.md#concurrent-relays)
+for the execution-lease and delivery limits. Queued hierarchical resume rows
 stay on the relay path.
 
 The checkpoint coordinator holds eager step pushes until after it has entered any

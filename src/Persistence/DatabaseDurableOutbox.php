@@ -60,13 +60,15 @@ class DatabaseDurableOutbox implements DurableOutbox
     public function settle(int $entryId, ?string $runId = null): void
     {
         try {
-            $this->table()->where('id', $entryId)->delete();
+            $query = $this->table()->where('id', $entryId);
+            if ($runId !== null) {
+                $query->where('run_id', $runId);
+            }
+            $query->delete();
         } catch (Throwable $e) {
-            // A failed settle leaves the row reserved; the relay reclaims it once the
-            // reservation goes stale and dispatches a duplicate that acquireLease()
-            // turns into a no-op. Never fail the step for it.
+            // The relay can reclaim the row once its reservation goes stale.
             $this->safeReport(new RuntimeException(
-                "Failed to settle durable outbox entry [{$entryId}]".($runId !== null ? " for run [{$runId}]" : '').'; swarm:relay will dispatch it again as a no-op once its reservation goes stale.',
+                "Failed to settle durable outbox entry [{$entryId}]".($runId !== null ? " for run [{$runId}]" : '').'; swarm:relay can dispatch it again once its reservation goes stale.',
                 previous: $e,
             ));
         }
@@ -81,9 +83,9 @@ class DatabaseDurableOutbox implements DurableOutbox
             return new DrainResult(0, 0, 0, 0, 0);
         }
 
-        $reservationTimeoutSeconds = (int) $this->config->get('swarm.durable.relay.reservation_timeout_seconds', 60);
-        $now = Carbon::now('UTC');
-        $staleThreshold = $now->copy()->subSeconds($reservationTimeoutSeconds);
+        $reservationTimeoutSeconds = max(0, (int) $this->config->get('swarm.durable.relay.reservation_timeout_seconds', 60));
+        $selectedAt = Carbon::now('UTC');
+        $staleThreshold = $selectedAt->copy()->subSeconds($reservationTimeoutSeconds);
 
         $typeValues = array_map(static fn (DurableDispatchType $t): string => $t->value, $types);
 
@@ -96,13 +98,13 @@ class DatabaseDurableOutbox implements DurableOutbox
         // Dispatch happens outside (queue systems are not DB transaction participants —
         // dispatching inside a transaction risks duplicate jobs if the commit fails after
         // a successful queue push).
-        $entries = $this->connection->transaction(function () use ($now, $staleThreshold, $typeValues, $limit) {
+        [$entries, $now] = $this->connection->transaction(function () use ($selectedAt, $staleThreshold, $typeValues, $limit): array {
             $query = $this->table()
                 ->where(function ($q) use ($staleThreshold): void {
                     $q->whereNull('reserved_at')
                         ->orWhere('reserved_at', '<', $staleThreshold);
                 })
-                ->where('available_at', '<=', $now)
+                ->where('available_at', '<=', $selectedAt)
                 ->where(fn (Builder $q) => $this->whereNotHeld($q))
                 ->orderBy('id')
                 ->limit($limit);
@@ -113,22 +115,20 @@ class DatabaseDurableOutbox implements DurableOutbox
 
             // Use FOR UPDATE SKIP LOCKED so concurrent relay workers each claim
             // a distinct batch rather than blocking on each other's locks.
-            // SQLite uses file-level locking via its transaction; FOR UPDATE SKIP LOCKED
-            // is not supported and would produce a no-op at best. Both clauses are skipped
-            // on SQLite so tests run cleanly without any locking divergence.
+            // SQLite serializes writers and can raise SQLITE_BUSY on a competing claim.
             if ($this->connection->getDriverName() !== 'sqlite') {
                 $query->lock('for update skip locked');
             }
 
             $entries = $query->get();
+            // Stamp after the locking read so a delayed claimant cannot reuse an earlier drain's time.
+            $now = Carbon::now('UTC');
 
-            if ($entries->isEmpty()) {
-                return $entries;
+            if ($entries->isNotEmpty()) {
+                $this->table()->whereIn('id', $entries->pluck('id')->all())->update(['reserved_at' => $now]);
             }
 
-            $this->table()->whereIn('id', $entries->pluck('id')->all())->update(['reserved_at' => $now]);
-
-            return $entries;
+            return [$entries, $now];
         });
 
         if ($entries->isEmpty()) {
@@ -179,7 +179,7 @@ class DatabaseDurableOutbox implements DurableOutbox
                 // prevent it from clogging the outbox indefinitely, and route it through
                 // the application error handler so it appears in Sentry / logs.
                 $this->safeReport($e);
-                $this->table()->where('id', $entry->id)->delete();
+                $this->table()->where('id', $entry->id)->where('reserved_at', $now)->delete();
                 $skipped++;
             } catch (Throwable $e) {
                 // Transient failure: preserve reserved_at so the entry is re-claimable.
@@ -190,7 +190,7 @@ class DatabaseDurableOutbox implements DurableOutbox
         }
 
         if ($dispatchedIds !== []) {
-            $this->table()->whereIn('id', $dispatchedIds)->delete();
+            $this->table()->whereIn('id', $dispatchedIds)->where('reserved_at', $now)->delete();
         }
 
         return new DrainResult($dispatched, $skipped, $failed, $claimed, $reclaimed, $reclaimedDirect);

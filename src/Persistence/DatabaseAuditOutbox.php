@@ -78,12 +78,11 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
             return new AuditDrainResult(0, 0, 0, 0, 0);
         }
 
-        $reservationTimeoutSeconds = (int) $this->config->get('swarm.durable.relay.reservation_timeout_seconds', 60);
+        $reservationTimeoutSeconds = max(0, (int) $this->config->get('swarm.durable.relay.reservation_timeout_seconds', 60));
         $maxAttempts = max(1, (int) $this->config->get('swarm.audit.outbox.max_attempts', 5));
-        $now = Carbon::now('UTC');
-        $staleThreshold = $now->copy()->subSeconds($reservationTimeoutSeconds);
+        $staleThreshold = Carbon::now('UTC')->subSeconds($reservationTimeoutSeconds);
 
-        $entries = $this->connection->transaction(function () use ($now, $staleThreshold, $limit) {
+        [$entries, $now] = $this->connection->transaction(function () use ($staleThreshold, $limit): array {
             $query = $this->table()
                 ->where('status', 'pending')
                 ->where(function ($q) use ($staleThreshold): void {
@@ -98,14 +97,14 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
             }
 
             $entries = $query->get();
+            // Stamp after the locking read so a delayed claimant cannot reuse an earlier drain's time.
+            $now = Carbon::now('UTC');
 
-            if ($entries->isEmpty()) {
-                return $entries;
+            if ($entries->isNotEmpty()) {
+                $this->table()->whereIn('id', $entries->pluck('id')->all())->update(['reserved_at' => $now]);
             }
 
-            $this->table()->whereIn('id', $entries->pluck('id')->all())->update(['reserved_at' => $now]);
-
-            return $entries;
+            return [$entries, $now];
         });
 
         if ($entries->isEmpty()) {
@@ -115,14 +114,10 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
         $claimed = $entries->count();
         $reclaimed = $entries->filter(fn (object $e): bool => $e->reserved_at !== null)->count();
 
-        $replayed = 0;
         $deadLettered = 0;
         $failed = 0;
         $replayedIds = [];
-        /** @var list<array{id: int, category: string, run_id: ?string, attempts: int, error: string}> $failedGroup */
-        $failedGroup = [];
-        /** @var list<array{id: int, category: string, run_id: ?string, attempts: int, error: string}> $deadLetterGroup */
-        $deadLetterGroup = [];
+        $failures = [];
 
         foreach ($entries as $entry) {
             $attempts = (int) $entry->attempts + 1;
@@ -136,15 +131,13 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
                 // Permanently invalid stored payload; route to dead-letter and
                 // surface via the error handler so it's investigable.
                 $this->safeReport($exception);
-                $deadLetterGroup[] = ['id' => (int) $entry->id, 'category' => (string) $entry->category, 'run_id' => $entry->run_id, 'attempts' => $attempts, 'error' => 'invalid_json'];
-                $deadLettered++;
+                $failures[] = [$entry, 'invalid_json', true];
 
                 continue;
             }
 
             if (! is_array($payload)) {
-                $deadLetterGroup[] = ['id' => (int) $entry->id, 'category' => (string) $entry->category, 'run_id' => $entry->run_id, 'attempts' => $attempts, 'error' => 'payload_not_array'];
-                $deadLettered++;
+                $failures[] = [$entry, 'payload_not_array', true];
 
                 continue;
             }
@@ -152,143 +145,65 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
             try {
                 $this->sink->emit((string) $entry->category, $payload);
                 $replayedIds[] = (int) $entry->id;
-                $replayed++;
             } catch (Throwable $exception) {
                 $this->safeReport($exception);
                 $error = mb_substr($exception->getMessage(), 0, 1000);
-
-                if ($attempts >= $maxAttempts) {
-                    $deadLetterGroup[] = ['id' => (int) $entry->id, 'category' => (string) $entry->category, 'run_id' => $entry->run_id, 'attempts' => $attempts, 'error' => $error];
-                    $deadLettered++;
-                } else {
-                    $failedGroup[] = ['id' => (int) $entry->id, 'category' => (string) $entry->category, 'run_id' => $entry->run_id, 'attempts' => $attempts, 'error' => $error];
-                    $failed++;
-                }
+                $failures[] = [$entry, $error, $attempts >= $maxAttempts];
             }
         }
 
         if ($replayedIds !== []) {
-            $this->table()->whereIn('id', $replayedIds)->delete();
+            $this->table()->whereIn('id', $replayedIds)->where('reserved_at', $now)->delete();
         }
 
-        if ($failedGroup !== []) {
-            $this->writeFailedGroup($failedGroup);
-        }
+        foreach ($failures as [$entry, $error, $deadLetter]) {
+            try {
+                $updated = $this->recordFailure($entry, $now, $error, $deadLetter);
+                if ($deadLetter && $updated > 0) {
+                    $deadLettered++;
 
-        if ($deadLetterGroup !== []) {
-            $this->writeDeadLetterGroup($deadLetterGroup);
-        }
-
-        return new AuditDrainResult($replayed, $deadLettered, $failed, $claimed, $reclaimed);
-    }
-
-    /**
-     * Batch-persist a group of retry writes via upsert(), falling back to
-     * independent per-row updates if the atomic batch statement fails (e.g. a
-     * single malformed row) so the rest of the group still persists.
-     *
-     * @param  list<array{id: int, category: string, run_id: ?string, attempts: int, error: string}>  $group
-     */
-    protected function writeFailedGroup(array $group): void
-    {
-        $now = Carbon::now('UTC');
-        $rows = array_map(fn (array $e): array => [
-            'id' => $e['id'],
-            'attempts' => $e['attempts'],
-            'last_error' => $this->cipher->seal($e['error']),
-            'last_attempted_at' => $now,
-            'reserved_at' => null,
-            'updated_at' => $now,
-        ], $group);
-
-        try {
-            $this->upsertBatch($rows, ['attempts', 'last_error', 'last_attempted_at', 'reserved_at', 'updated_at']);
-
-            return;
-        } catch (Throwable $exception) {
-            // A single malformed row can fail the whole atomic upsert statement.
-            // Fall back to independent per-row writes so the rest of the group
-            // still persists — matches the pre-batching failure isolation.
-            $this->safeReport($exception);
-        }
-
-        foreach ($group as $entry) {
-            $this->table()->where('id', $entry['id'])->update([
-                'attempts' => $entry['attempts'],
-                'last_error' => $this->cipher->seal($entry['error']),
-                'last_attempted_at' => $now,
-                'reserved_at' => null,
-                'updated_at' => $now,
-            ]);
-        }
-    }
-
-    /**
-     * Batch-persist a group of dead-letter transitions via upsert(), falling
-     * back to independent per-row updates on batch failure. The per-row
-     * dead-letter log fires only after that row's write has succeeded,
-     * regardless of which write path ran.
-     *
-     * @param  list<array{id: int, category: string, run_id: ?string, attempts: int, error: string}>  $group
-     */
-    protected function writeDeadLetterGroup(array $group): void
-    {
-        $now = Carbon::now('UTC');
-        $rows = array_map(fn (array $e): array => [
-            'id' => $e['id'],
-            'status' => 'dead_letter',
-            'attempts' => $e['attempts'],
-            'last_error' => $this->cipher->seal($e['error']),
-            'last_attempted_at' => $now,
-            'reserved_at' => null,
-            'updated_at' => $now,
-        ], $group);
-
-        try {
-            $this->upsertBatch($rows, ['status', 'attempts', 'last_error', 'last_attempted_at', 'reserved_at', 'updated_at']);
-
-            foreach ($group as $entry) {
-                $this->logDeadLetter($entry);
+                    continue;
+                }
+            } catch (Throwable $exception) {
+                $this->safeReport($exception);
             }
 
-            return;
-        } catch (Throwable $exception) {
-            $this->safeReport($exception);
+            $failed++;
         }
 
-        foreach ($group as $entry) {
-            $this->table()->where('id', $entry['id'])->update([
-                'status' => 'dead_letter',
-                'attempts' => $entry['attempts'],
-                'last_error' => $this->cipher->seal($entry['error']),
-                'last_attempted_at' => $now,
-                'reserved_at' => null,
-                'updated_at' => $now,
-            ]);
-            $this->logDeadLetter($entry);
-        }
+        return new AuditDrainResult(count($replayedIds), $deadLettered, $failed, $claimed, $reclaimed);
     }
 
-    /**
-     * @param  array{id: int, category: string, run_id: ?string, attempts: int, error: string}  $entry
-     */
-    protected function logDeadLetter(array $entry): void
+    protected function recordFailure(object $entry, Carbon $reservedAt, string $error, bool $deadLetter): int
     {
-        $this->safeLog($this->logger, 'error', 'Swarm audit record reached dead_letter status.', [
-            'category' => $entry['category'],
-            'run_id' => $entry['run_id'],
-            'attempts' => $entry['attempts'],
-            'last_error' => $entry['error'],
+        $now = Carbon::now('UTC');
+        $failure = [
+            'last_error' => $this->cipher->seal($error),
+            'last_attempted_at' => $now,
+            'updated_at' => $now,
+        ];
+        $row = $this->table()->where('id', $entry->id);
+        $updated = (clone $row)->where('reserved_at', $reservedAt)->increment('attempts', 1, [
+            ...$failure,
+            'status' => $deadLetter ? 'dead_letter' : 'pending',
+            'reserved_at' => null,
         ]);
-    }
 
-    /**
-     * @param  list<array<string, mixed>>  $rows
-     * @param  list<string>  $updateColumns
-     */
-    protected function upsertBatch(array $rows, array $updateColumns): void
-    {
-        $this->table()->upsert($rows, ['id'], $updateColumns);
+        if ($updated === 0) {
+            // Count this emit failure while leaving the current owner's reservation and status intact.
+            $row->increment('attempts', 1, $failure);
+        }
+
+        if ($updated && $deadLetter) {
+            $this->safeLog($this->logger, 'error', 'Swarm audit record reached dead_letter status.', [
+                'category' => $entry->category,
+                'run_id' => $entry->run_id,
+                'attempts' => (int) $entry->attempts + 1,
+                'last_error' => $error,
+            ]);
+        }
+
+        return $updated;
     }
 
     public function isAvailable(): bool
