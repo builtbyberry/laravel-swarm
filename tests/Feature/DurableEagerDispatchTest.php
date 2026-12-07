@@ -999,14 +999,16 @@ test('a push that throws at the queue is reported and contained', function (): v
 
 test('every advance variant carries the entry id through serialization and into the manager', function (string $class, bool $isBranch): void {
     $job = $isBranch ? new $class('run-wire', 'parallel:0', outboxEntryId: 9) : new $class('run-wire', 3, outboxEntryId: 9);
+    $job->retryDueRedeliveries = 2;
     $restored = unserialize(serialize($job));
 
     $manager = Mockery::mock(DurableSwarmManager::class);
     $isBranch
-        ? $manager->shouldReceive('advanceBranch')->once()->with('run-wire', 'parallel:0', 9)
-        : $manager->shouldReceive('advance')->once()->with('run-wire', 3, 9);
+        ? $manager->shouldReceive('advanceBranch')->once()->with('run-wire', 'parallel:0', 9, 2)
+        : $manager->shouldReceive('advance')->once()->with('run-wire', 3, 9, 2);
 
-    expect($restored->outboxEntryId)->toBe(9);
+    expect($restored->outboxEntryId)->toBe(9)
+        ->and($restored->retryDueRedeliveries)->toBe(2);
 
     $restored->handle($manager);
 })->with('advance job variants');
@@ -1018,6 +1020,7 @@ test('a payload without the entry id restores it as null and a payload with an u
     $withUnknown = eagerReserialize($job, dropEntryId: false, addUnknown: true);
 
     expect($withoutEntry->outboxEntryId)->toBeNull()
+        ->and($withoutEntry->retryDueRedeliveries)->toBe(0)
         ->and($withUnknown->outboxEntryId)->toBe(9)
         ->and(array_key_exists('unknownFuture', get_object_vars($withUnknown)))->toBeFalse();
 })->with('advance job variants');

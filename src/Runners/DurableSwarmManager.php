@@ -334,19 +334,20 @@ class DurableSwarmManager
         $this->children->afterChildIntentForTesting($hook);
     }
 
-    public function advance(string $runId, int $expectedStepIndex, ?int $outboxEntryId = null): void
+    public function advance(string $runId, int $expectedStepIndex, ?int $outboxEntryId = null, int $retryDueRedeliveries = 0): void
     {
         $this->advancer->advance(
             $runId,
             $expectedStepIndex,
             fn (array $run, Swarm $swarm, RunContext $context, int $nextStepIndex, ?Closure $deferEffects = null): bool => $this->enterDeclaredDurableBoundary($run, $swarm, $context, $deferEffects),
             $outboxEntryId,
+            $retryDueRedeliveries,
         );
     }
 
-    public function advanceBranch(string $runId, string $branchId, ?int $outboxEntryId = null): void
+    public function advanceBranch(string $runId, string $branchId, ?int $outboxEntryId = null, int $retryDueRedeliveries = 0): void
     {
-        $this->branchAdvancer->advanceBranch($runId, $branchId, $outboxEntryId);
+        $this->branchAdvancer->advanceBranch($runId, $branchId, $outboxEntryId, $retryDueRedeliveries);
     }
 
     /**

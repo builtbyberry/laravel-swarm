@@ -40,6 +40,14 @@ class AdvanceDurableSwarm implements ShouldQueue
      */
     public ?int $outboxEntryId = null;
 
+    /**
+     * How many times this job has already been pushed again because the retry it
+     * carries was not yet due by the receiving worker's clock (#677). Bounds that
+     * chain when a queue delivers a delayed job early. Declared, not promoted, so a
+     * payload queued without it restores to 0.
+     */
+    public int $retryDueRedeliveries = 0;
+
     public function __construct(
         public string $runId,
         public int $stepIndex,
@@ -54,7 +62,7 @@ class AdvanceDurableSwarm implements ShouldQueue
     public function handle(DurableSwarmManager $manager): void
     {
         $this->withoutNativeOutcomeRetry(fn () => $this->withSwarmJobTelemetry(function () use ($manager): void {
-            $manager->advance($this->runId, $this->stepIndex, $this->outboxEntryId);
+            $manager->advance($this->runId, $this->stepIndex, $this->outboxEntryId, $this->retryDueRedeliveries);
         }));
     }
 

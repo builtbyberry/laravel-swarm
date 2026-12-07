@@ -335,6 +335,19 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **An eagerly pushed zero-delay retry runs once it is due on a worker whose
+  clock is behind (#677).** With `swarm.durable.eager_dispatch` on, a step or
+  branch retry with no backoff is pushed the moment it is scheduled, and its
+  `next_retry_at` is the failing worker's clock. A worker running even a second
+  behind refused the lease and the retry waited for the relay to reclaim its
+  outbox row, a full `relay.reservation_timeout_seconds`. That job is now pushed
+  again, delayed until the retry is due by the receiving worker's clock (one
+  second when the lease attempt straddled the due second), so a retry never runs
+  early. A retry due further off than the reservation timeout, a job already
+  pushed again three times, and a lost push are still left to the relay.
+  Nothing changes with the flag off, on the `sync` queue driver, or for
+  relay-pushed jobs.
+
 - **Concurrent outbox drains (#676).** After another relay reclaims a row,
   a late durable or audit drain preserves the newer reservation. A failed
   audit emit still counts toward the surviving row's attempt cap and the
