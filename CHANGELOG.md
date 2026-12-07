@@ -335,6 +335,14 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **Concurrent outbox drains (#676).** After another relay reclaims a row,
+  a late durable or audit drain preserves the newer reservation. A failed
+  audit emit still counts toward the surviving row's attempt cap and the
+  relay's failure total when it loses its claim. A failure to write one audit
+  outcome is reported and the drain continues with the remaining rows.
+  An earlier failed callback push also preserves the replacement job's claim. A durable job settling an entry with a run ID can delete only that
+  run's entry. Delivery remains at least once when a reservation expires.
+
 - **Closing several open waits of one name continues the run (#664).** A run can
   have more than one open wait with the same name. A signal recorded before it is
   accepted, a wait timeout, or a child outcome closes all of them at once (a timeout

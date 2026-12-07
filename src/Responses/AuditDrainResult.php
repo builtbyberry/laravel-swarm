@@ -7,17 +7,16 @@ namespace BuiltByBerry\LaravelSwarm\Responses;
 /**
  * Result of a single AuditOutbox::drain() invocation.
  *
- * - replayed:    records successfully re-emitted through the bound sink and deleted.
+ * - replayed:    records successfully re-emitted through the bound sink.
  * - dead_lettered: records that hit swarm.audit.outbox.max_attempts during this drain
  *                  and were moved to the dead-letter status.
- * - failed:      records that failed re-emission this drain with attempts still under
- *                the cap. Reservation is released so they become re-claimable after the
- *                reservation timeout.
+ * - failed:      unsuccessful records this drain did not move to dead_letter,
+ *                including failures after reclaim and failure-write errors.
  * - claimed:     total rows atomically reserved in phase 1 of this drain call.
  * - reclaimed:   subset of claimed rows whose reserved_at was already set before this
  *                drain — indicates a prior relay run claimed but did not complete.
  *
- * total() returns replayed + dead_lettered (records that left the pending state).
+ * total() returns replayed + dead_lettered (successful emits and dead-letter transitions).
  */
 final readonly class AuditDrainResult
 {

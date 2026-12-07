@@ -16,8 +16,8 @@ namespace BuiltByBerry\LaravelSwarm\Responses;
  * - dispatched: rows handed to a delivery job this drain (reserved + job queued).
  * - dead_lettered: eligible pending or stale-delivering rows already at the attempt cap.
  * - failed:       rows that could not be handed to a job due to a transient error
- *                 (queue driver unavailable, etc.). NOT dispatched — the lease is
- *                 released with retry backoff.
+ *                 (queue driver unavailable, etc.). NOT dispatched — a still-owned reservation
+ *                 is released with retry backoff.
  * - claimed:      total rows selected under lock this drain, including capped work
  *                 dead-lettered instead of receiving a new lease.
  * - reclaimed:    subset of selected rows whose reserved_at was already set before this

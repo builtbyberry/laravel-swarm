@@ -37,9 +37,9 @@ interface DurableOutbox
     /**
      * Delete one entry by id once the job it describes has been delivered, so the
      * relay never dispatches it again. Deleting an entry that no longer exists is
-     * a no-op. $runId is context for reporting a failure only. Implementations must
-     * not throw: a missed settle only costs one duplicate, no-op dispatch once the
-     * entry's reservation goes stale.
+     * a no-op. When $runId is supplied, delete only an entry belonging to that run.
+     * With null, delete by entry id alone. Report settlement failures without
+     * throwing so the relay can reclaim the row once its reservation goes stale.
      */
     public function settle(int $entryId, ?string $runId = null): void;
 
@@ -47,9 +47,9 @@ interface DurableOutbox
      * Claim and dispatch pending outbox entries, then delete successfully dispatched rows.
      *
      * Returns a DrainResult with six counters:
-     *   - dispatched: entries sent to a queue driver and deleted from the outbox.
+     *   - dispatched: entries sent to a queue driver. Delete only while the claim is still owned.
      *   - skipped:    entries permanently invalid (unknown dispatch_type, unknown
-     *                 queue_connection, or malformed payload) and deleted without dispatch.
+     *                 queue_connection, or malformed payload). Delete without dispatch while the claim is still owned.
      *                 Each is reported via report() so it surfaces in the error tracker.
      *   - failed:     entries that could not be dispatched due to a transient error
      *                 (queue driver unavailable, network blip, etc.). These are NOT deleted;
