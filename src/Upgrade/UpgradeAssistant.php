@@ -219,8 +219,10 @@ final class UpgradeAssistant
             $add('php-platform', 'blocker', 'Composer platform.php is below PHP 8.4 or is not a recognized stable version. Review the deployment platform manually.');
         }
         $framework = $locked['laravel/framework']['version'] ?? null;
-        if (is_string($framework) && (! preg_match('/\Av?13\.\d+\.\d+\z/', $framework) || version_compare(ltrim($framework, 'v'), '13.16.0', '<'))) {
-            $add('framework-version', 'blocker', 'The locked Laravel framework is outside the supported 13.x line or below 13.16. Review framework requirements manually.');
+        $frameworkMinimum = $this->recipe->frameworkMinimum;
+        if (is_string($framework) && (! preg_match('/\Av?13\.\d+\.\d+\z/', $framework) || version_compare(ltrim($framework, 'v'), $frameworkMinimum, '<'))) {
+            $floor = preg_replace('/\.0\z/', '', $frameworkMinimum);
+            $add('framework-version', 'blocker', "The locked Laravel framework is outside the supported 13.x line or below {$floor}. Review framework requirements manually.");
         }
         foreach ($this->manualSteps() as $id => $message) {
             $add($id, 'manual', $message);

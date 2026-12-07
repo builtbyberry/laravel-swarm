@@ -33,10 +33,11 @@ test('signed process results reject unauthenticated and malformed wire envelopes
     'invalid base64 padding' => ['@@LARAVEL-CONCURRENCY-V1@@'.base64_encode('{"successful":true}').'=@@'.hash_hmac('sha256', base64_encode('{"successful":true}').'=', 'branch-secret').'@@'],
 ]);
 
-test('legacy process results retain complete JSON parsing without accepting framed output', function (): void {
+test('plain JSON stdout is never a result: every supported Laravel frames it, so decoding requires a key (#679)', function (): void {
     $payload = '{"successful":true,"result":"legacy"}';
 
-    expect(ParallelProcessResultEnvelope::decode($payload, null))->toBe(json_decode($payload, true))
-        ->and(ParallelProcessResultEnvelope::decode('noise'.$payload, null))->toBeNull()
-        ->and(ParallelProcessResultEnvelope::decode(signedProcessResult($payload), null))->toBeNull();
+    expect(ParallelProcessResultEnvelope::decode($payload, 'branch-secret'))->toBeNull()
+        ->and(ParallelProcessResultEnvelope::decode($payload, ''))->toBeNull()
+        ->and(ParallelProcessResultEnvelope::decode(signedProcessResult($payload), ''))->toBeNull()
+        ->and(fn () => ParallelProcessResultEnvelope::decode($payload, null))->toThrow(TypeError::class);
 });
