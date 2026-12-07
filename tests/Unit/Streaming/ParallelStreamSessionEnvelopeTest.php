@@ -12,10 +12,10 @@ use Illuminate\Process\FakeProcessDescription;
  * Drive a session straight to its process-result validation: with no declared
  * branches the event loop has nothing to wait for, so only the envelope is read.
  */
-function validateParallelStreamEnvelope(string $serializedResult, ?string $key = null): void
+function validateParallelStreamEnvelope(string $serializedResult, string $key = 'secret'): void
 {
     $payload = json_encode(['successful' => true, 'result' => $serializedResult], JSON_THROW_ON_ERROR);
-    validateParallelStreamOutput($key === null ? $payload : sessionSignedProcessResult($payload, $key), $key === null ? null : ['parallel:0' => $key]);
+    validateParallelStreamOutput(sessionSignedProcessResult($payload, $key), ['parallel:0' => $key]);
 }
 
 function sessionSignedProcessResult(string $payload, string $key): string
@@ -25,8 +25,8 @@ function sessionSignedProcessResult(string $payload, string $key): string
     return "\n@@LARAVEL-CONCURRENCY-V1@@{$encoded}@@".hash_hmac('sha256', $encoded, $key)."@@\n";
 }
 
-/** @param array<string, string>|null $keys */
-function validateParallelStreamOutput(string $output, ?array $keys): void
+/** @param array<string, string> $keys */
+function validateParallelStreamOutput(string $output, array $keys): void
 {
     $server = stream_socket_server('tcp://127.0.0.1:0');
     expect($server)->toBeResource();
@@ -85,6 +85,10 @@ test('signed branch process results retain class-free deserialization', function
 
 test('signed branch process results reject missing keys and plain JSON downgrades', function (): void {
     $payload = json_encode(['successful' => true, 'result' => serialize(['branch_id' => 'parallel:0', 'terminal_sent' => true])]);
+    expect(fn () => validateParallelStreamOutput(sessionSignedProcessResult($payload, 'secret'), []))
+        ->toThrow(SwarmException::class, 'returned an invalid process result envelope');
+    expect(fn () => validateParallelStreamOutput(sessionSignedProcessResult($payload, 'secret'), ['parallel:1' => 'secret']))
+        ->toThrow(SwarmException::class, 'returned an invalid process result envelope');
     expect(fn () => validateParallelStreamOutput($payload, []))
         ->toThrow(SwarmException::class, 'returned an invalid process result envelope');
     expect(fn () => validateParallelStreamOutput($payload, ['parallel:0' => '']))

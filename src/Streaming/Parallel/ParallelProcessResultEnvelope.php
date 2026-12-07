@@ -8,21 +8,17 @@ namespace BuiltByBerry\LaravelSwarm\Streaming\Parallel;
 final class ParallelProcessResultEnvelope
 {
     /**
-     * Decode only the result envelope. A non-null key requires an authenticated
-     * frame; a missing or invalid frame never falls back to the legacy JSON form.
+     * Decode only a result frame authenticated with the branch's key. Every
+     * supported Laravel (13.44.1 and later) frames the child's result, so
+     * unframed stdout is never a result (#679). A missing or invalid frame, or an
+     * empty key, decodes to null.
      *
      * Wire grammar: https://github.com/laravel/framework/blob/c37133b89b30a86eb404537151edd8944e938f0a/src/Illuminate/Concurrency/ProcessDriver.php
      *
      * @return array<string, mixed>|null
      */
-    public static function decode(string $output, ?string $key): ?array
+    public static function decode(string $output, string $key): ?array
     {
-        if ($key === null) {
-            $decoded = json_decode($output, true);
-
-            return is_array($decoded) ? $decoded : null;
-        }
-
         if ($key === '') {
             return null;
         }

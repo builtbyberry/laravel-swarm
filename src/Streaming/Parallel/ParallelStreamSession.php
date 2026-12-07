@@ -35,7 +35,7 @@ final class ParallelStreamSession
      * @param  resource  $server
      * @param  array<string, InvokedProcess|FakeInvokedProcess>  $processes
      * @param  list<string>  $branchIds
-     * @param  array<string, string>|null  $resultKeys  Null selects the legacy JSON form; a map requires signed results for every process.
+     * @param  array<string, string>  $resultKeys  The signing key for each process; a process without one fails.
      */
     public function __construct(
         private $server,
@@ -45,7 +45,7 @@ final class ParallelStreamSession
         private int $maxFrameBytes,
         private float $deadline,
         private int $cancelGraceMilliseconds,
-        private ?array $resultKeys = null,
+        private array $resultKeys,
     ) {
         $this->handshakes = new ParallelStreamHandshakeRegistry($token, $branchIds);
     }
@@ -288,7 +288,8 @@ final class ParallelStreamSession
     private function validateProcesses(): void
     {
         foreach ($this->processes as $branchId => $process) {
-            if ($this->resultKeys !== null && (! is_string($this->resultKeys[$branchId] ?? null) || $this->resultKeys[$branchId] === '')) {
+            $resultKey = $this->resultKeys[$branchId] ?? null;
+            if (! is_string($resultKey) || $resultKey === '') {
                 throw new SwarmException("Parallel stream branch [{$branchId}] returned an invalid process result envelope.");
             }
 
@@ -298,7 +299,7 @@ final class ParallelStreamSession
             }
 
             // Process stdout must never be allowed to construct an object here.
-            $envelope = ParallelProcessResultEnvelope::decode($result->output(), $this->resultKeys[$branchId] ?? null);
+            $envelope = ParallelProcessResultEnvelope::decode($result->output(), $resultKey);
             $value = null;
             if (($envelope['successful'] ?? null) === true && is_string($envelope['result'] ?? null)) {
                 try {

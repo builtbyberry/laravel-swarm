@@ -335,6 +335,16 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Fixed
 
+- **The upgrade assistant and live parallel streaming follow the Laravel
+  13.44.1 minimum (#679).** The upgrade assistant's Laravel framework check is
+  now part of each recipe instead of fixed at 13.16. The three shipped recipes,
+  for Swarm 0.26 to 0.28, still block a lock below 13.16, with the same message,
+  so their reports and preview digests are unchanged. A future recipe must state
+  its own minimum. Live parallel streaming no longer keeps the plain-JSON result
+  path for Laravel releases that did not sign concurrency results: every
+  supported release signs them, so a branch result is read only from a frame
+  verified with that branch's key, and a branch without a key fails.
+
 - **A durable streaming run's final node is sealed when the run completes
   (#678).** The last step completes the run instead of checkpointing it, and
   only checkpoints wrote a seal barrier, so the final node's streamed events, and
@@ -676,8 +686,8 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   parallel streams and `swarm:health --parallel-streaming` now support Laravel's
   signed concurrency result envelopes. Each child receives a separate signing
   key, and framed results require a valid HMAC before the class-free terminal
-  marker is read. Older supported Laravel versions keep their plain-JSON path;
-  signed mode never downgrades to it. Malformed results and child-reported
+  marker is read. Signed mode never downgrades to unsigned output, and since
+  #679 there is no unsigned path at all. Malformed results and child-reported
   exceptions fail with redacted diagnostics. This preserves the upstream
   authentication fix rather than pinning Laravel back or trusting unsigned
   stdout. No migration or configuration change. Re-run the health probe after

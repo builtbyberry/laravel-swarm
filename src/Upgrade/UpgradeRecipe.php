@@ -17,6 +17,13 @@ final readonly class UpgradeRecipe
 
     public string $target;
 
+    /**
+     * The lowest locked laravel/framework the target line supports (#679). Each
+     * recipe states its own so a recipe for a release with a higher floor never
+     * inherits an older one.
+     */
+    public string $frameworkMinimum;
+
     /** @var array<string, string|null> */
     public array $packages;
 
@@ -27,6 +34,13 @@ final readonly class UpgradeRecipe
             self::NATIVE_ONE => '0.27.0',
             self::NATIVE_FEATURES => '0.28.0',
             default => throw new RuntimeException('Unknown upgrade recipe. Select 0.25-to-0.26, 0.26-to-0.27, or 0.27-to-0.28.'),
+        };
+        // No default arm: a recipe added without its own floor fails here rather
+        // than inheriting another line's.
+        $this->frameworkMinimum = match ($id) {
+            self::DEFAULT => '13.16.0',
+            self::NATIVE_ONE => '13.16.0',
+            self::NATIVE_FEATURES => '13.16.0',
         };
         $this->packages = match ($id) {
             self::DEFAULT => [

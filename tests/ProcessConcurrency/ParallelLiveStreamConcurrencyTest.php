@@ -149,6 +149,7 @@ PHP;
         maxFrameBytes: 65_536,
         deadline: (float) hrtime(true) + 5_000_000_000,
         cancelGraceMilliseconds: 250,
+        resultKeys: [],
     );
 
     $events = $session->events();
@@ -205,6 +206,7 @@ PHP;
         maxFrameBytes: 65_536,
         deadline: (float) hrtime(true) + 10_000_000_000,
         cancelGraceMilliseconds: 250,
+        resultKeys: [],
     );
 
     try {
