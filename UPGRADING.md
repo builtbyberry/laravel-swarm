@@ -1,6 +1,6 @@
 # Upgrading Laravel Swarm
 
-## Upgrading to realtime-dispatch
+## Upgrading to v0.29.0
 
 ### Upgrade assistant
 
@@ -288,7 +288,7 @@ relying on this guarantee. A wait created by an older version is neither counted
 in `wait_generation` nor stamped, so the store cannot see it as missing; mixed
 versions stay vulnerable.
 
-**Databases that ran an untagged `realtime-dispatch` build.** A run that had a
+**Databases that ran an untagged v0.29.0 pre-release build.** A run that had a
 wait created by a build carrying the `wait_generation` column but not
 `creation_generation` has a generation higher than its stamped waits, and its last
 wait close is then refused every time. A database upgrading from a tagged release
