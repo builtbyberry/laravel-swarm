@@ -73,7 +73,8 @@ function capConcurrencyWorker(string $label, string $runId, string $barrierPath,
                 'running' => $running,
                 'admitted' => FanoutCapConcurrency::admittedUnfinished($runId),
             ]);
-            // Longer than a second: see DurableEagerDispatchConcurrencyTest (MYSQL-LEASE).
+            // Longer than a second. The delay dates from MYSQL-LEASE (fixed by #619) and
+            // is kept so this test's timing is unchanged.
             usleep(1_100_000);
             DB::table('cap_race_executions')->where('id', $id)->update(['finished_at' => now('UTC')]);
 
@@ -88,8 +89,10 @@ function capConcurrencyWorker(string $label, string $runId, string $barrierPath,
         $deadline = microtime(true) + 45.0;
 
         while (microtime(true) < $deadline) {
-            // Stop once every branch has finished. The join step runs no agent, so on
-            // MySQL it can trip MYSQL-LEASE; the run's completion is asserted on Postgres.
+            // Stop once every branch has finished. The run's own join and finish steps
+            // are not what this test checks, so it does not wait for them. A worker
+            // leasing the join step is where this test once failed intermittently on
+            // MySQL (#680): MYSQL-LEASE, fixed by #619.
             $unfinished = DB::table('swarm_durable_branches')->where('run_id', $runId)
                 ->whereNotIn('status', ['completed', 'failed', 'cancelled'])->count();
 
@@ -126,10 +129,11 @@ function capConcurrencyWorker(string $label, string $runId, string $barrierPath,
  */
 function capConcurrencyFanOut(int $width): string
 {
-    // The coordinator and fan-out steps finish fast, which on MySQL trips the
-    // pre-existing MYSQL-LEASE finding (a step finishing in the second it started is
-    // dropped). The parent's setup runs on a clock that ticks a second per read so
-    // no two writes share a second. Workers run on real time.
+    // The coordinator and fan-out steps finish fast. On MySQL a lease-held write
+    // that changed nothing within the second was once read as a lost lease
+    // (MYSQL-LEASE, fixed by #619). The parent's setup still runs on a clock that
+    // ticks a second per read, so successive clock reads fall in different seconds,
+    // kept so this test's timing is unchanged. Workers run on real time.
     $tick = Carbon::now('UTC');
     Carbon::setTestNow(static function () use (&$tick) {
         return $tick = $tick->copy()->addSecond();
