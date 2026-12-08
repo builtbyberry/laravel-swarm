@@ -4,8 +4,64 @@
 remains **0.25-to-0.26**, targeting v0.26.1 and also inspecting existing v0.26
 applications. The explicit **0.26-to-0.27** recipe covers the Laravel AI 1.0
 transition. The explicit **0.27-to-0.28** recipe covers Swarm's native-feature
-release. All produce an upgrade checklist; none certifies deployment or database
-readiness.
+release. The explicit **0.28-to-0.29** recipe covers the v0.29 release and its
+Laravel 13.44.1 minimum. All produce an upgrade checklist; none certifies
+deployment or database readiness.
+
+## Swarm v0.29 recipe
+
+The installed v0.28.x Artisan command does not contain this recipe. Preview a
+stable Swarm 0.28.x application with the standalone script from the v0.29.0
+source archive or a reviewed checkout, before changing its manifest. Keep its
+`bin` and `src` directories together; no Composer install is needed to run it.
+
+```bash
+php /path/to/laravel-swarm-v0.29.0/bin/swarm-upgrade \
+  --path=/path/to/application --recipe=0.28-to-0.29 --json
+```
+
+After installing v0.29.0, `php artisan swarm:upgrade --recipe=0.28-to-0.29`
+gives the same report, which is verification advice only on 0.29.x.
+
+Already-target 0.29.x receives verification advice only. Other source lines are
+refused. The recipe targets core 0.29.0 and keeps Laravel AI on the supported 1.x
+line with a 1.0.0 minimum, matching core's `laravel/ai ^1.0` requirement.
+Companion targets are Pulse 0.3.0, Filament 0.5.0, MCP 0.4.0, and memory-vector
+0.4.0. Their accepted source/target minors are 0.2/0.3, 0.4/0.5, 0.3/0.4, and
+0.3/0.4 respectively.
+
+**Laravel 13.44.1 is the minimum.** If `composer.lock` holds a Laravel below
+13.44.1 (or, with no `laravel/framework` locked, an `illuminate/concurrency`
+below it), the preview reports a `framework-version` blocker and applies nothing,
+because Composer would refuse to install v0.29.0 with that lock. Update Laravel
+first, or together with Swarm:
+
+```bash
+composer update laravel/framework builtbyberry/laravel-swarm
+```
+
+Those companion versions add `^0.29` support and ship with core v0.29.0. Until
+they are published, the assistant's companion targets cannot be installed. The
+assistant does not query Packagist or run Composer, so its preview cannot certify
+availability. Review a Composer dry-run before the intended update.
+
+The report's short checklist points to [Upgrading to v0.29.0](../UPGRADING.md#upgrading-to-v0290):
+on database persistence, stop every process that creates or closes durable waits
+and let their transactions finish, run the three v0.29 migrations, then start only
+the new version. A store that overrides `createWait()` or a wait closer without
+calling the parent must keep `open_wait_count` under the run lock or set it to
+`NULL`. Update any application-bound `DurableOutbox` implementation before
+deploying. Subclasses of the internal database stores have further signature
+changes in the guide.
+
+Apply only reviewed action IDs with the same recipe and digest:
+
+```bash
+php /path/to/laravel-swarm-v0.29.0/bin/swarm-upgrade \
+  --path=/path/to/application --recipe=0.28-to-0.29 \
+  --apply=dependency:builtbyberry/laravel-swarm \
+  --expect=THE_64_CHARACTER_PREVIEW_DIGEST --yes
+```
 
 ## Swarm v0.28 recipe
 

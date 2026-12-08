@@ -2,6 +2,32 @@
 
 ## Upgrading to realtime-dispatch
 
+### Upgrade assistant
+
+Use the explicit `0.28-to-0.29` upgrade-assistant recipe. The installed v0.28.x
+`swarm:upgrade` does not contain it, so run the standalone script from the v0.29.0
+source archive. Preview first, select only action IDs from that report, then apply
+them with the same recipe and digest:
+
+```bash
+php /path/to/laravel-swarm-v0.29.0/bin/swarm-upgrade \
+  --path=/path/to/application --recipe=0.28-to-0.29 --json
+php /path/to/laravel-swarm-v0.29.0/bin/swarm-upgrade \
+  --path=/path/to/application --recipe=0.28-to-0.29 \
+  --apply=dependency:builtbyberry/laravel-swarm \
+  --expect=THE_64_CHARACTER_PREVIEW_DIGEST --yes
+```
+
+The recipe targets core 0.29.0 and keeps `laravel/ai ^1.0` with a 1.0.0 minimum.
+It blocks a lock below [Laravel 13.44.1](#laravel-13441-is-now-the-minimum), which
+Composer would refuse. It targets Pulse 0.3.0, Filament 0.5.0, MCP 0.4.0, and
+memory-vector 0.4.0, the companion releases that add `^0.29` support and ship
+with core v0.29.0. Until those versions are published, the companion targets
+cannot be installed. The assistant is offline: it does not verify publication or
+resolve Composer, so keep the Composer dry-run and package-availability checks
+manual. See the
+[upgrade-assistant guide](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/upgrade-assistant.md#swarm-v029-recipe).
+
 ### v0.29.0 outbox changes (#676)
 
 If you pass a run ID to `DurableOutbox::settle()`, pass the run that owns the
