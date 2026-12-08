@@ -1,6 +1,6 @@
 # Changelog
 
-## realtime-dispatch - unreleased
+## v0.29.0 - unreleased
 
 Durable real-time dispatch and relay cost — a durable step reaches the queue the moment it commits, instead of waiting for the next swarm:relay tick, and the relay costs less when it does run.
 

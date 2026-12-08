@@ -8,7 +8,7 @@ decisions from the v0.28.0 native-feature adoption assessment without reopening 
 audit.
 
 It is verified against `laravel/ai` **v1.0.1** for the entries predating the
-realtime-dispatch release, and against **v1.3.0, v1.4.0 and v1.4.1** for the
+v0.29.0 release, and against **v1.3.0, v1.4.0 and v1.4.1** for the
 tool-failure entry below, except where that entry says otherwise; `composer.json` requires `^1.0`. It sits on top of — and is distinct from — the earlier
 `laravel/ai` **preservation baseline** (the C1–C6 review findings and the R01–R30
 disposition ledger in
@@ -28,7 +28,7 @@ identity, and accounting.
 | Concern | Owner | Notes and evidence |
 | --- | --- | --- |
 | Provider invocation and failover | Native | Failover is inside a native invocation; workflow/job retries are separate Swarm operations. See [Retry and operator limits](ai-0112-release-evidence.md#retry-and-operator-limits). |
-| Tool execution, the tool-call loop, and filesystem tools | Native | Swarm carries `ToolCall` / `ToolResult` as opaque passthrough; AgentTool nesting is an agent operation, not a Swarm worker. Swarm ships tool implementations (e.g. [filesystem tools](filesystem-tools.md), memory tools) that execute inside the native loop. **One exception since realtime-dispatch:** Swarm retains the *failure outcome* of that loop inside a swarm run — see [Tool-failure recovery is not backported below laravel/ai 1.4](#tool-failure-recovery-is-not-backported-below-laravelai-14). |
+| Tool execution, the tool-call loop, and filesystem tools | Native | Swarm carries `ToolCall` / `ToolResult` as opaque passthrough; AgentTool nesting is an agent operation, not a Swarm worker. Swarm ships tool implementations (e.g. [filesystem tools](filesystem-tools.md), memory tools) that execute inside the native loop. **One exception since v0.29.0:** Swarm retains the *failure outcome* of that loop inside a swarm run — see [Tool-failure recovery is not backported below laravel/ai 1.4](#tool-failure-recovery-is-not-backported-below-laravelai-14). |
 | Structured-output generation | Native | A structured-output agent produces one parsed object, not a token stream — see [Limits](#limits-kept-on-purpose). |
 | Native conversation storage, authorization, retention | Native / application | Separately configured; **not** covered by Swarm capture or sealing — see [Native conversation storage](#native-conversation-storage-is-configured-separately). |
 | Workflow orchestration (topologies, routing, joins) | Swarm | Sequential, parallel, hierarchical, static hierarchical. |

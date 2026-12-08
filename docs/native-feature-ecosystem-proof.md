@@ -182,7 +182,7 @@ duplicating it:
 Each of these is documented in place with a reopen trigger; none is a silent drop.
 
 - **CI compatibility advisories (release readiness `CI-COMPAT-ADVISORY`,
-  `CI-L1316-ADV`) — closed in realtime-dispatch.** The retired
+  `CI-L1316-ADV`) — closed in v0.29.0.** The retired
   `PHP 8.4/8.5 - Laravel 13.16 compatibility (Pest 4)` lane was configured with
   lane-scoped ignores for advisories `PKSA-d5tc-s1qs-h781`, `PKSA-b41t-wbzk-9q51`
   and `PKSA-4hy6-m98j-dz9f`. Its reopen trigger fired: the declared Laravel floor
