@@ -6,6 +6,18 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
 
 ### Added
 
+- **Explicit `0.28-to-0.29` upgrade-assistant recipe (#694).** It targets core
+  0.29.0, keeps `laravel/ai ^1.0` with a 1.0.0 minimum, and targets Pulse 0.3.0,
+  Filament 0.5.0, MCP 0.4.0 and memory-vector 0.4.0, the companion releases that
+  add `^0.29` support and ship with this release. It blocks a lock below Laravel
+  13.44.1 (or, with no `laravel/framework` locked, an `illuminate/concurrency`
+  below it), which Composer would refuse, before any manifest edit. Stable 0.28.x is
+  the supported source; 0.29.x gets verification advice only. Select it with
+  `--recipe=0.28-to-0.29` on the standalone `bin/swarm-upgrade` from the v0.29.0
+  source (an installed 0.28.x `swarm:upgrade` does not have it), or on
+  `swarm:upgrade` once 0.29 is installed; the default recipe is unchanged. See the
+  [upgrade-assistant guide](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/upgrade-assistant.md#swarm-v029-recipe).
+
 - **Opt-in: tool input streams live as it is written (#649).** With `laravel/ai`
   v1.4.2 and later, a provider stream reports a tool call's input while the model
   writes it. New `swarm.streaming.tool_input.enabled` key
