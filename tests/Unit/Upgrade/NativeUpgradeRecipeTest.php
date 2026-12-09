@@ -662,7 +662,8 @@ test('v029 recipe previews and selectively applies exact dependency edits with s
         ->and($findingIds)->toContain('v029-breaking-checklist', 'v029-companion-publication')
         ->and($findingIds)->not->toContain('framework-version', 'v028-breaking-checklist', 'v028-companion-publication');
     $checklist = collect($report['findings'])->firstWhere('id', 'v029-breaking-checklist')['message'];
-    expect($checklist)->toContain('13.44.1', 'let their transactions finish', 'three v0.29 migrations', 'start only the new version', 'open_wait_count', 'DurableOutbox', 'UPGRADING.md#upgrading-to-v0290');
+    expect($checklist)->toContain('13.44.1', 'let their transactions finish', 'three v0.29 migrations', 'start only the new version', 'open_wait_count', 'DurableOutbox', 'UPGRADING.md#upgrading-to-v0290')
+        ->and($checklist)->toContain('LaravelSwarm::ignoreMigrations()', 'LaravelSwarm::$runsMigrations = false', 'php artisan vendor:publish --tag=swarm-migrations', 'from the staged v0.29 application', 'keep the file you already have for each migration', 'add only the v0.29 migrations you do not yet have', 'must not publish them as well');
 
     $applied = $assistant->apply($this->nativeUpgradeRoot, ['dependency:builtbyberry/laravel-swarm'], $report['preview_digest']);
     expect(file_get_contents($this->nativeUpgradeRoot.'/composer.json'))->toBe(str_replace('^0.28.0', '^0.29.0', $before))

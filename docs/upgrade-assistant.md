@@ -45,8 +45,14 @@ they are published, the assistant's companion targets cannot be installed. The
 assistant does not query Packagist or run Composer, so its preview cannot certify
 availability. Review a Composer dry-run before the intended update.
 
-The report's short checklist points to [Upgrading to v0.29.0](../UPGRADING.md#upgrading-to-v0290):
-on database persistence, stop every process that creates or closes durable waits
+The report's short checklist points to [Upgrading to v0.29.0](../UPGRADING.md#upgrading-to-v0290).
+On database persistence, if the application turned off Swarm's migration loading
+with `LaravelSwarm::ignoreMigrations()` or `LaravelSwarm::$runsMigrations = false`
+and runs published copies, run `php artisan vendor:publish --tag=swarm-migrations`
+from the staged v0.29 application first, keep the file you already have for each
+migration and add only the v0.29 migrations you do not yet have; an
+application that still loads the package migrations must not publish them as well.
+Then stop every process that creates or closes durable waits
 and let their transactions finish, run the three v0.29 migrations, then start only
 the new version. A store that overrides `createWait()` or a wait closer without
 calling the parent must keep `open_wait_count` under the run lock or set it to

@@ -58,7 +58,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "0.28.x-dev"
+            "dev-main": "0.29.x-dev"
         },
         "laravel": {
             "providers": [

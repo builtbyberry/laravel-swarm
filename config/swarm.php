@@ -884,7 +884,7 @@ return [
          * safe; workers pick up a change after config:cache and queue:restart.
          */
         'stream_batching' => [
-            'enabled' => (bool) env('SWARM_DURABLE_STREAM_BATCHING', false),
+            'enabled' => filter_var(env('SWARM_DURABLE_STREAM_BATCHING', false), FILTER_VALIDATE_BOOLEAN),
             /*
              * Most deltas written per INSERT (1-100). 50 turns a steady token stream
              * into about one write per batch; each row binds 9 values, so the 100
@@ -926,7 +926,7 @@ return [
          * give the queue connection a bounded timeout. Nothing is pushed eagerly on
          * the sync driver.
          */
-        'eager_dispatch' => (bool) env('SWARM_DURABLE_EAGER_DISPATCH', false),
+        'eager_dispatch' => filter_var(env('SWARM_DURABLE_EAGER_DISPATCH', false), FILTER_VALIDATE_BOOLEAN),
 
         /*
          * AdvanceDurableSwarm / AdvanceDurableBranch queue settings.
@@ -1026,7 +1026,7 @@ return [
              * one command.relay row per relay run in the audit outbox (each is
              * replayed, then dead-lettered). Off keeps one event per run.
              */
-            'skip_idle_run_evidence' => (bool) env('SWARM_DURABLE_RELAY_SKIP_IDLE_RUN_EVIDENCE', false),
+            'skip_idle_run_evidence' => filter_var(env('SWARM_DURABLE_RELAY_SKIP_IDLE_RUN_EVIDENCE', false), FILTER_VALIDATE_BOOLEAN),
 
             /*
              * Adaptive idle sleep for `swarm:relay --daemon`, the long-lived relay

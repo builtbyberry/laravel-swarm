@@ -151,7 +151,13 @@ persists its declared wait or child intent in the checkpoint transaction. A
 concurrent pause, resume or relay cannot observe a committed checkpoint without
 its boundary. An entered declared boundary writes no continuation step outbox
 entry; the boundary release dispatches its continuation. An already-present
-outcome retains the ordinary enqueue path. A boundary persistence failure rolls
+outcome retains the ordinary enqueue path. A known issue (#658): an ordinary
+continuation checkpoint, taken while one of the step's waits is still open, can
+queue its next step anyway. A
+signal that then reads the run is recorded but not accepted, and a close of that
+wait can queue a second job for the step, which can run it again if the first
+worker stalls past its lease.
+A boundary persistence failure rolls
 back the checkpoint, so retry/recovery can re-run the agent step and spend its
 provider tokens again. `swarm.durable.job.tries` limits the attempts of one queued
 job; each `swarm:recover` redispatch is a fresh job, so a failure that persists
