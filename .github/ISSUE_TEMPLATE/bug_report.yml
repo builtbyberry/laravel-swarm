@@ -85,7 +85,7 @@ body:
     id: laravel_version
     attributes:
       label: Laravel version
-      placeholder: "e.g. 13.12.0"
+      placeholder: "e.g. 13.44.1"
     validations:
       required: true
 

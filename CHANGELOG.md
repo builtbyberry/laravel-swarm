@@ -2,7 +2,7 @@
 
 ## v0.29.0 - unreleased
 
-Durable real-time dispatch and relay cost — a durable step reaches the queue the moment it commits, instead of waiting for the next swarm:relay tick, and the relay costs less when it does run.
+Durable real-time dispatch and relay cost — with the opt-in `swarm.durable.eager_dispatch` on an asynchronous queue, a durable step reaches the queue the moment it commits instead of waiting for the next swarm:relay tick, with the relay as the fallback, and a relay drain can cost less. The minimum Laravel is now 13.44.1. Tool input and the `FinalAgent` native chat answer can stream live (both opt-in), durable per-node streaming can batch its writes, and on `laravel/ai` 1.4 a failing native tool of an agent Swarm invokes propagates again by default, as on earlier versions; the new `recover` policy opts out. On database persistence the upgrade needs a drained cutover; see [UPGRADING](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-v0290).
 
 ### Added
 
@@ -18,7 +18,7 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   `swarm:upgrade` once 0.29 is installed; the default recipe is unchanged. See the
   [upgrade-assistant guide](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/upgrade-assistant.md#swarm-v029-recipe).
 
-- **Opt-in: tool input streams live as it is written (#649).** With `laravel/ai`
+- **Opt-in: tool input streams live as it is written (#651).** With `laravel/ai`
   v1.4.2 and later, a provider stream reports a tool call's input while the model
   writes it. New `swarm.streaming.tool_input.enabled` key
   (`SWARM_STREAMING_TOOL_INPUT`, default `false`): off, Swarm skips those events,
@@ -43,7 +43,7 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   these events and nothing changes there. See
   [Tool input as it is written](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/streaming.md#tool-input-as-it-is-written).
 
-- **Opt-in live answers for the `FinalAgent` native chat projection (#649).**
+- **Opt-in live answers for the `FinalAgent` native chat projection (#651).**
   New `swarm.streaming.native_protocols.final_agent_live` key
   (`SWARM_NATIVE_CHAT_PROTOCOLS_FINAL_AGENT_LIVE`, default `false`, so nothing
   changes until you set it). With it on, a live sequential stream's final step
@@ -247,8 +247,42 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   duplicate count on the installed version. See
   [Anthropic web-search citations](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#anthropic-web-search-citations-on-laravelai-141).
 
-- **Durable resume retries and checkpoint boundaries (#621).** Review the
-  [application transaction, extension and rollout changes](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#concurrent-wait-creation-and-resume).
+- **BREAKING (deploy procedure): v0.29.0 needs a drained cutover, not a rolling
+  deploy (#656).** On database persistence, stop every process that creates or
+  closes durable waits (web, console, queue workers, `swarm:recover`, application
+  processes) and let their transactions finish, run `php artisan migrate`, then
+  start only the new version. Do not run old and new versions side by side: a wait
+  an older process creates after the `open_wait_count` backfill is not counted, and
+  a newer close can then release the run past it. Where another entry in this
+  release says to migrate and then replace workers, or describes a rolling deploy,
+  the drained cutover wins. See
+  [Required for every upgrade to v0.29.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#required-for-every-upgrade-to-v0290).
+
+- **BREAKING: `resume()`, `wait()` and `signal()` on a durable run throw
+  `SwarmException` in new cases.** `resume()` throws once its retries are spent, or
+  inside an application transaction when its scan finds no open wait but the run's
+  wait generation has changed since it was observed (an open wait it does find
+  returns the run to `waiting`); the run stays paused and the message asks you to retry (#621). `wait()` throws, and
+  persists no wait, in the released `pending` window after the run's branch join was
+  released and before the next step starts (#614). On MySQL, `signal()` inside an
+  application transaction that has already read throws when it would close the
+  run's last visible wait and the transaction cannot see every wait created on the
+  run (#635). See
+  [Concurrent wait creation and resume](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#concurrent-wait-creation-and-resume),
+  [Wait creation at branch joins](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#wait-creation-at-branch-joins) and
+  [A wait closed inside an older application transaction](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#a-wait-closed-inside-an-older-application-transaction).
+
+- **BREAKING (`RoutesDurableWaits` and `DispatchesChildSwarms` implementations)
+  (#614, #621):** `durableWaits()` and `durableChildSwarms()` now run inside the
+  step checkpoint transaction, under the run lock, and may run again when that
+  transaction retries. They must be fast, deterministic and side-effect free. See
+  [Concurrent wait creation and resume](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#concurrent-wait-creation-and-resume).
+
+- **BREAKING (a durable step can run again) (#621):** a failure persisting a
+  step's declared wait or child intent rolls back that step's checkpoint, so retry
+  or recovery can run the completed agent step again and spend its provider tokens
+  again. Side effects in that step must tolerate the repetition. See
+  [Concurrent wait creation and resume](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#concurrent-wait-creation-and-resume).
 
 - **BREAKING for custom `DurableOutbox` implementations.**
   `enqueueStep()` and `enqueueBranch()` now take a trailing
@@ -256,9 +290,11 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   the contract gains `settle(int $entryId, ?string $runId = null): void`. This applies on upgrade
   whether or not `swarm.durable.eager_dispatch` is on: PHP rejects the old
   signatures when the class loads. The bundled `DatabaseDurableOutbox` is
-  updated; code that only injects the contract is unaffected. See [UPGRADING.md](UPGRADING.md#custom-durableoutbox-implementations).
-- **Custom `DurableRunStore` implementations, and classes extending
-  `DatabaseDurableRunStore`,** have new rules to follow, or they keep the
+  updated; code that only injects the contract is unaffected. A subclass of the
+  internal `DatabaseDurableOutbox` that overrides `dispatchEntry()` or `insert()`
+  must match their new signatures. See [UPGRADING.md](UPGRADING.md#custom-durableoutbox-implementations).
+- **BREAKING for custom `DurableRunStore` implementations, and classes extending
+  `DatabaseDurableRunStore`.** They have new rules to follow, or they keep the
   behaviour #600 fixes: `releaseWaitingRunForJoin()` refuses while the run has an open
   wait, `recoverableWaitingJoins()` excludes runs with an open wait, and closing
   a run's last wait leaves it `waiting` when it is at a branch boundary. A
@@ -302,8 +338,8 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   the bound instance. A double that records calls in its own properties (or a
   Mockery mock of the class) should override or stub `forDrain()` to return
   itself, so the calls are recorded on the instance your test reads.
-- **Custom `ClaimsQueuedRunExecution` history stores** have a new rule to follow
-  (#610): `acquireQueuedRunContinuationLease()` takes the lease, fresh or as a
+- **BREAKING for custom `ClaimsQueuedRunExecution` history stores (#610).** They
+  have a new rule to follow: `acquireQueuedRunContinuationLease()` takes the lease, fresh or as a
   crash reclaim, only while the run's durable coordination row is `pending`
   (released to its join), and otherwise returns a non-acquired outcome without
   touching the history row. The bundled `DatabaseRunHistoryStore` reads the
@@ -373,7 +409,15 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   are still left unsealed, as documented. The durable execution guide now also
   documents two database limits of durable streaming: PostgreSQL's stream-event
   id sequence must keep `CACHE 1`, and a node attempt does not freeze its
-  connection's session state, such as a tenant `search_path`.
+  connection's session state, such as a tenant `search_path`. **`swarm_cold_archives`
+  now grows with completed runs:** wherever `swarm:compact` is scheduled, those
+  final-node and join-completing branch events reach `swarm_cold_archives` when the
+  window that holds them graduates (a scheduled run picks a bounded number of runs
+  and skips quarantined ones). Before, they stayed in `swarm_stream_events`, where
+  `swarm:prune` could remove them after the run's data TTL. Cold rows have no `expires_at` and no history foreign key, and
+  `swarm:prune` does not remove them, so they stay until your application deletes
+  them. Give the cold archive an explicit retention policy; see
+  [the retention horizon](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/operator-runbook-streaming-substrate.md#4-the-retention-horizon).
 
 - **An eagerly pushed zero-delay retry runs once it is due on a worker whose
   clock is behind (#677).** With `swarm.durable.eager_dispatch` on, a step or
@@ -394,7 +438,11 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   relay's failure total when it loses its claim. A failure to write one audit
   outcome is reported and the drain continues with the remaining rows.
   An earlier failed callback push also preserves the replacement job's claim. A durable job settling an entry with a run ID can delete only that
-  run's entry. Delivery remains at least once when a reservation expires.
+  run's entry. Delivery remains at least once when a reservation expires. The
+  internal `DatabaseAuditOutbox` no longer has the protected `writeFailedGroup()`,
+  `writeDeadLetterGroup()`, `logDeadLetter()` and `upsertBatch()` methods; a
+  subclass that overrode them must move that logic, see
+  [UPGRADING](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#v0290-outbox-changes-676).
 
 - **Closing several open waits of one name continues the run (#664).** A run can
   have more than one open wait with the same name. A signal recorded before it is
@@ -422,15 +470,6 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   recovery delivers and announces it again. Before, the second delivery closed the wait and wrote the
   outcome, but queued no step and released no branch join, so the parent could be
   left waiting.
-
-- **A wait closer can queue a step that a checkpoint already queued (note, #658
-  withdrawn).** When a step checkpoints while one of its waits is still open and
-  that wait then closes, a second job for the same step can be queued. It does
-  nothing while the first job holds the step's lease, or once the run has moved
-  past that step. If the first worker stalls past its lease, the second job can run
-  the step again. That is the same re-run `swarm:recover` already makes for an
-  expired lease, which the second job can reach before recovery's grace period
-  ends.
 
 - **A wait timeout or child outcome delivered inside your application's own
   transaction takes its own savepoint, as a signal's acceptance does (#666).**
@@ -524,16 +563,18 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   no open wait and its next step was never queued. Each durable run now keeps
   `open_wait_count` on its row, changed only under the run lock: creating a wait
   adds one and each close removes what it closed. When the count reaches zero the
-  run is released and its next step queued once, whatever the closer's snapshot
-  shows. A paused run stays paused and a run at a branch boundary stays waiting
+  run is released and the closer queues its next step once, whatever its snapshot
+  shows, unless a held retry's deadline is still ahead, when recovery queues it once
+  due (a step checkpoint can also have queued it; see Known issues). A paused run stays paused and a run at a branch boundary stays waiting
   for its join, as before. A wait created during the close still keeps the run
   waiting, and #635's refusal of a close that cannot see every created wait is
   unchanged. The bug only appeared on MySQL, but the new migration and its drained cutover are
   required on every database; see UPGRADING.md. The counter also lets a closer
   inside an older MySQL snapshot see a run that a step checkpoint moved to
-  `pending` past an open wait, and queue that step a second time (the step itself
-  runs once: the extra job finds no lease). That case is fixed by #658 in this
-  release.
+  `pending` past an open wait, and queue that step a second time. The extra job
+  does nothing while the first job holds the step's lease, or once the run has
+  moved past that step; when it can run the step again is under Known issues
+  below.
 
 - **Dispatching a durable child no longer erases parent context committed
   just before it (#650).** Recording a child's dispatch intent merges the child
@@ -582,7 +623,7 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   [upgrade guidance](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#wait-closers-read-the-context-with-a-locking-read).
 
 - **Streamed steps no longer log a false "durable record incomplete" warning
-  (#649).** `StreamStart`, `TextStart` and `ReasoningStart`, which Swarm
+  (#651).** `StreamStart`, `TextStart` and `ReasoningStart`, which Swarm
   deliberately does not map, were counted as unrecognized stream events, so
   every real streamed step logged that the durable record was incomplete. They
   are now skipped quietly; a genuinely unrecognized event still logs the
@@ -909,6 +950,22 @@ Durable real-time dispatch and relay cost — a durable step reaches the queue t
   shows `waiting`, and a queued run without a durable row left `running`, are not
   picked up by `swarm:recover`: cancel the durable parent with `swarm:cancel` and
   dispatch those runs again.
+
+### Known issues
+
+- **A step checkpoint can move a run past one of its open waits (#658, issue open).**
+  An ordinary continuation checkpoint taken while one of the step's waits is still
+  open moves the run to `pending` and queues the next step (a fan-out or a newly
+  entered declared boundary does not). A signal for that wait that reads the run after the checkpoint is
+  recorded but not accepted, and the wait stays open. When the wait closes instead,
+  a second job for the same step can be queued. With `open_wait_count`
+  (#656), a closer inside an older MySQL application snapshot can do the same. The
+  second job does nothing while the first job holds the step's lease, or once the
+  run has moved past that step. If the first worker stalls past its lease, the
+  second job can run the step again, much as `swarm:recover` re-runs a step whose
+  lease expired, which the second job can reach before
+  recovery's grace period ends. See
+  [durable waits](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#creating-a-wait-from-application-code).
 
 ## v0.28.1 - 2026-10-10
 

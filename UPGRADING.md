@@ -2,6 +2,89 @@
 
 ## Upgrading to v0.29.0
 
+### Required for every upgrade to v0.29.0
+
+Do these in order.
+
+1. **Stage the v0.29 release.** Require `builtbyberry/laravel-swarm` `^0.29.0`
+   and Laravel 13.44.1 or a later 13.x release. The
+   [upgrade assistant](#upgrade-assistant)'s dependency action edits the Swarm
+   constraint, keeping an exact pin exact, but it blocks its edits while your lock
+   holds a Laravel below 13.44.1: update Laravel first
+   (`composer update laravel/framework`) and preview again, or edit `composer.json`
+   by hand and run one combined Composer update. Composer refuses this release on
+   an older lock. See
+   [Laravel 13.44.1 is now the minimum](#laravel-13441-is-now-the-minimum). Install
+   the result where it does not serve traffic yet, together with the code changes
+   in steps 2 and 3, before anything boots it (a Composer script that runs Artisan
+   boots the application). Run steps 4, 5 and 7 from that staged release; it goes
+   live at step 8.
+2. **Update code that implements or extends the durable stores.** An
+   application-bound `DurableOutbox` must take the new signatures before it is
+   deployed, whether or not eager dispatch is on: PHP rejects the old ones when the
+   class loads ([Custom `DurableOutbox` implementations](#custom-durableoutbox-implementations)).
+   Custom or extending `DurableRunStore` and `ClaimsQueuedRunExecution` stores have
+   new rules ([A branch join waits for open waits](#a-branch-join-waits-for-open-waits),
+   [A queued-hierarchical resume runs only once its join is released](#a-queued-hierarchical-resume-runs-only-once-its-join-is-released),
+   [The last wait close always continues the run](#the-last-wait-close-always-continues-the-run-656)),
+   and subclasses of the internal database stores have signature changes
+   ([v0.29.0 outbox changes](#v0290-outbox-changes-676)).
+3. **Review code that calls `resume()`, `wait()` or `signal()`,** which throw
+   `SwarmException` in new cases, and `durableWaits()` / `durableChildSwarms()` implementations,
+   which now run inside the checkpoint transaction and may run again. See
+   [Concurrent wait creation and resume](#concurrent-wait-creation-and-resume),
+   [Wait creation at branch joins](#wait-creation-at-branch-joins) and
+   [A wait closed inside an older application transaction](#a-wait-closed-inside-an-older-application-transaction).
+4. **Rebuild the configuration cache** from the staged release if you cache it.
+   Keys missing from a published `config/swarm.php` are filled from the package
+   defaults; compare a published copy with the package config for values you
+   override. See [Published Config And Migrations](#published-config-and-migrations).
+5. **On database persistence, if you turned off the package's own migration
+   loading with `LaravelSwarm::ignoreMigrations()` or
+   `LaravelSwarm::$runsMigrations = false` and run published copies instead,** copy
+   the three new v0.29 migrations into your application before migrating:
+   `php artisan vendor:publish --tag=swarm-migrations`. If the package still loads
+   its own migrations, do not publish them as well: keep one source, or a re-dated
+   copy and the package's original are found under two names. With Laravel's
+   `database.migrations.update_date_on_publish` on (the Laravel application
+   skeleton's `config/database.php` sets it to `true`), the command renames each copy to the
+   current date and also copies again every package migration whose original file
+   name is not in `database/migrations`, so your earlier, renamed copies are copied
+   a second time. For each migration keep the file you already have, and add only
+   those of `add_wait_generation_to_swarm_durable_runs`,
+   `add_creation_generation_to_swarm_durable_waits` and
+   `add_open_wait_count_to_swarm_durable_runs` you do not yet have (a re-upgrade
+   after a rollback may already have some). Delete every other new copy before you
+   run `php artisan migrate`.
+6. **Drain (database persistence).** Stop every process that creates or closes durable waits (web,
+   console, queue workers, `swarm:relay`, the `swarm:recover` schedule,
+   application processes) and let their transactions finish.
+7. **Migrate (database persistence):** `php artisan migrate`. It adds `wait_generation` and
+   `open_wait_count` to `swarm_durable_runs` and `creation_generation` to
+   `swarm_durable_waits`, and counts the open waits of every unfinished run. If your
+   database ran an untagged v0.29.0 pre-release build, run the diagnostic query in
+   [A wait closed inside an older application transaction](#a-wait-closed-inside-an-older-application-transaction)
+   before starting the new version. A non-empty result is to be reconciled run by
+   run, for the affected unfinished runs only, while still drained. Caution: that
+   section's reset statement changes every run with a nonzero generation, including
+   runs whose stamped waits are counted correctly.
+8. **Go live with the new version.** On database persistence, start it for every
+   process you stopped in step 6: web, console and application processes, the
+   queue workers, then `swarm:relay` and the `swarm:recover` schedule. Do not run
+   old and new versions side by side.
+9. **After the deploy (database persistence),** look for runs an earlier version left stranded
+   ([The last wait close always continues the run](#the-last-wait-close-always-continues-the-run-656),
+   [Rolling out the open-wait join rule](#rolling-out-the-open-wait-join-rule)).
+   Turn on `swarm.durable.parallel.max_concurrent_branches` only after every worker
+   and `swarm:recover` run this version.
+
+**The drained cutover wins.** Some sections below were written for a rolling deploy,
+or say to run the migration and then replace the workers. For this release the
+`open_wait_count` migration (#656) needs the drained cutover in steps 6 to 8: a
+wait an older process creates after its backfill is not counted, and a newer close
+can then release the run past it. Where a section below gives another order, use
+this one. To go back, see [Rolling back to v0.28.x](#rolling-back-to-v028x).
+
 ### Upgrade assistant
 
 Use the explicit `0.28-to-0.29` upgrade-assistant recipe. The installed v0.28.x
@@ -39,6 +122,14 @@ If you subclass the internal `DatabaseCallbackDeliveryOutbox` and override
 as the fourth parameter.
 Pass the stamp through to the parent to preserve a newer claim after a late push
 failure. Existing three-argument calls still work.
+
+If you subclass the internal `DatabaseAuditOutbox`: its protected
+`writeFailedGroup()`, `writeDeadLetterGroup()`, `logDeadLetter()` and
+`upsertBatch()` are removed, and a relay drain now writes a failed or dead-lettered
+entry through
+`recordFailure(object $entry, Carbon $reservedAt, string $error, bool $deadLetter): int`.
+A dead-letter row written when the event is first enqueued still goes through
+`enqueue()`. An override of a removed method is no longer called.
 
 ### Anthropic web-search citations on `laravel/ai` 1.4.1
 
@@ -151,7 +242,9 @@ the case this floor exists for.
 
 ### Wait creation at branch joins
 
-Run `php artisan migrate` before starting the new workers. The additive
+Run `php artisan migrate` before starting the new workers, with the old ones
+stopped: this release needs the
+[drained cutover](#required-for-every-upgrade-to-v0290). The additive
 `wait_generation` column starts existing runs at zero; it tracks creations, not
 open-wait counts, so no wait-count backfill is needed. Plan the table alteration
 for your database version and table size; older engines may copy or lock the
@@ -159,7 +252,7 @@ table. Replace all queue and recovery workers before relying on the guarantee.
 Code rollback can leave this column in place; do not drop it while new workers
 still run. The counter is removed with its run by existing retention.
 
-An explicit `DurableSwarmManager::wait()` in the released `pending` window before
+**BREAKING (#614):** an explicit `DurableSwarmManager::wait()` in the released `pending` window before
 the next durable step starts now throws `SwarmException`, with no new wait
 persisted. Register obligations before join release. Queued hierarchical
 continuations retain the released
@@ -186,11 +279,11 @@ Durable run [<run-id>] could not be resumed: waits on it kept changing; retry th
 Durable run [<run-id>] could not be resumed: the database kept reporting concurrency conflicts; retry the resume.
 ```
 
-The failed attempts leave the run paused. Retry resume. Inside an application
+**BREAKING (#621):** `resume()` throws `SwarmException` in these new cases. The failed attempts leave the run paused. Retry resume. Inside an application
 transaction on any database engine, a wait created between resume's scan and
 its run lock can trigger the fence. On MySQL `REPEATABLE READ`, a wait created
-and closed since an older snapshot always triggers the conservative fence,
-because that snapshot cannot refresh. Resume throws `SwarmException` without
+and closed since an older snapshot triggers the conservative fence when the locking
+scan finds no other open wait, because that snapshot cannot refresh. Resume throws `SwarmException` without
 changing the paused run:
 
 ```text
@@ -205,7 +298,7 @@ older application snapshot. Database concurrency
 errors inside application transactions still propagate for the application to
 handle by retrying its whole transaction.
 
-Ordinary declared waits and child-swarm intents now persist inside the step
+**BREAKING (#621):** ordinary declared waits and child-swarm intents now persist inside the step
 checkpoint transaction. A boundary persistence failure rolls back that step's
 checkpoint; retry/recovery can re-run the completed agent step, so application
 side effects must tolerate that repetition. Re-running the step spends its
@@ -234,7 +327,8 @@ no longer deadlock (#655; see
 
 **Rollout:** migrate first, then replace every wait creator, resumer (including
 web, console and application processes) and checkpoint executor with this
-version before relying on this guarantee. Mixed-version operation stays
+version before relying on this guarantee. For this release, do it as the
+[drained cutover](#required-for-every-upgrade-to-v0290). Mixed-version operation stays
 vulnerable. The existing `wait_generation` migration alone gives no protection;
 there is no additional migration in this fix. Store extenders overriding
 `resume()` must observe the generation before the wait scan and compare it with
@@ -253,9 +347,9 @@ require the [swarm_durable_waits] table for durable run inspection.` When a wait
 store now checks that its transaction can see every wait created on the run.
 Waits created before the migration are not stamped and are not counted.
 
-**Signals inside your own transaction (MySQL).** A `signal()` sent inside an
-application transaction that has already read can no longer move a run past a
-wait created since that read. It throws `SwarmException`, with
+**BREAKING (#635): signals inside your own transaction (MySQL).** A `signal()` sent inside an
+application transaction that has already read can no longer close the run's last
+visible wait and move the run past a wait created since that read. It throws `SwarmException`, with
 `Exceptions\DurableWaitSetChangedException` as `previous`, and nothing of the
 acceptance is kept:
 
@@ -284,7 +378,8 @@ overrides `createWait()` must keep stamping `creation_generation`.
 
 **Rollout:** run the migration, then replace every process that creates or
 closes waits (web, console, queue workers and application processes) before
-relying on this guarantee. A wait created by an older version is neither counted
+relying on this guarantee. For this release, do it as the
+[drained cutover](#required-for-every-upgrade-to-v0290). A wait created by an older version is neither counted
 in `wait_generation` nor stamped, so the store cannot see it as missing; mixed
 versions stay vulnerable.
 
@@ -351,7 +446,12 @@ package is downgraded its file is gone and it cannot be rolled back. Find its ba
 '2026_11_27_000001_add_open_wait_count_to_swarm_durable_runs'`, then run both options
 together, so only this migration is rolled back:
 `php artisan migrate:rollback --batch=<that batch> --path=vendor/builtbyberry/laravel-swarm/database/migrations/2026_11_27_000001_add_open_wait_count_to_swarm_durable_runs.php`
-(use the path of your published copy if you published the package's migrations). Check
+(use the path of your published copy if you published the package's migrations). A
+published copy was usually renamed to the date you published it, and the `migrations`
+table records that name, so the lookup above finds nothing unless your copy kept the
+original file name: find the row with
+`WHERE migration LIKE '%_add_open_wait_count_to_swarm_durable_runs'` instead, and pass
+your copy's path to `--path`. Check
 that `open_wait_count` is gone from the runs table before you downgrade. `--batch` alone
 would also roll back any other migration recorded in that batch, and `--path` alone may
 pick a later batch that does not contain this migration. If the column was left in
@@ -449,7 +549,7 @@ Custom and decorating stores:
 
 ### Tool input streaming and an opt-in live FinalAgent projection
 
-No migration. Two changes reach stream consumers (#649).
+No migration. Two changes reach stream consumers (#651).
 
 **New, opt-in stream event types.** Nothing changes unless you set
 `SWARM_STREAMING_TOOL_INPUT=true` (`swarm.streaming.tool_input.enabled`). With it
@@ -557,6 +657,12 @@ signatures when the class loads.
   run's entry can be removed. Report and swallow any storage error.
 
 `enqueueQueuedResume()` is unchanged.
+
+If you subclass the internal `DatabaseDurableOutbox`, two protected signatures
+changed, and an override with the old signature is refused when the class loads:
+`dispatchEntry(object $entry, array $knownConnections, DurableJobDispatcher $jobs): void`
+and
+`insert(DurableDispatchType $type, string $runId, array $payload, ?string $connection, ?string $queue, bool $directDispatch): int`.
 
 ### `swarm:relay` takes one overlap lease per lane
 
@@ -695,7 +801,7 @@ wait); the join runs once every wait is closed and every branch is done.
   its branch boundary, the run's history status stays `waiting` instead of
   `pending`. Monitoring that keyed on `pending` after one of these should read
   the durable run status instead.
-- **Custom `DurableRunStore` implementations**, and classes extending
+- **BREAKING for custom `DurableRunStore` implementations**, and classes extending
   `DatabaseDurableRunStore` that override `releaseWaitingRunForJoin()`,
   `recoverableWaitingJoins()` or `syncRunWaitSummary()`, must follow the same
   rules or keep the old behaviour silently: `releaseWaitingRunForJoin()` refuses
@@ -792,7 +898,7 @@ the continuation only while the run's durable coordination row is `pending`
 (released to its join); a stray or duplicate delivery is acknowledged and does
 nothing (#610).
 
-- **Custom `ClaimsQueuedRunExecution` history stores**, and classes extending
+- **BREAKING for custom `ClaimsQueuedRunExecution` history stores**, and classes extending
   `DatabaseRunHistoryStore` that override `acquireQueuedRunContinuationLease()`,
   must follow the same rule or keep letting a stray resume run the continuation
   early: take the continuation lease, fresh or as a crash reclaim, only while the
@@ -991,14 +1097,123 @@ runs, on every supported version — register `ToolFailed` listeners by exact na
 and they always fire. A bare `Event::fake()`, or a listener reached before
 Swarm's that returns `false`, leaves `laravel/ai`'s recovery in place.
 
-**If you publish `config/swarm.php` and run `config:cache`,** add
-`'native_tool_failure_policy' => env('SWARM_NATIVE_TOOL_FAILURE_POLICY', 'propagate'),`
-to your published copy and re-cache, or the environment variable has no effect.
+**If you run `config:cache`,** rebuild the cache with v0.29 installed. A published
+`config/swarm.php` without `native_tool_failure_policy` gets the package default,
+`env('SWARM_NATIVE_TOOL_FAILURE_POLICY', 'propagate')`, when the configuration is
+built; add the key to your copy only to change it there.
 
 Full reference, including what `recover` changes for exception-message handling,
 audit evidence and durable retry:
 [Error Handling](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/error-handling.md#native-tool-failures) and
 [Configuration](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/configuration.md#native-tool-failures).
+
+### Completed durable streaming runs reach the cold archive (#678)
+
+No migration and no configuration. A durable streaming run's final node, and every
+branch of a fan-out whose join completes the run, is now sealed when the run
+completes. Wherever `swarm:compact` is scheduled, they reach `swarm_cold_archives`
+(`swarm.tables.cold_archives`) when the window that holds them graduates; a
+scheduled run picks a bounded number of runs and skips quarantined ones. Before,
+they stayed in `swarm_stream_events`, where `swarm:prune` could remove them after
+the run's data TTL. A
+top-level `Topology::Parallel` run's branch events are still left unsealed. Cold
+rows have no `expires_at` and no history foreign key, and `swarm:prune` does not
+remove them, so cold rows added this way stay until your application deletes them. Give it an explicit retention
+policy; see
+[the retention horizon](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/operator-runbook-streaming-substrate.md#4-the-retention-horizon).
+
+### Rolling back to v0.28.x
+
+These steps come from the sections above. Steps 1 to 5 apply on database
+persistence; run them with the v0.29 application still installed and intact:
+
+1. **Release held branches** if you set
+   `swarm.durable.parallel.max_concurrent_branches`: set it to `null`, resume or
+   cancel any paused capped runs, run `swarm:recover`, and confirm
+   `swarm:health --durable` shows no held branches
+   ([Durable branch fan-out cap](#durable-branch-fan-out-cap-swarmdurableparallelmax_concurrent_branches)).
+2. **Settle waits on paused runs.** v0.28.x resumes a run paused in a signal or
+   child-swarm wait, outside a branch boundary, to `pending` and runs its next step
+   without the signal or the child's outcome (#592). Delivering a signal is not
+   enough on its own: a paused run's signal can be recorded without being accepted
+   (inside a database transaction, or with a custom store without
+   `AcceptsDurableSignals`). For each such run, check with
+   `php artisan swarm:inspect <run-id> --json` that its waits are closed (the signal
+   accepted, the child finished), or cancel the run.
+3. **Stop the new version** the way step 6 of the upgrade does: every process that
+   creates or closes durable waits. Then check again, since work can change until
+   the drain completes: for held branches (`swarm:health --durable`), and for open
+   waits on paused runs (adjust the table names to your configuration):
+
+   ```sql
+   select w.run_id, w.name
+   from swarm_durable_waits w
+   join swarm_durable_runs r on r.run_id = w.run_id
+   where w.status = 'waiting'
+     and r.status = 'paused'
+     and r.finished_at is null;
+   ```
+
+   and for open waits on runs waiting at a branch join, which v0.28.x releases to
+   the join without checking its waits once every branch is done (the query from
+   [A branch join waits for open waits](#a-branch-join-waits-for-open-waits)):
+
+   ```sql
+   select w.run_id, w.name
+   from swarm_durable_waits w
+   join swarm_durable_runs r on r.run_id = w.run_id
+   where w.status = 'waiting'
+     and r.status = 'waiting'
+     and r.finished_at is null
+     and exists (
+       select 1 from swarm_durable_branches b
+       where b.run_id = r.run_id and b.parent_node_id = r.current_node_id
+     );
+   ```
+
+   Settle or cancel any run either query lists with the v0.29 application, and run
+   both again, before you switch.
+4. **Roll back the `open_wait_count` migration** with the v0.29 package still
+   installed, as [Rolling back](#the-last-wait-close-always-continues-the-run-656)
+   in that section describes. Once the package is downgraded the migration file is
+   gone. If you published the package's migrations, find the row by its suffix
+   (`WHERE migration LIKE '%_add_open_wait_count_to_swarm_durable_runs'`) and pass
+   your copy's path, because a published copy usually carries the date you published
+   it, not `2026_11_27_000001`. Downgrading removes only the package's own file, so
+   remove your published copy yourself, in the same deployment as the downgrade: rolling back deletes its `migrations` row, so the next
+   `php artisan migrate` would run it again. If you leave the column in place
+   instead, run that section's recount during the drained re-upgrade, after
+   `php artisan migrate`.
+5. **Leave `wait_generation` and `creation_generation` in place.** v0.28.x does not
+   read or write either column. Do not drop `wait_generation` while a v0.29 worker
+   still runs.
+6. **Switch the application and its dependencies together.** Deploy v0.28.x with
+   application code that matches it. Only code written against v0.29's signatures
+   needs restoring: an application-bound `DurableOutbox` (v0.28.x's `enqueueStep()`
+   and `enqueueBranch()` return `void`, and it has no `settle()`), a store that
+   implements `AcceptsDurableSignals` or `ReleasesWaitingRunForFailure` (neither
+   exists in v0.28.x), a store override that writes `open_wait_count` (step 4 drops
+   the column), and an override in a subclass of the internal stores. A published
+   `config/swarm.php` copied from v0.29 references `NativeToolFailurePolicy`, which
+   v0.28.x does not have: restore your v0.28 copy, and rebuild any configuration
+   cache.
+7. **Replace `swarm:relay --daemon`** with a scheduled `swarm:relay` if you ran the
+   daemon: v0.28.x has no `--daemon` option.
+8. **Start v0.28.x.**
+
+What changes after the rollback, as the sections above describe:
+
+- Eager dispatch: jobs queued by v0.29 that run under v0.28 never delete their outbox
+  row; the relay reclaims it after the reservation timeout and dispatches a duplicate,
+  which does nothing while the first job holds its lease or once the run has moved
+  past that step.
+- Tool input events a run wrote are skipped when v0.28 replays a database stream log,
+  and come back as `SwarmUnknownEvent` from the cache store
+  ([Tool input streaming](#tool-input-streaming-and-an-opt-in-live-finalagent-projection)).
+- Signals delivered while a run is paused are again only recorded
+  ([Resuming a run that was paused while waiting](#resuming-a-run-that-was-paused-while-waiting)).
+- On `laravel/ai` 1.4 and later, a native tool that throws no longer fails the swarm
+  run by itself: `laravel/ai` hands the failure to the model, and the run can complete ([Native tool failures](#native-tool-failures-on-laravelai-14)).
 
 ## Upgrading to v0.28.1
 
