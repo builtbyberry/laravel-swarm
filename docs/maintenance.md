@@ -529,7 +529,10 @@ state change itself, so it commits the release and the continuation's outbox row
 together, like every other join release. Its queued-hierarchical resume is pushed
 by the next relay run, like normal queued-hierarchical join releases. Its
 step-durable continuation is pushed after commit when eager dispatch is enabled
-on a non-`sync` driver; otherwise it also waits for the relay. A failed eager
+on a connection eager dispatch pushes to (not the `sync` driver or a failover
+chain that can reach a `sync` connection; see
+[Durable Eager Dispatch](configuration.md#durable-eager-dispatch)); otherwise it
+also waits for the relay. A failed eager
 push leaves the reserved row for the relay after the reservation timeout.
 
 Prune-based retention is complementary to queue design, not a substitute for

@@ -528,8 +528,22 @@ With the flag on:
 - `queue()` `multi_worker` hierarchical runs get their branches pushed on commit,
   but the job that resumes the run after the branches join is still delivered by
   the relay, so those runs keep up to one relay interval at the join.
-- On the `sync` queue driver nothing is pushed eagerly (a push would run the
-  whole run inline, one step inside the next); those rows stay with the relay.
+- Nothing is pushed eagerly on the `sync` queue driver, or on a `failover`
+  connection whose push can fall through to a `sync` connection: a push there
+  would run the whole run inline, one step inside the next. Those rows stay with
+  the relay. A failover push tries its `connections` in order and moves on only
+  when one throws, so a `deferred`, `background` or `null` member (whose push
+  does not throw) ends the chain, and a `sync` member after it keeps the push
+  eager. Connection names are read as Laravel reads them. A connection name the
+  relay would not accept (one that is not a `queue.connections` key as stored,
+  such as `'1'`, or `''` unless a literal `''` key is configured) is pushed eagerly, whatever its driver, since the relay
+  would discard its row.
+- The `deferred` and `background` drivers are still pushed eagerly: the job runs
+  in the application after the response (in a process started after it, on
+  `background`), not on a worker.
+- A driver registered with `Queue::extend()` is not recognised, whatever queue
+  it builds, and neither is a `Queue::route()` or `Queue::forward()` that sends a
+  job without its own connection elsewhere.
 - After a deploy or rollback, restart queue workers as usual. Jobs queued by the
   new code and run by old workers simply never delete their row; the relay
   reclaims it after the timeout and dispatches a duplicate that does nothing. No

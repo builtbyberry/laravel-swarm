@@ -1131,7 +1131,11 @@ With `swarm.durable.eager_dispatch` (`SWARM_DURABLE_EAGER_DISPATCH`, default
 that wrote its outbox row commits, so a run no longer waits for the relay between
 steps. The job deletes its own outbox row once it acquires its lease, and the relay
 only picks up rows whose push was lost. Keep `swarm:relay` scheduled
-`everyMinute()`: it is the recovery path, not the delivery path. A second push of
+`everyMinute()`: on a connection eager dispatch pushes to, it is the recovery
+path, not the delivery path. On the `sync` driver, or a failover chain that can
+reach a `sync` connection, nothing is pushed eagerly and the relay delivers every
+step and branch; see
+[Durable Eager Dispatch](configuration.md#durable-eager-dispatch). A second push of
 the same step (eager plus relay) is a no-op, because a step can be leased only
 once.
 

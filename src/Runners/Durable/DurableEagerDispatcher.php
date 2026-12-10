@@ -20,6 +20,8 @@ use Illuminate\Support\Carbon;
 use RuntimeException;
 use Throwable;
 
+use function Illuminate\Support\enum_value;
+
 /**
  * Pushes a durable advance job the moment the swarm transaction that wrote its
  * outbox entry commits, instead of waiting for swarm:relay (swarm.durable.eager_dispatch).
@@ -69,13 +71,167 @@ class DurableEagerDispatcher
 
     /**
      * Whether an entry bound for this queue connection is written for direct
-     * dispatch. Never on the sync driver: a push there runs the job inline, so every
-     * step would run nested inside the previous one and inside whatever request
-     * committed it. Those entries stay plain relay entries, exactly as with the flag off.
+     * dispatch. Never on a connection that can run the job inline (runsInProcess()):
+     * a push there would run every step nested inside the previous one and inside
+     * whatever request committed it. Those entries stay plain relay entries, exactly
+     * as with the flag off. The deferred and background drivers are pushed as on any
+     * other connection.
      */
     public function directFor(?string $queueConnection): bool
     {
-        return $this->enabled() && $this->queueDriver($queueConnection) !== 'sync';
+        return $this->enabled() && ! $this->runsInProcess($queueConnection);
+    }
+
+    /**
+     * Whether a job pushed on this queue connection (null: queue.default) can run
+     * inline and the relay would deliver its row instead: the connection's driver is
+     * sync, or it is a failover connection whose push can fall through to a sync
+     * connection. A failover push tries its connections in order and moves on only
+     * when one throws, so the walk stops at a member whose push does not throw: one
+     * on the deferred, background or null driver (or a nested failover that reaches
+     * one first) ends the chain there, and a sync member after it is never reached.
+     * A member that cannot be resolved (missing or malformed config) throws in
+     * Laravel too, so the walk moves past it.
+     *
+     * A connection name the relay would refuse (DatabaseDurableOutbox compares the
+     * stored name strictly against the queue.connections keys, so `'1'` never
+     * matches, nor `''` unless a literal `''` key is configured) is answered false: a relay row for it would be discarded. Every
+     * other name is read as QueueManager reads it: an enum by its value, anything
+     * falsy as queue.default, then by its string form, and `null` always as the null
+     * driver. Decided from configuration alone, without resolving a queue, walking
+     * iteratively and looking each connection up once. A driver registered with
+     * Queue::extend() is not recognised here, whatever queue it builds, and neither is
+     * a Queue::route() or Queue::forward() that sends a job without its own
+     * connection elsewhere.
+     */
+    public function runsInProcess(?string $queueConnection): bool
+    {
+        // A config read that throws (a malformed queue config) leaves the push eager, as
+        // before this check: classification never fails the checkpoint.
+        try {
+            if ($queueConnection !== null
+                && ! in_array($queueConnection, array_keys((array) $this->config->get('queue.connections', [])), true)) {
+                return false;
+            }
+
+            $visited = [];
+            [$root, $members] = $this->classifyConnection($queueConnection, $visited);
+
+            if ($root !== self::FAILOVER) {
+                return $root === self::INLINE;
+            }
+
+            // Each frame: a failover connection's members and the next one to try.
+            /** @var list<array{0: list<mixed>, 1: int}> $frames */
+            $frames = [[$members, 0]];
+
+            while ($frames !== []) {
+                $top = count($frames) - 1;
+                $chain = $frames[$top][0];
+                $next = $frames[$top][1];
+
+                if ($next >= count($chain)) {
+                    // Every member can throw: this failover push throws, and the chain
+                    // above it moves on to its next member.
+                    array_pop($frames);
+
+                    continue;
+                }
+
+                $frames[$top][1] = $next + 1;
+                [$member, $members] = $this->classifyConnection($chain[$next], $visited);
+
+                if ($member === self::INLINE) {
+                    return true;
+                }
+
+                if ($member === self::TERMINAL) {
+                    // This push does not throw, so neither does any failover above it.
+                    return false;
+                }
+
+                if ($member === self::FAILOVER) {
+                    $frames[] = [$members, 0];
+                }
+            }
+
+            return false;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /** runsInProcess(): a sync connection, whose push runs the job inline. */
+    private const INLINE = 'inline';
+
+    /** runsInProcess(): a push that does not throw (deferred, background, null), ending a failover chain. */
+    private const TERMINAL = 'terminal';
+
+    /** runsInProcess(): a failover connection, whose members are walked in order. */
+    private const FAILOVER = 'failover';
+
+    /** runsInProcess(): any other connection, whose push may throw and fall through. */
+    private const MAY_THROW = 'may-throw';
+
+    /**
+     * Classify one connection name as runsInProcess() reads it. A connection already
+     * looked up in this walk (a shared member, or a cycle) adds nothing new, so it is
+     * treated as one that may throw; a missing or malformed connection throws in
+     * Laravel too.
+     *
+     * @param  array<string, true>  $visited
+     * @return array{0: string, 1: list<mixed>} the class, and a failover's members
+     */
+    private function classifyConnection(mixed $name, array &$visited): array
+    {
+        // As QueueManager::connection(): an enum by its value, anything falsy as the
+        // default connection; then looked up by its name as a string, as
+        // QueueManager::getConfig() interpolates it into the config key.
+        $name = enum_value($name) ?: $this->config->get('queue.default');
+
+        // No name, or the name `null`, is the null driver whatever is configured.
+        if ($name === null || $name === 'null') {
+            return [self::TERMINAL, []];
+        }
+
+        // A name that is not a scalar cannot name a connection.
+        if (! is_scalar($name)) {
+            return [self::MAY_THROW, []];
+        }
+
+        $name = (string) $name;
+
+        if (isset($visited[$name])) {
+            return [self::MAY_THROW, []];
+        }
+
+        $visited[$name] = true;
+
+        try {
+            $connection = $this->config->get("queue.connections.{$name}");
+        } catch (Throwable) {
+            return [self::MAY_THROW, []];
+        }
+
+        if (! is_array($connection)) {
+            return [self::MAY_THROW, []];
+        }
+
+        $driver = $connection['driver'] ?? null;
+
+        if ($driver === 'sync') {
+            return [self::INLINE, []];
+        }
+
+        if (in_array($driver, ['deferred', 'background', 'null'], true)) {
+            return [self::TERMINAL, []];
+        }
+
+        if ($driver === 'failover' && is_array($connection['connections'] ?? null)) {
+            return [self::FAILOVER, array_values($connection['connections'])];
+        }
+
+        return [self::MAY_THROW, []];
     }
 
     /**
@@ -164,8 +320,8 @@ class DurableEagerDispatcher
      * the job is pushed again one second later; a second delivery is a no-op, because
      * lease acquisition is a conditional update.
      *
-     * Only with eager dispatch on now and off the sync driver: with the flag off, a
-     * refused job behaves exactly as before.
+     * Only with eager dispatch on now and off a connection that can run jobs inline
+     * (directFor()): with the flag off, a refused job behaves exactly as before.
      *
      * @param  array<string, mixed>  $run  the run row read after the refused lease
      */
@@ -235,8 +391,8 @@ class DurableEagerDispatcher
      */
     protected function pushWhenRetryDue(array $row, CarbonInterface $attemptStartedAt, CarbonInterface $attemptEndedAt, ?string $queueConnection, int $redeliveries, callable $makeDelayedJob, string $describe): bool
     {
-        // directFor() is false with the flag off and on the sync driver, where a
-        // delayed push would run inline at once, again and again.
+        // directFor() is false with the flag off and on a connection that can run the
+        // job inline (sync), where a delayed push would run at once, again and again.
         if ($redeliveries >= self::MAX_RETRY_DUE_REDELIVERIES || ! $this->directFor($queueConnection)) {
             return false;
         }
@@ -367,13 +523,5 @@ class DurableEagerDispatcher
         if ($this->connection->transactionLevel() === 0) {
             $push();
         }
-    }
-
-    protected function queueDriver(?string $queueConnection): ?string
-    {
-        $name = $queueConnection ?? $this->config->get('queue.default');
-        $driver = is_string($name) ? $this->config->get("queue.connections.{$name}.driver") : null;
-
-        return is_string($driver) ? $driver : null;
     }
 }

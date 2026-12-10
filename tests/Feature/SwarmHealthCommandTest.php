@@ -24,6 +24,7 @@ use BuiltByBerry\LaravelSwarm\Persistence\CacheContextStore;
 use BuiltByBerry\LaravelSwarm\Persistence\CacheRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Persistence\CacheStreamEventStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseStreamEventStore;
+use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableEagerDispatcher;
 use Illuminate\Cache\ArrayStore;
 use Illuminate\Cache\Repository;
 use Illuminate\Console\OutputStyle;
@@ -755,6 +756,39 @@ describe('relay scheduling note', function (): void {
             ->and($eager['details'])->toStartWith('inactive')
             ->and($eager['details'])->toContain('sync', 'eager-health-sync')
             ->and($relay['details'])->toContain('only through swarm:relay');
+    });
+
+    test('with eager dispatch on over a failover chain that falls back to sync, health says nothing is pushed eagerly (#700)', function (): void {
+        config()->set('queue.connections.eager-health-sync', ['driver' => 'sync']);
+        config()->set('queue.connections.eager-health-failover', ['driver' => 'failover', 'connections' => ['eager-health-db', 'eager-health-sync']]);
+        config()->set('queue.connections.eager-health-db', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
+        config()->set('swarm.durable.queue.connection', 'eager-health-failover');
+        config()->set('swarm.durable.eager_dispatch', true);
+
+        Artisan::call('swarm:health', ['--durable' => true, '--json' => true]);
+        $checks = collect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['checks']);
+        $eager = $checks->firstWhere('component', 'Eager dispatch');
+        $relay = $checks->firstWhere('component', 'Relay scheduling');
+
+        expect($eager['status'])->toBe('note')
+            ->and($eager['details'])->toStartWith('inactive')
+            ->and($eager['details'])->toContain('eager-health-failover', 'sync driver', 'failover chain')
+            ->and($relay['details'])->toContain('only through swarm:relay');
+    });
+
+    test('with eager dispatch on and an empty durable connection name, health classifies the name a run stores, as the runtime does (#700)', function (): void {
+        config()->set('queue.connections.eager-health-sync', ['driver' => 'sync']);
+        config()->set('queue.connections.eager-health-db', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
+        config()->set('queue.connections.eager-health-failover', ['driver' => 'failover', 'connections' => ['eager-health-db', 'eager-health-sync']]);
+        config()->set('queue.default', 'eager-health-failover');
+        config()->set('swarm.durable.queue.connection', '');
+        config()->set('swarm.durable.eager_dispatch', true);
+
+        Artisan::call('swarm:health', ['--durable' => true, '--json' => true]);
+        $eager = collect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['checks'])->firstWhere('component', 'Eager dispatch');
+
+        expect(app(DurableEagerDispatcher::class)->directFor(''))->toBeTrue()
+            ->and($eager['details'])->toStartWith('on');
     });
 
     test('exit code is 0 when only the note row is present alongside clean checks', function (): void {

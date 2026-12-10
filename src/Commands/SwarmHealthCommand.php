@@ -316,8 +316,9 @@ class SwarmHealthCommand extends Command
 
     /**
      * The durable dispatch mode and the relay guidance that is true for it. Eager
-     * dispatch is reported as it takes effect: the flag is ignored on the sync queue
-     * driver, where every step and branch still waits for the relay. In every mode the
+     * dispatch is reported as it takes effect: the flag is ignored on the sync driver
+     * and on a failover chain that can reach it (DurableEagerDispatcher::runsInProcess()),
+     * where every step and branch still waits for the relay. In every mode the
      * relay may run on a schedule or as one long-lived --daemon process.
      *
      * @return list<array{component: string, driver: string, store: string, status: string, details: string}>
@@ -328,11 +329,12 @@ class SwarmHealthCommand extends Command
         $configured = $config->get('swarm.durable.queue.connection');
         $queueConnection = is_string($configured) && $configured !== '' ? $configured : null;
         $connectionName = $queueConnection ?? (string) $config->get('queue.default', 'sync');
-        $eager = $app->make(DurableEagerDispatcher::class)->directFor($queueConnection);
+        // Classified from the name a run stores, as the runtime classifies it.
+        $eager = $app->make(DurableEagerDispatcher::class)->directFor(is_string($configured) ? $configured : null);
 
         $eagerDetails = match (true) {
             $eager => "on (swarm.durable.eager_dispatch) — durable steps and branches on queue connection [{$connectionName}] are pushed when the transaction that makes them runnable commits",
-            $flag => "inactive — swarm.durable.eager_dispatch is on, but queue connection [{$connectionName}] uses the sync driver, so nothing is pushed eagerly and every step and branch waits for swarm:relay",
+            $flag => "inactive — swarm.durable.eager_dispatch is on, but queue connection [{$connectionName}] uses the sync driver or a failover chain that can fall back to one, so nothing is pushed eagerly and every step and branch waits for swarm:relay",
             default => 'off (swarm.durable.eager_dispatch) — each durable step and branch reaches the queue when swarm:relay drains its outbox row',
         };
 
