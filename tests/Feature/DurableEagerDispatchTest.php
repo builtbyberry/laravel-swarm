@@ -40,6 +40,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeParallelSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\ZeroDelayRetryDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\ZeroDelayRetryParallelDurableSwarm;
+use Illuminate\Config\Repository;
 use Illuminate\Contracts\Bus\Dispatcher;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Database\DatabaseTransactionsManager;
@@ -1188,6 +1189,282 @@ test('flag on: a sync queue connection keeps plain relay rows and pushes nothing
         ->and($rows)->toHaveCount(1)
         ->and($rows[0]->reserved_at)->toBeNull();
 });
+
+test('flag on: a failover connection that can fall back to sync keeps plain relay rows and pushes nothing (#700)', function (array $connections, ?string $connection): void {
+    eagerOn();
+    Queue::fake();
+
+    foreach ($connections as $name => $config) {
+        config()->set("queue.connections.{$name}", $config);
+    }
+
+    config()->set('swarm.durable.queue.connection', $connection);
+
+    if ($connection === null) {
+        config()->set('queue.default', 'eager-in-process');
+    }
+
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('task')->runId;
+
+    (new AdvanceDurableSwarm($runId, 0))->handle(app(DurableSwarmManager::class));
+
+    $rows = DB::table('swarm_durable_outbox')->where('run_id', $runId)->get();
+
+    expect(app(DurableEagerDispatcher::class)->directFor($connection))->toBeFalse()
+        ->and(eagerDirectJobs($runId))->toBe([])
+        ->and($rows)->toHaveCount(1)
+        ->and($rows[0]->reserved_at)->toBeNull();
+})->with([
+    'a failover chain falling back to sync' => [['eager-in-process' => ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-sync']], 'eager-redis' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default'], 'eager-sync' => ['driver' => 'sync']], 'eager-in-process'],
+    'a failover chain reaching sync through a nested failover' => [['eager-in-process' => ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-inner']], 'eager-inner' => ['driver' => 'failover', 'connections' => ['eager-db', 'eager-sync']], 'eager-redis' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default'], 'eager-db' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default'], 'eager-sync' => ['driver' => 'sync']], 'eager-in-process'],
+    'the default connection, when the swarm names none, a failover to sync' => [['eager-in-process' => ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-sync']], 'eager-redis' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default'], 'eager-sync' => ['driver' => 'sync']], null],
+]);
+
+test('flag on: a parallel fan-out on a failover connection that can fall back to sync keeps plain branch rows and pushes no branch (#700)', function (): void {
+    eagerOn();
+    Queue::fake();
+    config()->set('queue.connections.eager-redis', ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default']);
+    config()->set('queue.connections.eager-sync', ['driver' => 'sync']);
+    config()->set('queue.connections.eager-in-process', ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-sync']]);
+    config()->set('swarm.durable.queue.connection', 'eager-in-process');
+    $runId = FakeParallelSwarm::make()->dispatchDurable('parallel-task')->runId;
+
+    (new AdvanceDurableSwarm($runId, 0))->handle(app(DurableSwarmManager::class));
+
+    $branchRows = DB::table('swarm_durable_outbox')->where('run_id', $runId)->where('dispatch_type', 'branch')->get();
+
+    expect(eagerDirectBranchJobs($runId))->toBe([])
+        ->and($branchRows)->toHaveCount(3)
+        ->and($branchRows->whereNotNull('reserved_at'))->toHaveCount(0);
+});
+
+test('flag on: worker, deferred and background connections, and failover chains that cannot reach sync, are pushed directly as before (#700)', function (array $connections): void {
+    eagerOn();
+    Queue::fake();
+
+    foreach ($connections as $name => $config) {
+        config()->set("queue.connections.{$name}", $config);
+    }
+
+    config()->set('swarm.durable.queue.connection', 'eager-worker');
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('task')->runId;
+
+    (new AdvanceDurableSwarm($runId, 0))->handle(app(DurableSwarmManager::class));
+
+    $jobs = eagerDirectJobs($runId);
+
+    expect(app(DurableEagerDispatcher::class)->directFor('eager-worker'))->toBeTrue()
+        ->and($jobs)->toHaveCount(1)
+        ->and(eagerOutboxRow($jobs[0]->outboxEntryId)->reserved_at)->not->toBeNull();
+})->with([
+    'database' => [['eager-worker' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']]],
+    'redis' => [['eager-worker' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default']]],
+    // These run the job in the application after the response, not inline: still pushed.
+    'deferred' => [['eager-worker' => ['driver' => 'deferred']]],
+    'background' => [['eager-worker' => ['driver' => 'background']]],
+    'a failover chain falling back to deferred' => [['eager-worker' => ['driver' => 'failover', 'connections' => ['eager-db', 'eager-deferred']], 'eager-db' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default'], 'eager-deferred' => ['driver' => 'deferred']]],
+    'a failover chain of worker queues' => [['eager-worker' => ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-db']], 'eager-redis' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default'], 'eager-db' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']]],
+    // Classifier only: Laravel's own failover push does not guard against the cycle.
+    'a failover chain that lists itself' => [['eager-worker' => ['driver' => 'failover', 'connections' => ['eager-worker', 'eager-db']], 'eager-db' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']]],
+]);
+
+enum EagerQueueConnection: string
+{
+    case DefaultSync = 'eager-default-sync';
+}
+
+enum EagerQueueConnectionNumber: int
+{
+    case One = 1;
+}
+
+test('flag on: a connection Laravel reads as another name is classified as Laravel resolves it (#700)', function (array $chain, bool $direct): void {
+    eagerOn();
+    config()->set('queue.default', 'eager-default-sync');
+    config()->set('queue.connections.eager-default-sync', ['driver' => 'sync']);
+    config()->set('queue.connections.eager-db', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
+    config()->set('queue.connections.eager-chain', ['driver' => 'failover', 'connections' => $chain]);
+    config()->set('queue.connections.1', ['driver' => 'sync']);
+    // Configured as sync, so only the reserved-name rule makes `null` the null driver.
+    config()->set('queue.connections.null', ['driver' => 'sync']);
+
+    expect(app(DurableEagerDispatcher::class)->directFor('eager-chain'))->toBe($direct);
+})->with([
+    // QueueManager::connection() reads an empty member as queue.default.
+    'a null member falls back to the default (sync)' => [['eager-db', null], false],
+    'an empty member falls back to the default (sync)' => [['eager-db', ''], false],
+    'an enum member naming a sync connection' => [['eager-db', EagerQueueConnection::DefaultSync], false],
+    // The name `null` is always the null driver, whatever it is configured as.
+    'the reserved name null' => [['eager-db', 'null'], true],
+    'an int-backed enum member naming a sync connection' => [['eager-db', EagerQueueConnectionNumber::One], false],
+    // Anything falsy falls back to the default; anything else is looked up by its name
+    // as a string, as QueueManager::getConfig() interpolates it.
+    'an empty array member falls back to the default (sync)' => [['eager-db', []], false],
+    'a float zero member falls back to the default (sync)' => [['eager-db', 0.0], false],
+    'a true member names connection 1 (sync)' => [['eager-db', true], false],
+    'a float one member names connection 1 (sync)' => [['eager-db', 1.0], false],
+]);
+
+test('flag on: a failover graph with shared members is classified with each connection looked up once (#700)', function (): void {
+    eagerOn();
+    config()->set('queue.connections.eager-worker', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
+
+    // 14 levels, each listing the next level twice: walked path by path, the worker
+    // connection at the bottom would be looked up 2^14 times.
+    for ($level = 0; $level < 14; $level++) {
+        $next = $level === 13 ? 'eager-worker' : 'eager-level-'.($level + 1);
+        config()->set("queue.connections.eager-level-{$level}", ['driver' => 'failover', 'connections' => [$next, $next]]);
+    }
+
+    $config = new class(config()->all()) extends Repository
+    {
+        public int $reads = 0;
+
+        public function get($key, $default = null)
+        {
+            $this->reads++;
+
+            return parent::get($key, $default);
+        }
+    };
+    $dispatcher = app()->make(DurableEagerDispatcher::class, ['config' => $config]);
+
+    expect($dispatcher->directFor('eager-level-0'))->toBeTrue()
+        // One read each for the flag and the relay's connection names, then one per connection.
+        ->and($config->reads)->toBe(17);
+});
+
+test('flag on: an int-backed enum default set through the queue manager is classified as Laravel resolves it (#700)', function (): void {
+    eagerOn();
+    config()->set('queue.connections.1', ['driver' => 'sync']);
+    app('queue')->setDefaultDriver(EagerQueueConnectionNumber::One);
+
+    expect(config('queue.default'))->toBe(1)
+        ->and(app(DurableEagerDispatcher::class)->directFor(null))->toBeFalse();
+});
+
+test('flag on: a connection name the relay would refuse is pushed directly as before, not left to a relay that discards its row (#700)', function (string $connection): void {
+    eagerOn();
+    config()->set('queue.default', 'eager-default-sync');
+    config()->set('queue.connections.eager-default-sync', ['driver' => 'sync']);
+    config()->set('queue.connections.eager-redis', ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default']);
+    // The key 1 is an int in queue.connections, so the relay's strict check never matches '1'.
+    config()->set('queue.connections.1', ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-default-sync']]);
+
+    expect(app(DurableEagerDispatcher::class)->directFor($connection))->toBeTrue();
+})->with([
+    'a numeric name' => ['1'],
+    'an empty name, read by Laravel as the sync default' => [''],
+]);
+
+test('flag on: a numeric connection name whose own driver is sync is pushed directly, since the relay would discard its row (#700)', function (): void {
+    eagerOn();
+    config()->set('queue.connections.1', ['driver' => 'sync']);
+
+    expect(app(DurableEagerDispatcher::class)->directFor('1'))->toBeTrue();
+});
+
+test('flag on: a failover member whose config cannot be read is passed over, not thrown on (#700)', function (string $member): void {
+    eagerOn();
+    config()->set('queue.connections.eager-bad', new SplFixedArray(1));
+    config()->set('queue.connections.eager-sync', ['driver' => 'sync']);
+    config()->set('queue.connections.eager-chain', ['driver' => 'failover', 'connections' => [$member, 'eager-sync']]);
+
+    // Laravel's failover push fails on that member too and falls through to sync.
+    expect(app(DurableEagerDispatcher::class)->directFor('eager-chain'))->toBeFalse();
+})->with([
+    'a connection config that is not an array' => ['eager-bad'],
+    'a dotted name through a config that is not an array' => ['eager-bad.child'],
+]);
+
+test('flag on: a nested failover whose every member can throw passes the push on to the next member of its parent (#700)', function (): void {
+    eagerOn();
+    config()->set('queue.connections.eager-sync', ['driver' => 'sync']);
+    config()->set('queue.connections.eager-inner', ['driver' => 'failover', 'connections' => ['eager-missing']]);
+    config()->set('queue.connections.eager-chain', ['driver' => 'failover', 'connections' => ['eager-inner', 'eager-sync']]);
+
+    expect(app(DurableEagerDispatcher::class)->directFor('eager-chain'))->toBeFalse();
+});
+
+test('flag on: a failover chain stops at a member whose push does not throw, so a sync member after it is never reached and the push stays eager (#700)', function (array $members): void {
+    eagerOn();
+    config()->set('queue.connections.eager-deferred', ['driver' => 'deferred']);
+    config()->set('queue.connections.eager-background', ['driver' => 'background']);
+    config()->set('queue.connections.eager-null-driver', ['driver' => 'null']);
+    config()->set('queue.connections.eager-sync', ['driver' => 'sync']);
+    config()->set('queue.connections.eager-inner', ['driver' => 'failover', 'connections' => ['eager-deferred', 'eager-sync']]);
+    config()->set('queue.connections.eager-chain', ['driver' => 'failover', 'connections' => $members]);
+
+    expect(app(DurableEagerDispatcher::class)->directFor('eager-chain'))->toBeTrue();
+})->with([
+    'deferred before sync' => [['eager-deferred', 'eager-sync']],
+    'background before sync' => [['eager-background', 'eager-sync']],
+    'a null-driver connection before sync' => [['eager-null-driver', 'eager-sync']],
+    'the reserved name null before sync' => [['null', 'eager-sync']],
+    'a nested failover that stops at deferred, before sync' => [['eager-inner', 'eager-sync']],
+]);
+
+/**
+ * A config repository that records the keys read and throws on the ones named.
+ *
+ * @param  list<string>  $throwOn
+ */
+function eagerRecordingConfig(array $throwOn = []): Repository
+{
+    return new class(config()->all(), $throwOn) extends Repository
+    {
+        /** @var list<string> */
+        public array $keys = [];
+
+        /**
+         * @param  array<string, mixed>  $items
+         * @param  list<string>  $throwOn
+         */
+        public function __construct(array $items, private array $throwOn)
+        {
+            parent::__construct($items);
+        }
+
+        public function get($key, $default = null)
+        {
+            $this->keys[] = is_string($key) ? $key : '';
+
+            if (in_array($key, $this->throwOn, true)) {
+                throw new UnexpectedValueException("config [{$key}] cannot be read");
+            }
+
+            return parent::get($key, $default);
+        }
+    };
+}
+
+test('flag on: a config read that throws during classification leaves the push eager, as before (#700)', function (): void {
+    eagerOn();
+    config()->set('queue.connections.eager-sync', ['driver' => 'sync']);
+    config()->set('queue.connections.eager-chain', ['driver' => 'failover', 'connections' => ['', 'eager-sync']]);
+    $config = eagerRecordingConfig(['queue.default']);
+    $dispatcher = app()->make(DurableEagerDispatcher::class, ['config' => $config]);
+
+    expect($dispatcher->directFor('eager-chain'))->toBeTrue()
+        ->and($config->keys)->toContain('queue.default');
+});
+
+test('with the flag off no queue config is read (#700)', function (): void {
+    config()->set('swarm.durable.eager_dispatch', false);
+    config()->set('queue.connections.eager-sync', ['driver' => 'sync']);
+    $config = eagerRecordingConfig();
+    $dispatcher = app()->make(DurableEagerDispatcher::class, ['config' => $config]);
+
+    expect($dispatcher->directFor('eager-sync'))->toBeFalse()
+        ->and(array_values(array_filter($config->keys, fn (string $key): bool => str_starts_with($key, 'queue'))))->toBe([]);
+});
+
+test('with the flag off nothing is direct, whatever the connection (#700)', function (string $driver): void {
+    config()->set('swarm.durable.eager_dispatch', false);
+    config()->set('queue.connections.eager-any', ['driver' => $driver]);
+
+    expect(app(DurableEagerDispatcher::class)->directFor('eager-any'))->toBeFalse();
+})->with(['database', 'redis', 'sync', 'deferred', 'background']);
 
 test('an ordinary after-child-intent crash commits its wait and recovers once without a parent step', function (bool $capture): void {
     eagerOn();

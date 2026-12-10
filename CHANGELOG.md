@@ -951,6 +951,31 @@ Durable real-time dispatch and relay cost — with the opt-in `swarm.durable.eag
   picked up by `swarm:recover`: cancel the durable parent with `swarm:cancel` and
   dispatch those runs again.
 
+- **Eager dispatch no longer pushes onto a failover connection that can fall back
+  to the sync driver (#700).** With `swarm.durable.eager_dispatch` on, only a
+  connection whose own driver is `sync` was left to the relay. A `failover`
+  connection whose push can fall through to a `sync` connection (followed in
+  order through nested failovers, each connection once) now gets plain relay
+  rows too, instead of a push that could run the whole run inline, one step
+  inside the next. A chain stops at a member whose push does not throw
+  (`deferred`, `background`, the null driver), so a `sync` member after one of
+  those stays eager. Connection names are read as Laravel reads them: an enum by
+  its value, a falsy name as the default connection, any other name by its
+  string form, and the reserved name `null` always as the null driver. Two
+  configurations change: a connection named `null` configured with the `sync`
+  driver is now pushed eagerly (Laravel resolves it to the null driver), and so
+  is a connection name the relay would not accept (such as `''` unless a
+  literal `''` key is configured), or `'1'` for a
+  `queue.connections` key `1` with the `sync` driver, which was left to a relay
+  that discarded its row. A default set through `Queue::setDefaultDriver()`
+  with an int-backed enum naming a `sync` connection is now read as Laravel
+  reads it and left to the relay. The `deferred` and `background` drivers are still
+  pushed eagerly. The check reads `queue.connections` only: a driver registered
+  with `Queue::extend()`, and a `Queue::route()` or `Queue::forward()` that sends
+  a job elsewhere, are not recognised. `swarm:health --durable` reports these
+  failover connections as inactive, and classifies the durable connection name
+  exactly as a run stores it. The flag-off path is unchanged.
+
 ### Known issues
 
 - **A step checkpoint can move a run past one of its open waits (#658, issue open).**

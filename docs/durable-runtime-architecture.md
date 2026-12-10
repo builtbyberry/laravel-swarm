@@ -109,7 +109,9 @@ precision: a lease that had not ended before the attempt began rules it out, and
 an attempt that straddled the second the retry fell due is pushed again in one
 second. The job does not know which retry it was pushed for, so an old delivery
 waits for whatever retry is scheduled now; it never runs one early. This happens
-only with the flag on, off the `sync` driver, when the retry is due within the
+only with the flag on, on a connection eager dispatch pushes to (not the `sync`
+driver or a failover chain that can reach a `sync` connection; see
+[Durable Eager Dispatch](configuration.md#durable-eager-dispatch)), when the retry is due within the
 reservation timeout, and at most three times per job. Otherwise, or if that push
 is lost, the relay's stale reclaim delivers the row as before. The bundled store
 re-reads the retry gate on the write connection, since a refused lease changes no
