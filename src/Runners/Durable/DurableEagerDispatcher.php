@@ -122,11 +122,13 @@ class DurableEagerDispatcher
             }
 
             // Each frame: a failover connection's members and the next one to try.
+            /** @var list<array{0: list<mixed>, 1: int}> $frames */
             $frames = [[$members, 0]];
 
             while ($frames !== []) {
                 $top = count($frames) - 1;
-                [$chain, $next] = $frames[$top];
+                $chain = $frames[$top][0];
+                $next = $frames[$top][1];
 
                 if ($next >= count($chain)) {
                     // Every member can throw: this failover push throws, and the chain
