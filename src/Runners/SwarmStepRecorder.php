@@ -180,7 +180,12 @@ class SwarmStepRecorder
 
         if ($storeContext) {
             $this->verifyOwnership($state);
-            $state->contextStore->put($this->capture->activeContext($state->context), $state->ttlSeconds);
+
+            if ($state->persistContext !== null) {
+                ($state->persistContext)($state->context);
+            } else {
+                $state->contextStore->put($this->capture->activeContext($state->context), $state->ttlSeconds);
+            }
         }
 
         if ($storeArtifacts && $this->capture->capturesArtifacts()) {

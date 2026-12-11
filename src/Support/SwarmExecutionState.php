@@ -41,6 +41,14 @@ class SwarmExecutionState
          */
         public readonly ?string $queueHierarchicalParallelCoordination = null,
         ?NativeAgentSettingsAttempt $nativeSettingsAttempt = null,
+        /**
+         * When set, a step's context is written back through this instead of
+         * `$contextStore->put()`. A durable step sets it so the write keeps what a wait
+         * closer committed while the step ran (#652).
+         *
+         * @var (Closure(RunContext): mixed)|null
+         */
+        public readonly ?Closure $persistContext = null,
     ) {
         $this->nativeSettingsAttempt = $nativeSettingsAttempt ?? new NativeAgentSettingsAttempt;
     }

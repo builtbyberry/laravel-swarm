@@ -8,7 +8,7 @@ Native provider activity is preserved on supported streaming paths; see
 [![Latest Version on Packagist](https://img.shields.io/packagist/v/builtbyberry/laravel-swarm.svg)](https://packagist.org/packages/builtbyberry/laravel-swarm)
 [![Total Downloads](https://img.shields.io/packagist/dt/builtbyberry/laravel-swarm.svg)](https://packagist.org/packages/builtbyberry/laravel-swarm)
 [![Tests](https://github.com/builtbyberry/laravel-swarm/actions/workflows/tests.yml/badge.svg)](https://github.com/builtbyberry/laravel-swarm/actions/workflows/tests.yml)
-[![Nightly (Laravel 13.x-dev / AI 1.x-dev)](https://github.com/builtbyberry/laravel-swarm/actions/workflows/nightly.yml/badge.svg)](https://github.com/builtbyberry/laravel-swarm/actions/workflows/nightly.yml)
+[![Nightly (Laravel 13.x-dev / AI stable)](https://github.com/builtbyberry/laravel-swarm/actions/workflows/nightly.yml/badge.svg)](https://github.com/builtbyberry/laravel-swarm/actions/workflows/nightly.yml)
 [![License](https://img.shields.io/packagist/l/builtbyberry/laravel-swarm.svg)](https://packagist.org/packages/builtbyberry/laravel-swarm)
 [![PHP Version Require](https://img.shields.io/packagist/dependency-v/builtbyberry/laravel-swarm/php.svg)](https://packagist.org/packages/builtbyberry/laravel-swarm)
 [![Documentation](https://img.shields.io/badge/docs-swarm.builtbyberry.com-2563eb.svg)](https://swarm.builtbyberry.com)
@@ -64,7 +64,7 @@ decisions remain outside this input surface. See
 ## Requirements
 
 - PHP **^8.4**
-- Laravel **^13.16** (requires `illuminate/json-schema` **^13.16**)
+- Laravel **^13.46.0** (requires `illuminate/concurrency` **^13.46.0**; [why 13.46.0](UPGRADING.md#laravel-13460-is-now-the-minimum))
 - `laravel/ai` **^1.0**
 
 PHP **^8.4** is supported alongside PHP 8.5. As of **v0.27.0**, the official `laravel/ai` requirement is **^1.0**. Upgrade the dependency and Swarm together; see [UPGRADING.md](UPGRADING.md#upgrading-to-v0270).
@@ -73,6 +73,11 @@ Before upgrading to v0.28, follow the required migration, worker-restart,
 `APP_KEY`, and config-cache steps in
 [UPGRADING.md](UPGRADING.md#upgrading-to-v0280), and preview the explicit
 `0.27-to-0.28` [upgrade recipe](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/upgrade-assistant.md#swarm-v028-recipe).
+
+Before upgrading to v0.29, update Laravel to 13.46.0 or later and follow the
+durable-wait migration rollout in [UPGRADING.md](UPGRADING.md#upgrading-to-v0290),
+and preview the explicit `0.28-to-0.29`
+[upgrade recipe](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/upgrade-assistant.md#swarm-v029-recipe).
 
 **No special stability configuration is required.** Laravel AI 1.0 is a stable release, so this package declares `"minimum-stability": "stable"` and installs cleanly into an application that does the same.
 
@@ -368,7 +373,10 @@ Vercel AI SDK and AG-UI clients can reuse Laravel AI's native encoders through
 the default-off Swarm adapter. The workflow projection supports every live
 topology, including enabled process-parallel multiplexing, without inventing a
 global branch order. The final-agent projection is sequential-only and buffers
-until workflow success. See [Vercel and AG-UI protocol projection](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/native-chat-protocols.md)
+until workflow success; opt in with `swarm.streaming.native_protocols.final_agent_live`
+to stream the final step's text (and, with `swarm.streaming.tool_input.enabled`
+also on, its tool input) live when no step or output guardrail can still reject
+them. See [Vercel and AG-UI protocol projection](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/native-chat-protocols.md)
 for examples, identity rules, capture behavior, replay authorization, and exact
 approval/error limits.
 
@@ -436,13 +444,22 @@ Schedule::command('swarm:recover')->everyFiveMinutes()->withoutOverlapping(max(1
 Schedule::command('swarm:prune')->daily();         // retention: removes expired persistence rows
 ```
 
-Both operational commands also own a finite atomic lease, so manual and
-supervisor invocations are protected too. The default one-hour lease must exceed
-your worst-case command duration. File-cache locks cover one host only; multi-host
+Both operational commands also own finite atomic leases, so manual and
+supervisor invocations are protected too: `swarm:recover` holds one for its
+sweep, and `swarm:relay` holds one per outbox lane only while that lane drains a
+batch. The default one-hour lease must exceed the worst-case recovery sweep and
+relay drain batch. File-cache locks cover one host only; multi-host
 deployments require a shared atomic default cache store, or must set
 `SWARM_COMMAND_OVERLAP_STORE` when the default is unsuitable. Override the
 duration with `SWARM_COMMAND_OVERLAP_LEASE_SECONDS`. See
 [Command overlap leases](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#command-overlap-leases).
+
+Instead of the `swarm:relay` schedule entry, you can run the relay as one
+long-lived process under a supervisor, in the style of `queue:work`:
+`php artisan swarm:relay --daemon`. It polls continuously with an adaptive sleep,
+pauses in maintenance mode unless `--force`, and must be restarted on every
+deploy. Do not also schedule `swarm:relay` for the same lanes. See
+[Daemon relay](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay).
 
 Start with [Durable Execution](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md), then use the topic guides for [waits and signals](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md), [retries and progress](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-retries-and-progress.md), [child swarms](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-child-swarms.md), and [webhooks](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-webhooks.md).
 
@@ -464,7 +481,7 @@ final class ClaimsReview implements Swarm
 }
 ```
 
-It streams on **every durable topology** — sequential, hierarchical, static_hierarchical, and parallel (including fan-out branches) — with each node's attempt voided-and-retried cleanly on crash-resume (the same append-only causal-log fold the live substrate uses). The hierarchical coordinator streams structural events; token-streaming the coordinator is a follow-up. Declaring the attribute on a topology not yet wired for streaming fails loud at dispatch. An operator kill-switch (`SWARM_DURABLE_STREAMING_ENABLED=false`) pauses emission fleet-wide without a redeploy, safely mid-run. See [Durable Execution — per-node streaming](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md#durable-per-node-streaming).
+It streams on **every durable topology** — sequential, hierarchical, static_hierarchical, and parallel (including fan-out branches) — with each node's attempt voided-and-retried cleanly on crash-resume (the same append-only causal-log fold the live substrate uses). The hierarchical coordinator streams structural events; token-streaming the coordinator is a follow-up. Declaring the attribute on a topology not yet wired for streaming fails loud at dispatch. If the stream table runs hot, turn on [batched writes](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md#batched-causal-log-writes) (`SWARM_DURABLE_STREAM_BATCHING=true`) first. An operator kill-switch (`SWARM_DURABLE_STREAMING_ENABLED=false`) pauses emission fleet-wide without a redeploy, safely mid-run. See [Durable Execution — per-node streaming](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md#durable-per-node-streaming).
 
 ### Operator control contract (v0.16.0)
 
@@ -682,11 +699,14 @@ Use [Persistence And History](https://github.com/builtbyberry/laravel-swarm/blob
 - Set `SWARM_CAPTURE_ACTIVE_CONTEXT=true` for queued and durable swarms.
 - Size queue worker timeouts and queue `retry_after` above the longest expected provider call.
 - Schedule `swarm:relay` every minute for durable execution, the audit outbox,
-  and terminal workflow callbacks. One schedule covers all three lanes. Without
-  it, durable runs stall after the first step, queued audit failures accumulate
+  and terminal workflow callbacks. One schedule covers all three lanes; for
+  faster durable steps turn on eager dispatch rather than running it more often.
+  Without it, durable runs stall after the first step (with eager dispatch on,
+  only lost pushes and relay-driven work), queued audit failures accumulate
   without retry, and enabled terminal callbacks remain pending. Use
   `swarm:relay --type=audit` or `swarm:relay --type=callback` to drain one lane
-  during focused recovery. See [Durable Execution](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md),
+  during focused recovery. To poll without a framework boot per tick, run
+  `swarm:relay --daemon` under a supervisor instead of the schedule entry. See [Durable Execution](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md),
   [Audit Evidence Contract](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/audit-evidence-contract.md), and
   [Terminal workflow callbacks](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/error-handling.md#terminal-workflow-callbacks).
 - Run `php artisan migrate` on database persistence to create `swarm_audit_outbox` — required for the v0.5 default `SWARM_AUDIT_FAILURE_POLICY=queue` (sink failures persist for retry instead of being silently dropped). Cache persistence detects the missing outbox and falls back to log-and-swallow automatically.

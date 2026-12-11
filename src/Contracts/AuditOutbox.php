@@ -35,9 +35,10 @@ interface AuditOutbox
     /**
      * Claim pending records and re-attempt emission through the bound sink.
      *
-     * On successful emit, the record is deleted. On transient failure, the
-     * attempt count increments and the reservation is released. After
-     * swarm.audit.outbox.max_attempts the row's status moves to 'dead_letter'.
+     * For a claim still owned by this drain, a successful emit deletes the row.
+     * A failed emit increments attempts on any surviving row. Only the owner
+     * releases the reservation or moves the row to 'dead_letter' when its
+     * claimed attempt reaches swarm.audit.outbox.max_attempts.
      */
     public function drain(int $limit = 100): AuditDrainResult;
 

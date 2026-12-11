@@ -76,14 +76,21 @@ final class ParallelProcessStreamTransport
         // PHP worker itself instead of orphaning it on cancellation.
         $command = [php_binary(), artisan_binary(), 'invoke-serialized-closure'];
         $running = [];
+        // Every supported Laravel signs the child's result with the key passed in its
+        // environment; the wire protocol is linked in ParallelProcessResultEnvelope.
+        $resultKeys = [];
 
         try {
             foreach ($workers as $branchId => $worker) {
+                $resultKey = bin2hex(random_bytes(32));
+                $resultKeys[$branchId] = $resultKey;
+                // Keep the result key out of the serialized task and its context.
                 $task = static fn (): array => $worker($endpoint, $token, $deadline, $maxFrameBytes);
                 $remainingSeconds = max(1, (int) ceil(($deadline - (float) hrtime(true)) / 1_000_000_000));
                 $running[$branchId] = $this->processes->newPendingProcess()
                     ->path(base_path())
                     ->env([
+                        'LARAVEL_CONCURRENCY_HMAC_KEY' => $resultKey,
                         '__LARAVEL_CONTEXT' => json_encode(Context::dehydrate()),
                         'LARAVEL_INVOKABLE_CLOSURE' => base64_encode(serialize(new SerializableClosure($task))),
                     ])
@@ -109,6 +116,7 @@ final class ParallelProcessStreamTransport
             maxFrameBytes: $maxFrameBytes,
             deadline: $deadline,
             cancelGraceMilliseconds: $cancelGraceMilliseconds,
+            resultKeys: $resultKeys,
         );
     }
 

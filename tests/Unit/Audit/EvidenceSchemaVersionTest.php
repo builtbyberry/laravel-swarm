@@ -75,6 +75,8 @@ const AUDIT_CATEGORIES = [
     'command.prune',
     'command.recover',
     'command.relay',
+    'command.relay_daemon',
+    'command.relay_lease_release',
     'command.resume',
     // webhook.*
     'webhook.signal_received',

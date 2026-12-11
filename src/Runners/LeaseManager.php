@@ -57,34 +57,28 @@ class LeaseManager
             return;
         }
 
-        $stepTimeout = max(1, (int) ($fresh['step_timeout_seconds'] ?? 300));
-        $token = $this->durableRuns->acquireLease($runId, (int) $fresh['next_step_index'], $stepTimeout);
+        $lease = self::acquireCoordinationLease($this->durableRuns, $fresh);
 
-        if ($token === null) {
+        if ($lease === null) {
             return;
         }
 
-        $this->durableRuns->markFailed($runId, $token, $this->capture->failureArray($exception));
+        $this->durableRuns->markFailed($runId, $lease['token'], $this->capture->failureArray($exception));
     }
 
     /**
-     * Mark the coordination run completed inside a freshly acquired durable
-     * lease. No-op when no durable row exists or another worker holds the
-     * lease.
+     * Take the durable lease on a run's coordination row so a queued-hierarchical
+     * continuation can settle it: at its current step, for its step timeout. Null when
+     * another holder has the lease or the row cannot be leased.
+     *
+     * @param  array<string, mixed>  $run  The durable run row, as DurableRunStore::find() returns it.
+     * @return array{token: string, step_timeout: int}|null
      */
-    public function markCoordinationRunCompleted(string $runId): void
+    public static function acquireCoordinationLease(DurableRunStore $durableRuns, array $run): ?array
     {
-        $fresh = $this->durableRuns->find($runId);
+        $stepTimeout = max(1, (int) ($run['step_timeout_seconds'] ?? 300));
+        $token = $durableRuns->acquireLease((string) $run['run_id'], (int) $run['next_step_index'], $stepTimeout);
 
-        if ($fresh === null) {
-            return;
-        }
-
-        $stepTimeout = max(1, (int) ($fresh['step_timeout_seconds'] ?? 300));
-        $token = $this->durableRuns->acquireLease($runId, (int) $fresh['next_step_index'], $stepTimeout);
-
-        if ($token !== null) {
-            $this->durableRuns->markCompleted($runId, $token);
-        }
+        return $token === null ? null : ['token' => $token, 'step_timeout' => $stepTimeout];
     }
 }

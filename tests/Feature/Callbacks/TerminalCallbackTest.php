@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use BuiltByBerry\LaravelSwarm\Audit\SwarmAuditDispatcher;
+use BuiltByBerry\LaravelSwarm\Commands\SwarmRelayCommand;
 use BuiltByBerry\LaravelSwarm\Contracts\CallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\ReadableCallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
@@ -1708,7 +1709,7 @@ it('reports callback delivery health as ok when enabled with no failures and war
     Artisan::call('swarm:health', ['--json' => true]);
     $ok = collect(json_decode(Artisan::output(), true)['checks'] ?? [])->firstWhere('component', 'Callback delivery');
     expect($ok['status'])->toBe('ok')
-        ->and($ok['details'])->not->toContain('is swarm:relay scheduled?');
+        ->and($ok['details'])->not->toContain(SwarmRelayCommand::NOT_RUNNING_HINT);
 
     // warning: a dead-lettered row present.
     callbackTable()->insert([
@@ -1719,4 +1720,53 @@ it('reports callback delivery health as ok when enabled with no failures and war
     Artisan::call('swarm:health', ['--json' => true]);
     $warn = collect(json_decode(Artisan::output(), true)['checks'] ?? [])->firstWhere('component', 'Callback delivery');
     expect($warn['status'])->toBe('warning');
+});
+
+it('delivers the reclaimed job when the first relay push fails late', function (): void {
+    Bus::fake();
+    config()->set('swarm.callbacks.reservation_timeout_seconds', 2);
+    $second = callbackOutbox();
+    $second->register('late-push', CallbackSlot::Then, function (): void {
+        cache()->increment('cb:late-push');
+    });
+    $second->settle('late-push', new SwarmTerminalContext('late-push', CallbackSlot::Then, 'App\\Swarms\\S'));
+
+    $bus = Mockery::mock(BusDispatcher::class);
+    $reclaim = null;
+    $bus->shouldReceive('dispatch')->once()->andReturnUsing(function () use ($second, &$reclaim): never {
+        $this->travel(3)->seconds();
+        $reclaim = $second->drain(1);
+
+        throw new RuntimeException('first push failed');
+    });
+    $first = new DatabaseCallbackDeliveryOutbox(
+        DB::connection(), config(), app(SwarmPersistenceCipher::class), $bus, app(SwarmAuditDispatcher::class),
+    );
+
+    $this->freezeSecond();
+    $result = $first->drain(1);
+    expect($result->failed)->toBe(1)->and($reclaim?->reclaimed)->toBe(1);
+    Bus::dispatched(DeliverSwarmCallback::class)->sole()->handle($second);
+
+    expect((int) cache()->get('cb:late-push'))->toBe(1);
+    expect(callbackTable()->where('run_id', 'late-push')->exists())->toBeFalse();
+});
+
+it('allows a subclass to release a pending callback with the three argument form', function (): void {
+    $outbox = new class(DB::connection(), config(), app(SwarmPersistenceCipher::class), Bus::fake(), app(SwarmAuditDispatcher::class)) extends DatabaseCallbackDeliveryOutbox
+    {
+        public function release(int $id, string $token): void
+        {
+            $this->releaseClaimAfterDispatchFailure($id, $token, 'legacy push failure');
+        }
+    };
+    $outbox->register('legacy-release', CallbackSlot::Then, static fn () => null);
+    $outbox->settle('legacy-release', new SwarmTerminalContext('legacy-release', CallbackSlot::Then, 'App\Swarms\S'));
+    $outbox->drain();
+    $row = callbackTable()->where('run_id', 'legacy-release');
+    $outbox->release((int) $row->value('id'), $row->value('claim_token'));
+
+    expect($row->value('last_error'))->toBe('legacy push failure')
+        ->and($row->value('reserved_at'))->toBeNull()
+        ->and($row->value('claim_token'))->toBeNull();
 });

@@ -106,7 +106,7 @@ class DurableRunTerminalHandler
     /**
      * @param  array<string, mixed>  $run
      */
-    public function completeRun(array $run, string $token, RunContext $context, int $stepLeaseSeconds, ?SwarmStep $step, ?DurableHierarchicalStepResult $hierarchicalResult = null, ?CitationEvidence $citationEvidence = null, ?NativeAgentSettingsAttempt $nativeSettingsAttempt = null): void
+    public function completeRun(array $run, string $token, RunContext $context, int $stepLeaseSeconds, ?SwarmStep $step, ?DurableHierarchicalStepResult $hierarchicalResult = null, ?CitationEvidence $citationEvidence = null, ?NativeAgentSettingsAttempt $nativeSettingsAttempt = null, bool $sealFinalNode = false): void
     {
         $runId = (string) $run['run_id'];
         if ($hierarchicalResult !== null) {
@@ -146,6 +146,8 @@ class DurableRunTerminalHandler
             $nativeSettingsAttempt === null ? null : function () use ($context, $nativeSettingsAttempt): void {
                 $this->nativeInputs->commitConsumedMessages($context, $nativeSettingsAttempt);
             },
+            // The pinned opt-in from the loaded run row (#310), as the checkpoints use.
+            $sealFinalNode && (bool) ($run['durable_streaming'] ?? false),
         );
         $this->children->markChildTerminalIfNeeded($runId, 'completed', $capturedResponse->output, null);
 

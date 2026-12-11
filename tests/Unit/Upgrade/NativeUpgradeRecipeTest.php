@@ -560,7 +560,7 @@ test('v028 target applications are verification only and unsupported selectors l
     expect($report['actions'])->toBe([])
         ->and($report['can_apply'])->toBeFalse()
         ->and(array_column($report['findings'], 'id'))->toContain('already-target')->not->toContain('unsupported-source');
-    expect(fn () => new UpgradeRecipe('unknown'))->toThrow(RuntimeException::class, 'Select 0.25-to-0.26, 0.26-to-0.27, or 0.27-to-0.28.');
+    expect(fn () => new UpgradeRecipe('unknown'))->toThrow(RuntimeException::class, 'Select 0.25-to-0.26, 0.26-to-0.27, 0.27-to-0.28, or 0.28-to-0.29.');
 });
 
 test('v028 recipe refuses unsupported core sources without changing files', function (string $version): void {
@@ -581,3 +581,130 @@ test('v028 recipe refuses unsupported core sources without changing files', func
         ->toThrow(RuntimeException::class, 'does not permit')
         ->and(($this->nativeFiles)())->toBe($before);
 })->with(['v0.26.9', 'v0.29.0']);
+
+test('v029 recipe declares exact core companion and Laravel AI policy', function (): void {
+    $recipe = new UpgradeRecipe(UpgradeRecipe::REALTIME_DISPATCH);
+
+    expect($recipe->target)->toBe('0.29.0')
+        ->and($recipe->frameworkMinimum)->toBe('13.46.0')
+        ->and($recipe->packages)->toBe([
+            'builtbyberry/laravel-swarm' => '0.29.0',
+            'laravel/ai' => '1.0.0',
+            'builtbyberry/laravel-swarm-pulse' => '0.3.0',
+            'builtbyberry/laravel-swarm-filament' => '0.5.0',
+            'builtbyberry/laravel-swarm-mcp' => '0.4.0',
+            'builtbyberry/laravel-swarm-memory-vector' => '0.4.0',
+        ])
+        ->and($recipe->acceptsSource('v0.28.0'))->toBeTrue()
+        ->and($recipe->acceptsSource('0.28.1'))->toBeTrue()
+        ->and($recipe->acceptsSource('v0.29.0'))->toBeTrue()
+        ->and($recipe->acceptsSource('0.27.9'))->toBeFalse()
+        ->and($recipe->acceptsSource('0.30.0'))->toBeFalse()
+        ->and($recipe->verificationOnly('v0.29.2'))->toBeTrue()
+        ->and($recipe->verificationOnly('v0.28.1'))->toBeFalse()
+        ->and($recipe->acceptsConstraint('laravel/ai', '1.0.0'))->toBeTrue()
+        ->and($recipe->acceptsConstraint('laravel/ai', '1.5.0'))->toBeTrue()
+        ->and($recipe->acceptsConstraint('laravel/ai', '0.11.2'))->toBeFalse()
+        ->and($recipe->acceptsConstraint('builtbyberry/laravel-swarm', '0.27.0'))->toBeFalse();
+});
+
+test('v029 recipe accepts only previous and target companion minors', function (string $package, string $source, string $target, string $older): void {
+    $recipe = new UpgradeRecipe(UpgradeRecipe::REALTIME_DISPATCH);
+
+    expect($recipe->acceptsConstraint($package, $source))->toBeTrue()
+        ->and($recipe->acceptsConstraint($package, $target))->toBeTrue()
+        ->and($recipe->acceptsConstraint($package, $older))->toBeFalse();
+})->with([
+    'Pulse' => ['builtbyberry/laravel-swarm-pulse', '0.2.0', '0.3.0', '0.1.8'],
+    'Filament' => ['builtbyberry/laravel-swarm-filament', '0.4.0', '0.5.0', '0.3.0'],
+    'MCP' => ['builtbyberry/laravel-swarm-mcp', '0.3.0', '0.4.0', '0.2.0'],
+    'vector' => ['builtbyberry/laravel-swarm-memory-vector', '0.3.0', '0.4.0', '0.2.0'],
+]);
+
+test('v029 recipe previews and selectively applies exact dependency edits with short migration guidance', function (): void {
+    $manifest = [
+        'require' => [
+            'builtbyberry/laravel-swarm' => '^0.28.0',
+            'laravel/ai' => '^1.0.0',
+            'builtbyberry/laravel-swarm-pulse' => '^0.2.0',
+            'builtbyberry/laravel-swarm-mcp' => '^0.3.0',
+        ],
+        'require-dev' => [
+            'builtbyberry/laravel-swarm-filament' => '^0.4.0',
+            'builtbyberry/laravel-swarm-memory-vector' => '^0.3.0',
+        ],
+    ];
+    $packages = [
+        ['name' => 'builtbyberry/laravel-swarm', 'version' => 'v0.28.1'],
+        ['name' => 'laravel/ai', 'version' => 'v1.4.1'],
+        ['name' => 'laravel/framework', 'version' => 'v13.46.0'],
+        ['name' => 'builtbyberry/laravel-swarm-pulse', 'version' => 'v0.2.0'],
+        ['name' => 'builtbyberry/laravel-swarm-filament', 'version' => 'v0.4.0'],
+        ['name' => 'builtbyberry/laravel-swarm-mcp', 'version' => 'v0.3.0'],
+        ['name' => 'builtbyberry/laravel-swarm-memory-vector', 'version' => 'v0.3.0'],
+    ];
+    $before = json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n";
+    file_put_contents($this->nativeUpgradeRoot.'/composer.json', $before);
+    file_put_contents($this->nativeUpgradeRoot.'/composer.lock', json_encode(['packages' => $packages], JSON_THROW_ON_ERROR));
+    file_put_contents($this->nativeUpgradeRoot.'/vendor/composer/installed.json', json_encode(['packages' => $packages], JSON_THROW_ON_ERROR));
+    $assistant = new UpgradeAssistant(new UpgradeRecipe(UpgradeRecipe::REALTIME_DISPATCH));
+    $report = $assistant->inspect($this->nativeUpgradeRoot);
+    $findingIds = array_column($report['findings'], 'id');
+
+    expect($report)->toMatchArray(['recipe' => '0.28-to-0.29', 'target' => '0.29.0', 'can_apply' => true, 'runtime_verified' => false])
+        ->and(array_column($report['actions'], 'package'))->toBe([
+            'builtbyberry/laravel-swarm',
+            'builtbyberry/laravel-swarm-pulse',
+            'builtbyberry/laravel-swarm-filament',
+            'builtbyberry/laravel-swarm-mcp',
+            'builtbyberry/laravel-swarm-memory-vector',
+        ])
+        ->and($findingIds)->toContain('v029-breaking-checklist', 'v029-companion-publication')
+        ->and($findingIds)->not->toContain('framework-version', 'v028-breaking-checklist', 'v028-companion-publication');
+    $checklist = collect($report['findings'])->firstWhere('id', 'v029-breaking-checklist')['message'];
+    expect($checklist)->toContain('13.46.0', 'let their transactions finish', 'three v0.29 migrations', 'start only the new version', 'open_wait_count', 'DurableOutbox', 'UPGRADING.md#upgrading-to-v0290')
+        ->and($checklist)->toContain('LaravelSwarm::ignoreMigrations()', 'LaravelSwarm::$runsMigrations = false', 'php artisan vendor:publish --tag=swarm-migrations', 'from the staged v0.29 application', 'keep the file you already have for each migration', 'add only the v0.29 migrations you do not yet have', 'must not publish them as well');
+
+    $applied = $assistant->apply($this->nativeUpgradeRoot, ['dependency:builtbyberry/laravel-swarm'], $report['preview_digest']);
+    expect(file_get_contents($this->nativeUpgradeRoot.'/composer.json'))->toBe(str_replace('^0.28.0', '^0.29.0', $before))
+        ->and($applied)->toMatchArray(['recipe' => '0.28-to-0.29', 'target' => '0.29.0', 'status' => 'applied']);
+    $restored = $assistant->restore($this->nativeUpgradeRoot, $applied['backup_id']);
+    expect(file_get_contents($this->nativeUpgradeRoot.'/composer.json'))->toBe($before)
+        ->and($restored)->toMatchArray(['recipe' => '0.28-to-0.29', 'target' => '0.29.0', 'status' => 'restored']);
+});
+
+test('v029 target applications are verification only', function (): void {
+    ($this->writeV028Fixture)([
+        'builtbyberry/laravel-swarm' => '^0.29.0',
+        'laravel/ai' => '^1.4.0',
+        'builtbyberry/laravel-swarm-pulse' => '^0.2.0',
+    ], [
+        ['name' => 'builtbyberry/laravel-swarm', 'version' => 'v0.29.0'],
+        ['name' => 'laravel/ai', 'version' => 'v1.4.1'],
+        ['name' => 'builtbyberry/laravel-swarm-pulse', 'version' => 'v0.2.0'],
+    ]);
+    $report = (new UpgradeAssistant(new UpgradeRecipe(UpgradeRecipe::REALTIME_DISPATCH)))->inspect($this->nativeUpgradeRoot);
+
+    expect($report['actions'])->toBe([])
+        ->and($report['can_apply'])->toBeFalse()
+        ->and(array_column($report['findings'], 'id'))->toContain('already-target')->not->toContain('unsupported-source');
+});
+
+test('v029 recipe refuses unsupported core sources without changing files', function (string $version): void {
+    $manifest = json_decode($this->nativeManifest, true, flags: JSON_THROW_ON_ERROR);
+    $manifest['require']['builtbyberry/laravel-swarm'] = '^'.ltrim($version, 'v');
+    $manifest['require']['laravel/ai'] = '^1.0.0';
+    file_put_contents($this->nativeUpgradeRoot.'/composer.json', json_encode($manifest, JSON_THROW_ON_ERROR));
+    $this->nativePackages[0]['version'] = $version;
+    $this->nativePackages[1]['version'] = 'v1.0.0';
+    ($this->writeNativeMetadata)();
+    $before = ($this->nativeFiles)();
+    $assistant = new UpgradeAssistant(new UpgradeRecipe(UpgradeRecipe::REALTIME_DISPATCH));
+    $report = $assistant->inspect($this->nativeUpgradeRoot);
+
+    expect($report['can_apply'])->toBeFalse()
+        ->and(array_column($report['findings'], 'id'))->toContain('unsupported-source');
+    expect(fn () => $assistant->apply($this->nativeUpgradeRoot, ['dependency:builtbyberry/laravel-swarm'], $report['preview_digest']))
+        ->toThrow(RuntimeException::class, 'does not permit')
+        ->and(($this->nativeFiles)())->toBe($before);
+})->with(['v0.27.9', 'v0.30.0']);

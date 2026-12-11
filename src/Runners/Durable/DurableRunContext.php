@@ -9,7 +9,9 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Enums\CoordinationProfile;
 use BuiltByBerry\LaravelSwarm\Enums\ExecutionMode;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseContextStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
+use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Support\Carbon;
@@ -52,10 +54,81 @@ class DurableRunContext
         return $run;
     }
 
+    /**
+     * Whether a wait closer that has just closed a wait of this run (and holds the row it
+     * returned) queues the run's next step: the run is pending and carries no retry
+     * deadline. A pending run that still carries one is left to recovery's due-retry
+     * dispatch (DurableRecoveryCoordinator::recover(), which selects it through
+     * DatabaseDurableRunStore::dueRetries() once the deadline has passed). How a deadline
+     * comes to survive a close is DatabaseDurableRunStore::releaseAfterLastWaitClosed()'s
+     * to say.
+     *
+     * @param  array<string, mixed>  $run
+     */
+    public function closerDispatchesStep(array $run): bool
+    {
+        return ($run['status'] ?? null) === 'pending'
+            && (($run['next_retry_at'] ?? null) === null || $run['next_retry_at'] === '');
+    }
+
     public function loadContext(string $runId): RunContext
     {
-        $payload = $this->contextStore->find($runId);
+        return $this->contextFromPayload($runId, $this->contextStore->find($runId));
+    }
 
+    /**
+     * The context a caller writes back or publishes from: read with a locking read
+     * (DatabaseContextStore::findForUpdate()), so it is the latest committed row and not
+     * an application transaction's older MySQL snapshot. Call it inside the caller's
+     * transaction, once the run row is locked.
+     *
+     * Durable dispatch requires a DatabaseContextStore
+     * (DispatchValidator::ensureDatabaseDurableInfrastructure()), so every durable run
+     * reads this way. Any other ContextStore is read with find(), with no lock: that is
+     * safe only while durable dispatch keeps that requirement. A change that lets
+     * another ContextStore run durable swarms must give it a locking read here, or #636
+     * (a closer erasing a fan-out's context on MySQL) returns for it.
+     */
+    public function loadContextForUpdate(string $runId): RunContext
+    {
+        return $this->contextFromPayload($runId, $this->contextStore instanceof DatabaseContextStore
+            ? $this->contextStore->findForUpdate($runId)
+            : $this->contextStore->find($runId));
+    }
+
+    /**
+     * Merge what wait closers committed to the run's context row (signal payloads, wait
+     * outcomes, child statuses: DurableCloserOutcomes::KEYS) into a step's own copy of
+     * the context, in place, before the step publishes or writes that copy back (#652).
+     *
+     * Only the row's metadata is read, with a locking read
+     * (DatabaseContextStore::findMetadataForUpdate()). Call it only inside a transaction
+     * that has already WRITTEN the run row (a guarded update under the step's lease):
+     * that holds the run row on MySQL and Postgres before the context row (the closers'
+     * order, run then context), and gives the transaction SQLite's write lock before
+     * this read, so no closer can commit between this read and the caller's own write on
+     * any engine. On MySQL the locking read also returns the latest committed row when
+     * the transaction's snapshot was taken before the closer committed.
+     */
+    public function mergeCloserOutcomes(RunContext $context): void
+    {
+        // Durable dispatch requires a DatabaseContextStore
+        // (DispatchValidator::ensureDatabaseDurableInfrastructure()), so the plain find()
+        // below is never reached by a durable run; see loadContextForUpdate().
+        $metadata = $this->contextStore instanceof DatabaseContextStore
+            ? $this->contextStore->findMetadataForUpdate($context->runId)
+            : ($this->contextStore->find($context->runId)['metadata'] ?? null);
+
+        if (is_array($metadata)) {
+            DurableCloserOutcomes::mergeInto($context, $metadata);
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $payload
+     */
+    private function contextFromPayload(string $runId, ?array $payload): RunContext
+    {
         if ($payload === null) {
             throw new SwarmException("Durable run [{$runId}] is missing its persisted context.");
         }

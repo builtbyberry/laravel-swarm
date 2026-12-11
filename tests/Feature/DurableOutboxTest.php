@@ -19,6 +19,7 @@ use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
+use BuiltByBerry\LaravelSwarm\Tests\Support\DurableRelayReclaim;
 use Illuminate\Contracts\Config\Repository;
 use Illuminate\Foundation\Bus\PendingDispatch;
 use Illuminate\Support\Facades\Artisan;
@@ -486,10 +487,11 @@ test('swarm:health --durable warns when outbox has stale unclaimed rows', functi
     // Manually insert an outbox row (dispatchDurable uses direct dispatch, not the DB outbox)
     $outbox->enqueueStep($response->runId, 1, null, null);
 
-    // Age the outbox rows past the staleness threshold
+    // Age the outbox rows past the staleness threshold (a row is due from its
+    // available_at, which every ordinary write sets equal to created_at)
     DB::table('swarm_durable_outbox')
         ->where('run_id', $response->runId)
-        ->update(['created_at' => now()->subMinutes(5)]);
+        ->update(['created_at' => now()->subMinutes(5), 'available_at' => now()->subMinutes(5)]);
 
     $exitCode = Artisan::call('swarm:health', ['--durable' => true, '--json' => true]);
     $output = json_decode(Artisan::output(), true);
@@ -801,11 +803,19 @@ function outboxBindStubOutbox(DrainResult ...$results): void
         /** @param array<DrainResult> $results */
         public function __construct(private array $results) {}
 
-        public function enqueueStep(string $runId, int $stepIndex, ?string $connection, ?string $queue): void {}
+        public function enqueueStep(string $runId, int $stepIndex, ?string $connection, ?string $queue, bool $directDispatch = false): int
+        {
+            return 0;
+        }
 
-        public function enqueueBranch(string $runId, string $branchId, ?string $connection, ?string $queue): void {}
+        public function enqueueBranch(string $runId, string $branchId, ?string $connection, ?string $queue, bool $directDispatch = false): int
+        {
+            return 0;
+        }
 
         public function enqueueQueuedResume(string $runId, ?string $connection, ?string $queue): void {}
+
+        public function settle(int $entryId, ?string $runId = null): void {}
 
         public function drain(array $types = [], int $limit = 100): DrainResult
         {
@@ -936,3 +946,24 @@ test('swarm:relay --max-attempts reports attempt count in failure message', func
 
     expect(Artisan::output())->toContain('3 attempt');
 });
+
+test('settle preserves another run entry while allowing an unscoped settle', function (): void {
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('task')->runId;
+    $outbox = app(DurableOutbox::class);
+    $id = $outbox->enqueueStep($runId, 1, null, null, directDispatch: true);
+    $row = DB::table('swarm_durable_outbox')->where('run_id', $runId)->where('id', $id);
+
+    $outbox->settle($id, 'run-a');
+    expect($row->exists())->toBeTrue();
+
+    $outbox->settle($id, null);
+    expect($row->exists())->toBeFalse();
+});
+
+test('a step dispatched by both relays prompts its writer once with a live execution lease', function (): void {
+    DurableRelayReclaim::check();
+});
+
+test('a late durable delete preserves the failed reclaim reservation', function (bool $invalid): void {
+    DurableRelayReclaim::checkDeleteFence($invalid);
+})->with(['successful dispatch' => false, 'invalid entry' => true]);

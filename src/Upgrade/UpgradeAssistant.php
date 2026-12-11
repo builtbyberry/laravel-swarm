@@ -218,9 +218,17 @@ final class UpgradeAssistant
         } elseif (is_string($platform) && (! preg_match('/\A\d+\.\d+(?:\.\d+)?\z/', $platform) || version_compare($platform, '8.4.0', '<'))) {
             $add('php-platform', 'blocker', 'Composer platform.php is below PHP 8.4 or is not a recognized stable version. Review the deployment platform manually.');
         }
-        $framework = $locked['laravel/framework']['version'] ?? null;
-        if (is_string($framework) && (! preg_match('/\Av?13\.\d+\.\d+\z/', $framework) || version_compare(ltrim($framework, 'v'), '13.16.0', '<'))) {
-            $add('framework-version', 'blocker', 'The locked Laravel framework is outside the supported 13.x line or below 13.16. Review framework requirements manually.');
+        $component = $this->recipe->frameworkComponent;
+        $framework = $locked['laravel/framework']['version']
+            ?? ($component === null ? null : ($locked[$component]['version'] ?? null));
+        $frameworkMinimum = $this->recipe->frameworkMinimum;
+        if (is_string($framework) && (! preg_match('/\Av?13\.\d+\.\d+\z/', $framework) || version_compare(ltrim($framework, 'v'), $frameworkMinimum, '<'))) {
+            // Preserve the blocker text used in preview digests for the three shipped recipes.
+            $floor = match ($this->recipe->id) {
+                UpgradeRecipe::DEFAULT, UpgradeRecipe::NATIVE_ONE, UpgradeRecipe::NATIVE_FEATURES => preg_replace('/\.0\z/', '', $frameworkMinimum),
+                default => $frameworkMinimum,
+            };
+            $add('framework-version', 'blocker', "The locked Laravel framework is outside the supported 13.x line or below {$floor}. Review framework requirements manually.");
         }
         foreach ($this->manualSteps() as $id => $message) {
             $add($id, 'manual', $message);
@@ -358,6 +366,15 @@ final class UpgradeAssistant
     /** @return array<string, string> */
     private function manualSteps(): array
     {
+        if ($this->recipe->id === UpgradeRecipe::REALTIME_DISPATCH) {
+            return [
+                'composer-resolution' => 'Previewed edits do not resolve dependencies or verify publication. Review a Composer dry-run, then verify the resulting lock, installed provenance, and platform requirements.',
+                'v029-breaking-checklist' => 'Laravel 13.46.0 is the minimum. On database persistence, if the application turned off the Swarm migration loading with LaravelSwarm::ignoreMigrations() or LaravelSwarm::$runsMigrations = false and runs published copies, run php artisan vendor:publish --tag=swarm-migrations from the staged v0.29 application first, keep the file you already have for each migration and add only the v0.29 migrations you do not yet have; an application that still loads the package migrations must not publish them as well. Then stop every process that creates or closes durable waits and let their transactions finish, run the three v0.29 migrations, then start only the new version; do not run old and new versions side by side. A store that overrides createWait() or a wait closer without calling the parent must keep open_wait_count under the run lock or set it to NULL. Update any application-bound DurableOutbox implementation before deploying; subclasses of the internal database stores have further signature changes in the guide. See https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-v0290.',
+                'v029-companion-publication' => 'Pulse 0.3.0, Filament 0.5.0, MCP 0.4.0, and memory-vector 0.4.0 add ^0.29 support and ship with core v0.29.0. Until published, these companion targets cannot be installed; this offline assistant does not verify availability.',
+                'application-verification' => 'Runtime readiness remains unverified. Test the application after Composer resolution and the documented migration sequence.',
+            ];
+        }
+
         if ($this->recipe->id === UpgradeRecipe::NATIVE_FEATURES) {
             return [
                 'composer-resolution' => 'Previewed edits do not resolve dependencies or verify publication. Review a Composer dry-run, then verify the resulting lock, installed provenance, and platform requirements.',

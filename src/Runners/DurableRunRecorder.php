@@ -9,6 +9,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableNativeStepResults;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmStep;
@@ -42,6 +43,9 @@ class DurableRunRecorder
             $this->durableRuns->markFailed($runId, $token, $this->capture->failureArray($exception, [
                 'timed_out' => str_contains(strtolower($exception->getMessage()), 'timeout'),
             ], $context));
+            // A wait closer may have committed since this context was loaded; merged in
+            // under the run row markFailed() holds, so the terminal context keeps it (#652).
+            $this->runs->mergeCloserOutcomes($context);
             $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
             $historyRow = $this->historyStore->find($runId);
             $historyToken = is_array($historyRow) ? ($historyRow['execution_token'] ?? null) : null;
@@ -65,6 +69,10 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $context, $step): void {
             $this->persistStepArtifacts($runId, $step);
             $this->durableRuns->markCancelled($runId, $token);
+            // A wait closer may have committed since this context was loaded; merged in
+            // under the run row markCancelled() holds, so the terminal context and the
+            // history below keep it (#652).
+            $this->runs->mergeCloserOutcomes($context);
             $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
             $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), true);
         });
@@ -95,13 +103,22 @@ class DurableRunRecorder
         ]);
     }
 
-    public function complete(string $runId, string $token, RunContext $context, SwarmResponse $capturedResponse, int $stepLeaseSeconds, ?SwarmStep $step = null, ?callable $withTransaction = null): void
+    public function complete(string $runId, string $token, RunContext $context, SwarmResponse $capturedResponse, int $stepLeaseSeconds, ?SwarmStep $step = null, ?callable $withTransaction = null, bool $durableStreaming = false): void
     {
-        $this->connection->transaction(function () use ($runId, $token, $context, $capturedResponse, $stepLeaseSeconds, $step, $withTransaction): void {
+        $this->connection->transaction(function () use ($runId, $token, $context, $capturedResponse, $stepLeaseSeconds, $step, $withTransaction, $durableStreaming): void {
             $this->persistStepArtifacts($runId, $step);
             $this->durableRuns->markCompleted($runId, $token);
             $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
             $this->historyStore->complete($runId, $capturedResponse, $this->ttlSeconds(), $token, $stepLeaseSeconds);
+            // Seal the final node (#678). The terminal step completes the run instead
+            // of checkpointing it, so without this barrier its streamed events, and a
+            // fan-out generation whose join completes the run, would stay above every
+            // barrier and never graduate. It is written in the same lease-fenced
+            // transaction as markCompleted(), after it, so a worker that lost its lease
+            // writes no barrier. Only the step advancer passes the pinned value: a
+            // top-level Topology::Parallel run keeps its documented unsealed branch
+            // events (docs/durable-execution.md).
+            $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
             if ($withTransaction !== null) {
                 ($withTransaction)();
             }
@@ -117,6 +134,22 @@ class DurableRunRecorder
         ]);
     }
 
+    /**
+     * Complete a queued-hierarchical coordination run after its join (#678). The
+     * branches ran through the durable branch advancer and the post-join walk ran
+     * on the queue, so the run is completed here rather than by complete(). The
+     * seal is written in the same transaction as markCompleted(), after it, so a
+     * lease lost to another worker writes neither. `$durableStreaming` is the value
+     * pinned on the run row (#310). No-op seal unless the run pinned it on.
+     */
+    public function completeCoordination(string $runId, string $token, bool $durableStreaming): void
+    {
+        $this->connection->transaction(function () use ($runId, $token, $durableStreaming): void {
+            $this->durableRuns->markCompleted($runId, $token);
+            $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
+        });
+    }
+
     public function checkpointHierarchical(
         string $runId,
         string $token,
@@ -129,8 +162,8 @@ class DurableRunRecorder
         bool $durableStreaming = false,
     ): void {
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $result, $step, $withTransaction, $durableStreaming): void {
-            $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
-            $this->persistStepArtifacts($runId, $step);
+            // The run row first, then context and history (#655). See lockOwnedRun().
+            $this->lockOwnedRun($runId, $token);
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
                 ? 'checkpointHierarchicalStepWithNativeResult'
                 : 'checkpointHierarchicalStep';
@@ -146,6 +179,8 @@ class DurableRunRecorder
                 totalSteps: $result->totalSteps,
                 clearBranchParentNodeIds: $result->clearBranchParentNodeIds,
             );
+            $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
+            $this->persistStepArtifacts($runId, $step);
             // Seal the just-committed node's streamed events in the SAME lease-fenced
             // transaction as the cursor advance (#298 F1/F5) — the hierarchical twin
             // of checkpointSequential's seal. An uncommitted (crashed) node can never
@@ -168,7 +203,7 @@ class DurableRunRecorder
             if ($withTransaction !== null) {
                 ($withTransaction)();
             }
-        });
+        }, attempts: 3);
         $this->audit->emit('durable.checkpointed_hierarchical', [
             'run_id' => $runId,
             'parent_run_id' => $context->metadata['parent_run_id'] ?? null,
@@ -183,6 +218,8 @@ class DurableRunRecorder
     public function checkpointSequential(string $runId, string $token, int $nextStepIndex, RunContext $context, int $stepLeaseSeconds, bool $durableStreaming, ?callable $withTransaction = null): void
     {
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $durableStreaming, $withTransaction): void {
+            // The run row before the history row (#655). See lockOwnedRun().
+            $this->lockOwnedRun($runId, $token);
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
             $this->durableRuns->releaseForNextStep($runId, $token, $nextStepIndex);
             // Seal the just-committed node's streamed events in the SAME lease-fenced
@@ -196,7 +233,7 @@ class DurableRunRecorder
             if ($withTransaction !== null) {
                 ($withTransaction)();
             }
-        });
+        }, attempts: 3);
         $this->audit->emit('durable.checkpointed', [
             'run_id' => $runId,
             'parent_run_id' => $context->metadata['parent_run_id'] ?? null,
@@ -206,6 +243,27 @@ class DurableRunRecorder
             'status' => 'checkpointed',
             'next_step_index' => $nextStepIndex,
         ]);
+    }
+
+    /**
+     * Take the run row under the step's lease, as the first write of a checkpoint
+     * transaction, so this checkpoint holds the run row before it writes the context
+     * and history rows. Written history-first, the checkpoint deadlocked with a wait
+     * closing on the same run (#655). A lost lease throws LostDurableLeaseException
+     * here, before this checkpoint writes anything.
+     */
+    protected function lockOwnedRun(string $runId, string $token): void
+    {
+        if ($this->durableRuns instanceof DatabaseDurableRunStore) {
+            $this->durableRuns->lockOwnedRun($runId, $token);
+
+            return;
+        }
+
+        // An ownership check only: it takes no lock. Durable dispatch requires a
+        // DatabaseDurableRunStore (DispatchValidator::ensureDatabaseDurableInfrastructure()),
+        // so only a run already in flight when the application rebinds the store gets here.
+        $this->durableRuns->assertOwned($runId, $token);
     }
 
     protected function persistStepArtifacts(string $runId, ?SwarmStep $step): void

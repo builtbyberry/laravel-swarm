@@ -330,7 +330,7 @@ test('v028 recipe is available through standalone and Artisan help preview and a
     expect($help->getExitCode())->toBe(0)
         ->and($help->getOutput())->toContain('0.27-to-0.28', 'targets v0.28.0');
     $unknown = swarmUpgradeCliReport(swarmUpgradeCli($this->upgradeCommandRoot, ['--recipe=unknown', '--json']));
-    expect($unknown['message'])->toBe('Unknown upgrade recipe. Select 0.25-to-0.26, 0.26-to-0.27, or 0.27-to-0.28.');
+    expect($unknown['message'])->toBe('Unknown upgrade recipe. Select 0.25-to-0.26, 0.26-to-0.27, 0.27-to-0.28, or 0.28-to-0.29.');
 
     $options = ['--recipe=0.27-to-0.28', '--json'];
     $preview = swarmUpgradeCliReport(swarmUpgradeCli($this->upgradeCommandRoot, $options));
@@ -347,3 +347,64 @@ test('v028 recipe is available through standalone and Artisan help preview and a
     ]))->toBe(0)
         ->and(file_get_contents($this->upgradeCommandRoot.'/composer.json'))->toBe(str_replace('^0.27.0', '^0.28.0', $manifest));
 });
+
+test('v029 recipe is available through standalone and Artisan help preview and apply', function (): void {
+    $manifest = json_encode([
+        'require' => ['builtbyberry/laravel-swarm' => '^0.28.0', 'laravel/ai' => '^1.0.0'],
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n";
+    file_put_contents($this->upgradeCommandRoot.'/composer.json', $manifest);
+    file_put_contents($this->upgradeCommandRoot.'/composer.lock', json_encode(['packages' => [
+        ['name' => 'builtbyberry/laravel-swarm', 'version' => 'v0.28.1'],
+        ['name' => 'laravel/ai', 'version' => 'v1.4.1'],
+        ['name' => 'laravel/framework', 'version' => 'v13.46.0'],
+    ]], JSON_THROW_ON_ERROR));
+
+    $help = swarmUpgradeCli($this->upgradeCommandRoot, ['--help']);
+    expect($help->getExitCode())->toBe(0)
+        ->and($help->getOutput())->toContain('0.28-to-0.29', 'targets v0.29.0', 'Laravel 13.46.0');
+
+    $options = ['--recipe=0.28-to-0.29', '--json'];
+    $preview = swarmUpgradeCliReport(swarmUpgradeCli($this->upgradeCommandRoot, $options));
+    expect($preview)->toMatchArray(['recipe' => '0.28-to-0.29', 'target' => '0.29.0', 'can_apply' => true])
+        ->and(array_column($preview['actions'], 'package'))->toBe(['builtbyberry/laravel-swarm']);
+
+    $artisan = ['--path' => $this->upgradeCommandRoot, '--recipe' => '0.28-to-0.29', '--json' => true];
+    expect(Artisan::call('swarm:upgrade', $artisan))->toBe(1)
+        ->and(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR))->toBe($preview);
+    expect(Artisan::call('swarm:upgrade', $artisan + [
+        '--apply' => 'dependency:builtbyberry/laravel-swarm',
+        '--expect' => $preview['preview_digest'],
+        '--yes' => true,
+    ]))->toBe(0)
+        ->and(file_get_contents($this->upgradeCommandRoot.'/composer.json'))->toBe(str_replace('^0.28.0', '^0.29.0', $manifest));
+});
+
+test('the standalone v029 recipe blocks a Laravel 13.45.0 lock and passes 13.46.0', function (string $framework, bool $blocked): void {
+    $manifest = json_encode([
+        'require' => ['builtbyberry/laravel-swarm' => '^0.28.0', 'laravel/ai' => '^1.0.0'],
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n";
+    file_put_contents($this->upgradeCommandRoot.'/composer.json', $manifest);
+    file_put_contents($this->upgradeCommandRoot.'/composer.lock', json_encode(['packages' => [
+        ['name' => 'builtbyberry/laravel-swarm', 'version' => 'v0.28.1'],
+        ['name' => 'laravel/ai', 'version' => 'v1.4.1'],
+        ['name' => 'laravel/framework', 'version' => $framework],
+    ]], JSON_THROW_ON_ERROR));
+
+    $preview = swarmUpgradeCliReport(swarmUpgradeCli($this->upgradeCommandRoot, ['--recipe=0.28-to-0.29', '--json']));
+    $floor = array_values(array_filter($preview['findings'], static fn (array $finding): bool => $finding['id'] === 'framework-version'));
+
+    expect($floor)->toBe($blocked ? [[
+        'id' => 'framework-version',
+        'level' => 'blocker',
+        'message' => 'The locked Laravel framework is outside the supported 13.x line or below 13.46.0. Review framework requirements manually.',
+    ]] : [])
+        ->and($preview['can_apply'])->toBe(! $blocked);
+    if ($blocked) {
+        $apply = swarmUpgradeCli($this->upgradeCommandRoot, ['--recipe=0.28-to-0.29', '--json', '--apply=dependency:builtbyberry/laravel-swarm', '--expect='.$preview['preview_digest'], '--yes']);
+        expect($apply->getExitCode())->toBe(2)
+            ->and(file_get_contents($this->upgradeCommandRoot.'/composer.json'))->toBe($manifest);
+    }
+})->with([
+    '13.45.0' => ['v13.45.0', true],
+    '13.46.0' => ['v13.46.0', false],
+]);
