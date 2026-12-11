@@ -64,7 +64,7 @@ decisions remain outside this input surface. See
 ## Requirements
 
 - PHP **^8.4**
-- Laravel **^13.44.1** (requires `illuminate/concurrency` **^13.44.1**; [why 13.44.1](UPGRADING.md#laravel-13441-is-now-the-minimum))
+- Laravel **^13.46.0** (requires `illuminate/concurrency` **^13.46.0**; [why 13.46.0](UPGRADING.md#laravel-13460-is-now-the-minimum))
 - `laravel/ai` **^1.0**
 
 PHP **^8.4** is supported alongside PHP 8.5. As of **v0.27.0**, the official `laravel/ai` requirement is **^1.0**. Upgrade the dependency and Swarm together; see [UPGRADING.md](UPGRADING.md#upgrading-to-v0270).
@@ -74,7 +74,7 @@ Before upgrading to v0.28, follow the required migration, worker-restart,
 [UPGRADING.md](UPGRADING.md#upgrading-to-v0280), and preview the explicit
 `0.27-to-0.28` [upgrade recipe](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/upgrade-assistant.md#swarm-v028-recipe).
 
-Before upgrading to v0.29, update Laravel to 13.44.1 or later and follow the
+Before upgrading to v0.29, update Laravel to 13.46.0 or later and follow the
 durable-wait migration rollout in [UPGRADING.md](UPGRADING.md#upgrading-to-v0290),
 and preview the explicit `0.28-to-0.29`
 [upgrade recipe](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/upgrade-assistant.md#swarm-v029-recipe).

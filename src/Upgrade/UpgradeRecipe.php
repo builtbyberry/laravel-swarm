@@ -28,8 +28,8 @@ final readonly class UpgradeRecipe
 
     /**
      * The framework component whose locked version stands in for laravel/framework
-     * when the lock has none. Swarm 0.29 requires illuminate/concurrency ^13.44.1
-     * directly, so a component-only lock is held to the same floor (#694).
+     * when the lock has none. Swarm 0.29 requires illuminate/concurrency directly
+     * (see composer.json), so a component-only lock is held to the same floor (#694).
      */
     public ?string $frameworkComponent;
 
@@ -51,7 +51,7 @@ final readonly class UpgradeRecipe
             self::DEFAULT => '13.16.0',
             self::NATIVE_ONE => '13.16.0',
             self::NATIVE_FEATURES => '13.16.0',
-            self::REALTIME_DISPATCH => '13.44.1',
+            self::REALTIME_DISPATCH => '13.46.0',
         };
         $this->frameworkComponent = match ($id) {
             self::DEFAULT, self::NATIVE_ONE, self::NATIVE_FEATURES => null,

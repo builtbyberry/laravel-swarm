@@ -2,7 +2,7 @@
 
 ## v0.29.0 - unreleased
 
-Durable real-time dispatch and relay cost — with the opt-in `swarm.durable.eager_dispatch` on an asynchronous queue, a durable step reaches the queue the moment it commits instead of waiting for the next swarm:relay tick, with the relay as the fallback, and a relay drain can cost less. The minimum Laravel is now 13.44.1. Tool input and the `FinalAgent` native chat answer can stream live (both opt-in), durable per-node streaming can batch its writes, and on `laravel/ai` 1.4 a failing native tool of an agent Swarm invokes propagates again by default, as on earlier versions; the new `recover` policy opts out. On database persistence the upgrade needs a drained cutover; see [UPGRADING](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-v0290).
+Durable real-time dispatch and relay cost — with the opt-in `swarm.durable.eager_dispatch` on an asynchronous queue, a durable step reaches the queue the moment it commits instead of waiting for the next swarm:relay tick, with the relay as the fallback, and a relay drain can cost less. The minimum Laravel is now 13.46.0 (#703). Tool input and the `FinalAgent` native chat answer can stream live (both opt-in), durable per-node streaming can batch its writes, and on `laravel/ai` 1.4 a failing native tool of an agent Swarm invokes propagates again by default, as on earlier versions; the new `recover` policy opts out. On database persistence the upgrade needs a drained cutover; see [UPGRADING](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-v0290).
 
 ### Added
 
@@ -10,7 +10,7 @@ Durable real-time dispatch and relay cost — with the opt-in `swarm.durable.eag
   0.29.0, keeps `laravel/ai ^1.0` with a 1.0.0 minimum, and targets Pulse 0.3.0,
   Filament 0.5.0, MCP 0.4.0 and memory-vector 0.4.0, the companion releases that
   add `^0.29` support and ship with this release. It blocks a lock below Laravel
-  13.44.1 (or, with no `laravel/framework` locked, an `illuminate/concurrency`
+  13.46.0 (or, with no `laravel/framework` locked, an `illuminate/concurrency`
   below it), which Composer would refuse, before any manifest edit. Stable 0.28.x is
   the supported source; 0.29.x gets verification advice only. Select it with
   `--recipe=0.28-to-0.29` on the standalone `bin/swarm-upgrade` from the v0.29.0
@@ -210,30 +210,18 @@ Durable real-time dispatch and relay cost — with the opt-in `swarm.durable.eag
   swarm:relay --daemon)?". Update any alert that matches the old text. Row names, statuses
   and exit codes are unchanged.
 
-- **BREAKING: the minimum Laravel is 13.44.1 (#640, #671, #686).** `illuminate/concurrency`
-  is now required at `^13.44.1`; it was `^13.0`, with an effective floor of 13.16.
-  13.44.1 is the first Laravel 13 release no published `laravel/framework`
-  advisory affects, as of 4 December 2026. Laravel 13.0 through 13.39 are
-  affected by `PKSA-yxbx-3c9s-cjt9` (CVE-2026-128083, "Task Output Injection - Concurrency Process", fixed in
-  13.40.0): the `process` concurrency driver treated everything a worker wrote
-  to standard output as its result. Swarm writes nothing there itself, but it
-  runs your agents and tools inside those workers. Measured on 13.16.0, one
-  stray byte written by an agent failed a parallel run. A crafted envelope
-  carrying an object made the parent build that object before the run failed
-  with a `TypeError`, and a separate crafted envelope carrying a result row
-  made the run return forged text as both agents' output. Live parallel
-  streaming, also on 13.16.0, ended with an error on the stray byte and on the
-  object envelope, and built no object. On 13.43.0 each of those runs returned
-  its real result. Laravel 13.0 through 13.42 are also affected by
-  `PKSA-nbbk-znnv-3y2b` (CVE-2026-142611, "Empty array key validation bypass",
-  fixed in 13.43.0), and Laravel 13.0 through 13.44.0 by `PKSA-7567-ypy7-f3yn`
-  (CVE-2026-142610, "Numeric validation can exhaust resources via extreme
-  exponent input", fixed in 13.44.1). Composer's default advisory policy
-  refuses every affected release, so neither a 13.40 nor a 13.43 floor can still
-  be installed. We have not assessed whether Swarm's own code reaches the
-  affected validation. Run `composer update laravel/framework` first if your
-  lock is below 13.44.1. See
-  [Laravel 13.44.1 is now the minimum](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravel-13441-is-now-the-minimum).
+- **BREAKING: the minimum Laravel is 13.46.0 (#640, #671, #686, #703).** `illuminate/concurrency`
+  now requires `^13.46.0`, up from `^13.0` with an effective floor of 13.16.
+  Laravel 13.40.0 fixed the process driver's handling of stray worker output
+  (`PKSA-yxbx-3c9s-cjt9`). Laravel fixed the empty array key validation bypass
+  in 13.43.0 and numeric validation resource exhaustion in 13.44.1. The IP
+  spoofing and distinct validation advisories were fixed in 13.45.0. Six more
+  framework advisories reported on 2026-12-09 cover query operators, proxy
+  prefixes, validation messages, Vite asset tags, and redirects. All six affect
+  Laravel 13 releases below 13.46.0. Composer's default advisory policy therefore
+  selects 13.46.0 as the lowest installable version. Run
+  `composer update laravel/framework` first if your lock is below 13.46.0. See
+  [Laravel 13.46.0 is now the minimum](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravel-13460-is-now-the-minimum).
 
 - **Anthropic web-search citations follow `laravel/ai` 1.4.1 (#641).** Swarm
   reports the citations `laravel/ai` reports, and its projection is unchanged.
@@ -384,7 +372,7 @@ Durable real-time dispatch and relay cost — with the opt-in `swarm.durable.eag
 ### Fixed
 
 - **The upgrade assistant and live parallel streaming follow the Laravel
-  13.44.1 minimum (#679).** The upgrade assistant's Laravel framework check is
+  13.46.0 minimum (#679).** The upgrade assistant's Laravel framework check is
   now part of each recipe instead of fixed at 13.16. The three shipped recipes,
   for Swarm 0.26 to 0.28, still block a lock below 13.16, with the same message,
   so their reports and preview digests are unchanged. A future recipe must state
@@ -856,7 +844,7 @@ Durable real-time dispatch and relay cost — with the opt-in `swarm.durable.eag
   compatibility lane, which ignored three advisories and needed a fourth to keep
   installing the release it proved, is removed along with its ignores. The lowest-dependency
   jobs are the floor proof instead, and their dependency verification fails
-  unless they ran exactly Laravel 13.44.1, so the floor can no longer drift
+  unless they ran exactly Laravel 13.46.0, so the floor can no longer drift
   upward unnoticed when an advisory excludes it.
 - CI's moving-development lanes (the PR/nightly lane and the moving-dev rows of
   the real-database jobs) now run Laravel `13.x-dev` with the latest stable

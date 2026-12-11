@@ -11,13 +11,11 @@ function adoptionDependencyErrors(array $manifest, array $lock, array $installed
         $errors[] = 'Production requires PHP ^8.4 and official Laravel AI ^1.0.';
     }
     foreach (['bus', 'cache', 'concurrency', 'console', 'container', 'contracts', 'database', 'events', 'filesystem', 'json-schema', 'queue', 'support', 'view'] as $package) {
-        // illuminate/concurrency carries the floor: Laravel 13.44.1 is the first release no
-        // published laravel/framework advisory affects. Among them are PKSA-yxbx-3c9s-cjt9
-        // (CVE-2026-128083, fixed in 13.40.0), where the process driver took whatever a worker
-        // wrote to standard output as its result, PKSA-nbbk-znnv-3y2b (CVE-2026-142611, fixed
-        // in 13.43.0) and PKSA-7567-ypy7-f3yn (CVE-2026-142610, fixed in 13.44.1). See UPGRADING.md.
+        // The six framework advisories reported on 2026-12-09 affect every Laravel 13
+        // release before 13.46.0. illuminate/concurrency carries that floor so the
+        // lowest lane can resolve it under Composer's default advisory policy. See UPGRADING.md.
         $expected = match ($package) {
-            'concurrency' => '^13.44.1',
+            'concurrency' => '^13.46.0',
             'json-schema' => '^13.16',
             default => '^13.0',
         };
@@ -76,8 +74,8 @@ function adoptionDependencyErrors(array $manifest, array $lock, array $installed
         }
         // The lowest resolution is the floor proof. If an advisory ever excludes this release,
         // Composer resolves a later one and this fails, instead of the floor drifting unproven.
-        if ($lane === 'minimum' && $name === 'laravel/framework' && ($version !== 'v13.44.1' || $ref !== '8a8c4a84852869e13190d89f9da873cd9a70f14c')) {
-            $errors[] = 'Minimum lane must execute the exact official Laravel v13.44.1 release.';
+        if ($lane === 'minimum' && $name === 'laravel/framework' && ($version !== 'v13.46.0' || $ref !== '7129f8a374a0fa604800440050edb827a3d9113e')) {
+            $errors[] = 'Minimum lane must execute the exact official Laravel v13.46.0 release.';
         }
     }
 

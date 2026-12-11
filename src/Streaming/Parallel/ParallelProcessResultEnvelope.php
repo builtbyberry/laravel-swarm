@@ -9,7 +9,7 @@ final class ParallelProcessResultEnvelope
 {
     /**
      * Decode only a result frame authenticated with the branch's key. Every
-     * supported Laravel (13.44.1 and later) frames the child's result, so
+     * supported Laravel (13.46.0 and later) frames the child's result, so
      * unframed stdout is never a result (#679). A missing or invalid frame, or an
      * empty key, decodes to null.
      *

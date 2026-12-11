@@ -5,7 +5,7 @@ remains **0.25-to-0.26**, targeting v0.26.1 and also inspecting existing v0.26
 applications. The explicit **0.26-to-0.27** recipe covers the Laravel AI 1.0
 transition. The explicit **0.27-to-0.28** recipe covers Swarm's native-feature
 release. The explicit **0.28-to-0.29** recipe covers the v0.29 release and its
-Laravel 13.44.1 minimum. All produce an upgrade checklist; none certifies
+Laravel 13.46.0 minimum. All produce an upgrade checklist; none certifies
 deployment or database readiness.
 
 ## Swarm v0.29 recipe
@@ -30,8 +30,8 @@ Companion targets are Pulse 0.3.0, Filament 0.5.0, MCP 0.4.0, and memory-vector
 0.4.0. Their accepted source/target minors are 0.2/0.3, 0.4/0.5, 0.3/0.4, and
 0.3/0.4 respectively.
 
-**Laravel 13.44.1 is the minimum.** If `composer.lock` holds a Laravel below
-13.44.1 (or, with no `laravel/framework` locked, an `illuminate/concurrency`
+**Laravel 13.46.0 is the minimum.** If `composer.lock` holds a Laravel below
+13.46.0 (or, with no `laravel/framework` locked, an `illuminate/concurrency`
 below it), the preview reports a `framework-version` blocker and applies nothing,
 because Composer would refuse to install v0.29.0 with that lock. Update Laravel
 first, or together with Swarm:

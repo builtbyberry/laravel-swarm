@@ -155,7 +155,7 @@ the feature flag is enabled, bare `swarm:health` includes the same check and
 exits nonzero when the process transport is unavailable.
 
 The process transport uses Laravel's signed concurrency result protocol, which
-every supported Laravel release (13.44.1 and later) writes. Each child receives
+every supported Laravel release (13.46.0 and later) writes. Each child receives
 its own random signing key through its launch environment, and Swarm verifies
 the result frame before reading the serialized terminal marker. A missing key or
 invalid signature fails the stream; unsigned output is never read as a result.

@@ -15,7 +15,7 @@ the manual equivalent of every step the installer performs.
 ## Prerequisites
 
 - PHP **^8.4**
-- Laravel **^13.44.1** (requires `illuminate/concurrency` **^13.44.1**; [why 13.44.1](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravel-13441-is-now-the-minimum))
+- Laravel **^13.46.0** (requires `illuminate/concurrency` **^13.46.0**; [why 13.46.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravel-13460-is-now-the-minimum))
 - `laravel/ai` **^1.0** (a transitive dependency, installed by Composer)
 
 PHP **^8.4** is supported alongside PHP 8.5. As of **v0.27.0**, the official
