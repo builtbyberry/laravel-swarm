@@ -14,7 +14,7 @@ final class UpgradeConsole
 Preview a Swarm upgrade recipe. Default: 0.25-to-0.26, target v0.26.1.
 Explicit 0.26-to-0.27 targets v0.27.0 / Laravel AI 1.x.
 Explicit 0.27-to-0.28 targets v0.28.0 and keeps Laravel AI on supported 1.x.
-Explicit 0.28-to-0.29 targets v0.29.0 and requires Laravel 13.44.1.
+Explicit 0.28-to-0.29 targets v0.29.0 and requires Laravel 13.46.0.
 Candidate compatibility evidence is not published-install proof; verify package availability.
 
   swarm-upgrade [--path=APP] [--recipe=RECIPE] [--json]

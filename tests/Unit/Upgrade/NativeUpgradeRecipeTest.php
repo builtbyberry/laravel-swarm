@@ -586,7 +586,7 @@ test('v029 recipe declares exact core companion and Laravel AI policy', function
     $recipe = new UpgradeRecipe(UpgradeRecipe::REALTIME_DISPATCH);
 
     expect($recipe->target)->toBe('0.29.0')
-        ->and($recipe->frameworkMinimum)->toBe('13.44.1')
+        ->and($recipe->frameworkMinimum)->toBe('13.46.0')
         ->and($recipe->packages)->toBe([
             'builtbyberry/laravel-swarm' => '0.29.0',
             'laravel/ai' => '1.0.0',
@@ -637,7 +637,7 @@ test('v029 recipe previews and selectively applies exact dependency edits with s
     $packages = [
         ['name' => 'builtbyberry/laravel-swarm', 'version' => 'v0.28.1'],
         ['name' => 'laravel/ai', 'version' => 'v1.4.1'],
-        ['name' => 'laravel/framework', 'version' => 'v13.44.1'],
+        ['name' => 'laravel/framework', 'version' => 'v13.46.0'],
         ['name' => 'builtbyberry/laravel-swarm-pulse', 'version' => 'v0.2.0'],
         ['name' => 'builtbyberry/laravel-swarm-filament', 'version' => 'v0.4.0'],
         ['name' => 'builtbyberry/laravel-swarm-mcp', 'version' => 'v0.3.0'],
@@ -662,7 +662,7 @@ test('v029 recipe previews and selectively applies exact dependency edits with s
         ->and($findingIds)->toContain('v029-breaking-checklist', 'v029-companion-publication')
         ->and($findingIds)->not->toContain('framework-version', 'v028-breaking-checklist', 'v028-companion-publication');
     $checklist = collect($report['findings'])->firstWhere('id', 'v029-breaking-checklist')['message'];
-    expect($checklist)->toContain('13.44.1', 'let their transactions finish', 'three v0.29 migrations', 'start only the new version', 'open_wait_count', 'DurableOutbox', 'UPGRADING.md#upgrading-to-v0290')
+    expect($checklist)->toContain('13.46.0', 'let their transactions finish', 'three v0.29 migrations', 'start only the new version', 'open_wait_count', 'DurableOutbox', 'UPGRADING.md#upgrading-to-v0290')
         ->and($checklist)->toContain('LaravelSwarm::ignoreMigrations()', 'LaravelSwarm::$runsMigrations = false', 'php artisan vendor:publish --tag=swarm-migrations', 'from the staged v0.29 application', 'keep the file you already have for each migration', 'add only the v0.29 migrations you do not yet have', 'must not publish them as well');
 
     $applied = $assistant->apply($this->nativeUpgradeRoot, ['dependency:builtbyberry/laravel-swarm'], $report['preview_digest']);

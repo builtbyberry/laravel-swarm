@@ -73,9 +73,9 @@ until then, pull requests validate both matrices equally.
 
 **Laravel floor proof** — the two **lowest** jobs are the proof of the declared
 floor. `verify-adoption-dependencies.php minimum` fails unless they resolved and
-installed exactly Laravel **13.44.1** and Laravel AI **1.0.0** from their
+installed exactly Laravel **13.46.0** and Laravel AI **1.0.0** from their
 official source commits. No job ignores a security advisory. If an advisory is
-later published against 13.44.1, Composer resolves a newer release and that
+later published against 13.46.0, Composer resolves a newer release and that
 verification fails on purpose: the declared floor is then no longer installable,
 and the fix is to decide the new floor, not to add an advisory ignore. The floor
 lives in the `illuminate/concurrency` constraint in `composer.json`, the expected

@@ -7,14 +7,14 @@
 Do these in order.
 
 1. **Stage the v0.29 release.** Require `builtbyberry/laravel-swarm` `^0.29.0`
-   and Laravel 13.44.1 or a later 13.x release. The
+   and Laravel 13.46.0 or a later 13.x release. The
    [upgrade assistant](#upgrade-assistant)'s dependency action edits the Swarm
    constraint, keeping an exact pin exact, but it blocks its edits while your lock
-   holds a Laravel below 13.44.1: update Laravel first
+   holds a Laravel below 13.46.0: update Laravel first
    (`composer update laravel/framework`) and preview again, or edit `composer.json`
    by hand and run one combined Composer update. Composer refuses this release on
    an older lock. See
-   [Laravel 13.44.1 is now the minimum](#laravel-13441-is-now-the-minimum). Install
+   [Laravel 13.46.0 is now the minimum](#laravel-13460-is-now-the-minimum). Install
    the result where it does not serve traffic yet, together with the code changes
    in steps 2 and 3, before anything boots it (a Composer script that runs Artisan
    boots the application). Run steps 4, 5 and 7 from that staged release; it goes
@@ -102,7 +102,7 @@ php /path/to/laravel-swarm-v0.29.0/bin/swarm-upgrade \
 ```
 
 The recipe targets core 0.29.0 and keeps `laravel/ai ^1.0` with a 1.0.0 minimum.
-It blocks a lock below [Laravel 13.44.1](#laravel-13441-is-now-the-minimum), which
+It blocks a lock below [Laravel 13.46.0](#laravel-13460-is-now-the-minimum), which
 Composer would refuse. It targets Pulse 0.3.0, Filament 0.5.0, MCP 0.4.0, and
 memory-vector 0.4.0, the companion releases that add `^0.29` support and ship
 with core v0.29.0. Until those versions are published, the companion targets
@@ -160,38 +160,45 @@ Anthropic sources are reported, their positions, or how many times each occurs.
 See
 [Anthropic web search](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/citations.md#anthropic-web-search).
 
-### Laravel 13.44.1 is now the minimum
+### Laravel 13.46.0 is now the minimum
 
-Swarm now requires `illuminate/concurrency` `^13.44.1`, so the minimum Laravel is
-**13.44.1**. It was 13.16. Check what you have installed:
+Swarm now requires `illuminate/concurrency` `^13.46.0`, so the minimum Laravel is
+**13.46.0**. It was 13.16. Check what you have installed:
 
 ```bash
 composer show laravel/framework
 ```
 
-If it is below 13.44.1, update Laravel before or together with Swarm:
+If it is below 13.46.0, update Laravel before or together with Swarm:
 
 ```bash
 composer update laravel/framework builtbyberry/laravel-swarm
 ```
 
-If your `composer.lock` holds a Laravel below 13.44.1, Composer refuses to install
+If your `composer.lock` holds a Laravel below 13.46.0, Composer refuses to install
 this release until you do. Nothing else changes: there is no migration, config
 key or code change tied to this.
 
-**Why.** 13.44.1 is the first Laravel 13 release that no published
-`laravel/framework` advisory affects, as of 4 December 2026.
+**Why.** As of 2026-12-10, Laravel 13.46.0 is the first Laravel 13 release
+outside every published `laravel/framework` advisory range. Six advisories
+reported on 2026-12-09 affect every Laravel 13 release before 13.46.0:
 
-Laravel 13.0 through 13.44.0 are affected by `PKSA-7567-ypy7-f3yn` /
-CVE-2026-142610, "Numeric validation can exhaust resources via extreme exponent
-input", fixed in Laravel 13.44.1. Laravel 13.0 through 13.42 are also affected
-by `PKSA-nbbk-znnv-3y2b` / CVE-2026-142611, "Empty array key validation bypass",
-fixed in Laravel 13.43.0; the other `laravel/framework` advisories published on
-3 December 2026 are each fixed in 13.43.0 or earlier. Composer's default
-advisory policy refuses every affected release, so an earlier floor could no
-longer be installed with default settings. We have not assessed whether Swarm's
-own code reaches the affected validation; the floor moves so the declared
-minimum is one Composer will install and carries no known framework advisory.
+- `PKSA-t3j2-z489-s8s7` covers operator injection in two-argument relationship queries.
+- `PKSA-3hwq-8887-7jyg` and `PKSA-wc5q-4dzj-9kcd` cover trusted proxy prefixes that can change generated URLs.
+- `PKSA-5dj2-fd25-jhbd` covers memory exhaustion when formatting wildcard validation messages.
+- `PKSA-xdzw-wz88-g4fr` covers unescaped attributes in Vite asset tags.
+- `PKSA-h3t8-9js4-fnmt` covers a bypass of same-origin redirect enforcement.
+
+Earlier fixes included the empty array key validation bypass in Laravel 13.43.0
+(`PKSA-nbbk-znnv-3y2b`) and numeric validation resource exhaustion in 13.44.1
+(`PKSA-7567-ypy7-f3yn`). Laravel 13.45.0 fixed the IP spoofing and distinct
+validation issues reported on 2026-12-02. See the
+[Packagist framework advisory list](https://packagist.org/packages/laravel/framework/advisories).
+Composer's default advisory policy refuses every affected release, so an
+earlier floor can no longer be installed with default settings. We have not
+assessed whether Swarm's own code reaches the affected code paths; the floor
+moves so the declared minimum is one Composer will install and carries no
+known framework advisory.
 
 Laravel 13.0 through 13.39 are also affected by `PKSA-yxbx-3c9s-cjt9` /
 CVE-2026-128083, "Task Output Injection - Concurrency Process", fixed in Laravel
@@ -228,17 +235,14 @@ processes:
 
 On Laravel 13.43.0 each of those runs returned its real result and built no
 object. A test now holds the parallel-swarm path at the floor
-itself: the lowest-dependency CI jobs run it on exactly 13.44.1. The
+itself: the lowest-dependency CI jobs run it on exactly 13.46.0. The
 hierarchical and streaming paths were measured by hand on 13.43.0 and are not
 pinned by that test.
 
-Composer's default advisory policy already refuses the affected versions when
-it resolves dependencies: with Composer 2.11.1, resolving Swarm's previous
-requirements at their lowest selected Laravel 13.40.0 before
-`PKSA-nbbk-znnv-3y2b` was published, and 13.43.0 after it. With Composer
-2.11.3, resolving them at their lowest selects 13.44.1 since
-`PKSA-7567-ypy7-f3yn` was published. An application still on an older lock is
-the case this floor exists for.
+Composer's default advisory policy excludes affected versions. After the
+2026-12-09 advisories reached Composer, resolving Swarm's requirements at their
+lowest selects Laravel 13.46.0. Applications with an older lock must update
+Laravel to install Swarm v0.29.0.
 
 ### Wait creation at branch joins
 
@@ -1380,8 +1384,8 @@ Laravel 13.16 through 13.29 are affected by advisory
 Swarm's declared floor remains `^13.16`; applications should run Laravel 13.30
 or later.
 
-> This describes v0.28.0. The minimum has since moved to Laravel 13.44.1; see
-> [Laravel 13.44.1 is now the minimum](#laravel-13441-is-now-the-minimum).
+> This describes v0.28.0. The minimum has since moved to Laravel 13.46.0; see
+> [Laravel 13.46.0 is now the minimum](#laravel-13460-is-now-the-minimum).
 
 ### Companion packages
 

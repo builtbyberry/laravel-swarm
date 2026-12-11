@@ -356,12 +356,12 @@ test('v029 recipe is available through standalone and Artisan help preview and a
     file_put_contents($this->upgradeCommandRoot.'/composer.lock', json_encode(['packages' => [
         ['name' => 'builtbyberry/laravel-swarm', 'version' => 'v0.28.1'],
         ['name' => 'laravel/ai', 'version' => 'v1.4.1'],
-        ['name' => 'laravel/framework', 'version' => 'v13.44.1'],
+        ['name' => 'laravel/framework', 'version' => 'v13.46.0'],
     ]], JSON_THROW_ON_ERROR));
 
     $help = swarmUpgradeCli($this->upgradeCommandRoot, ['--help']);
     expect($help->getExitCode())->toBe(0)
-        ->and($help->getOutput())->toContain('0.28-to-0.29', 'targets v0.29.0', 'Laravel 13.44.1');
+        ->and($help->getOutput())->toContain('0.28-to-0.29', 'targets v0.29.0', 'Laravel 13.46.0');
 
     $options = ['--recipe=0.28-to-0.29', '--json'];
     $preview = swarmUpgradeCliReport(swarmUpgradeCli($this->upgradeCommandRoot, $options));
@@ -379,7 +379,7 @@ test('v029 recipe is available through standalone and Artisan help preview and a
         ->and(file_get_contents($this->upgradeCommandRoot.'/composer.json'))->toBe(str_replace('^0.28.0', '^0.29.0', $manifest));
 });
 
-test('the standalone v029 recipe blocks a Laravel 13.44.0 lock and passes 13.44.1', function (string $framework, bool $blocked): void {
+test('the standalone v029 recipe blocks a Laravel 13.45.0 lock and passes 13.46.0', function (string $framework, bool $blocked): void {
     $manifest = json_encode([
         'require' => ['builtbyberry/laravel-swarm' => '^0.28.0', 'laravel/ai' => '^1.0.0'],
     ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n";
@@ -396,7 +396,7 @@ test('the standalone v029 recipe blocks a Laravel 13.44.0 lock and passes 13.44.
     expect($floor)->toBe($blocked ? [[
         'id' => 'framework-version',
         'level' => 'blocker',
-        'message' => 'The locked Laravel framework is outside the supported 13.x line or below 13.44.1. Review framework requirements manually.',
+        'message' => 'The locked Laravel framework is outside the supported 13.x line or below 13.46.0. Review framework requirements manually.',
     ]] : [])
         ->and($preview['can_apply'])->toBe(! $blocked);
     if ($blocked) {
@@ -405,6 +405,6 @@ test('the standalone v029 recipe blocks a Laravel 13.44.0 lock and passes 13.44.
             ->and(file_get_contents($this->upgradeCommandRoot.'/composer.json'))->toBe($manifest);
     }
 })->with([
-    '13.44.0' => ['v13.44.0', true],
-    '13.44.1' => ['v13.44.1', false],
+    '13.45.0' => ['v13.45.0', true],
+    '13.46.0' => ['v13.46.0', false],
 ]);

@@ -9,8 +9,8 @@ use Illuminate\Filesystem\Filesystem;
 /*
  * The upgrade assistant's Laravel framework floor belongs to the selected recipe
  * (#679). The 0.25 to 0.28 recipes target Swarm lines whose floor was 13.16, so
- * their pre-flight is unchanged. The 0.28-to-0.29 recipe targets the 13.44.1
- * floor (#694), so a lock Composer would refuse is blocked in the preview.
+ * their pre-flight is unchanged. The 0.28-to-0.29 recipe targets the 13.46.0
+ * floor (#703), so a lock Composer would refuse is blocked in the preview.
  */
 
 beforeEach(function (): void {
@@ -55,6 +55,7 @@ test('each shipped recipe blocks a lock below its framework floor with the uncha
     ]])
         ->and(upgradeFloorFindings($this->floorRoot, $recipe, $source, 'v13.16.0'))->toBe([])
         ->and(upgradeFloorFindings($this->floorRoot, $recipe, $source, 'v13.45.0'))->toBe([])
+        ->and(upgradeFloorFindings($this->floorRoot, $recipe, $source, 'v13.47.0'))->toBe([])
         ->and(upgradeFloorFindings($this->floorRoot, $recipe, $source, 'v12.40.0'))->toHaveCount(1);
 })->with('shipped upgrade recipes');
 
@@ -65,19 +66,19 @@ test('the assistant reads the framework floor from the recipe, not a version of 
         ->and($source)->not->toContain('below 13.16');
 });
 
-test('the 0.28-to-0.29 recipe blocks a lock below Laravel 13.44.1 and passes one at it', function (): void {
+test('the 0.28-to-0.29 recipe blocks a lock below Laravel 13.46.0 and passes one at it', function (): void {
     $recipe = UpgradeRecipe::REALTIME_DISPATCH;
     $blocker = [[
         'id' => 'framework-version',
         'level' => 'blocker',
-        'message' => 'The locked Laravel framework is outside the supported 13.x line or below 13.44.1. Review framework requirements manually.',
+        'message' => 'The locked Laravel framework is outside the supported 13.x line or below 13.46.0. Review framework requirements manually.',
     ]];
 
-    expect((new UpgradeRecipe($recipe))->frameworkMinimum)->toBe('13.44.1')
+    expect((new UpgradeRecipe($recipe))->frameworkMinimum)->toBe('13.46.0')
         ->and(upgradeFloorFindings($this->floorRoot, $recipe, '0.28.1', 'v13.16.0'))->toBe($blocker)
-        ->and(upgradeFloorFindings($this->floorRoot, $recipe, '0.28.1', 'v13.44.0'))->toBe($blocker)
-        ->and(upgradeFloorFindings($this->floorRoot, $recipe, '0.28.1', 'v13.44.1'))->toBe([])
-        ->and(upgradeFloorFindings($this->floorRoot, $recipe, '0.28.1', 'v13.45.0'))->toBe([])
+        ->and(upgradeFloorFindings($this->floorRoot, $recipe, '0.28.1', 'v13.45.0'))->toBe($blocker)
+        ->and(upgradeFloorFindings($this->floorRoot, $recipe, '0.28.1', 'v13.46.0'))->toBe([])
+        ->and(upgradeFloorFindings($this->floorRoot, $recipe, '0.28.1', 'v13.47.0'))->toBe([])
         ->and(upgradeFloorFindings($this->floorRoot, $recipe, '0.28.1', 'v12.50.0'))->toBe($blocker);
 });
 
@@ -95,8 +96,8 @@ test('with no laravel/framework locked, the 0.28-to-0.29 recipe holds illuminate
         )), 'level');
     };
 
-    expect($findings(UpgradeRecipe::REALTIME_DISPATCH, '0.28.1', 'v13.44.0'))->toBe(['blocker'])
-        ->and($findings(UpgradeRecipe::REALTIME_DISPATCH, '0.28.1', 'v13.44.1'))->toBe([])
+    expect($findings(UpgradeRecipe::REALTIME_DISPATCH, '0.28.1', 'v13.45.0'))->toBe(['blocker'])
+        ->and($findings(UpgradeRecipe::REALTIME_DISPATCH, '0.28.1', 'v13.46.0'))->toBe([])
         ->and($findings(UpgradeRecipe::NATIVE_FEATURES, '0.27.0', 'v13.10.0'))->toBe([])
         ->and((new UpgradeRecipe(UpgradeRecipe::NATIVE_FEATURES))->frameworkComponent)->toBeNull();
 });
