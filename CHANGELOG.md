@@ -6,7 +6,7 @@ Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps 
 
 ### Fixed
 
-_To be filled in during release wrap-up._
+- **A retry whose worker dies after taking its lease is recovered (#657).** `swarm:recover` now redispatches a durable step or branch stranded by a retry worker that crashed after acquiring its lease, before or after it started running, including rows already stranded before upgrading. Recovery follows the existing lease expiry, grace period and batch limit.
 
 ### Changed
 

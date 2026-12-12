@@ -755,6 +755,7 @@ Note: for `queue()` and `broadcastOnQueue()`, input guardrails run twice — onc
 - Redispatches runs where the lease has expired and the status is `pending` or `running`
 - Releases branch parents that are waiting on branches that have all reached terminal state. The release and the continuation's outbox row commit together; `swarm:relay` pushes the continuation (or eager dispatch, for step-durable runs), so run the relay as well, on a schedule or as a daemon
 - Dispatches due retries (runs where `next_retry_at` has passed)
+- Redispatches a retry in the stale-run sweep if its worker dies after taking the lease, before or after it starts running, once the lease has expired and the row has been idle for `swarm.durable.recovery.grace_seconds`.
 - Releases timed-out durable waits
 
 Recovery is safe to run repeatedly — it is idempotent. It does not replay completed steps. Schedule it frequently:
