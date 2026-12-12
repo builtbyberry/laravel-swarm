@@ -18,10 +18,11 @@ jobs:
   mutate:
     name: PHP 8.5 - Pest Mutate (baseline)
     runs-on: ubuntu-24.04
-    # Non-blocking informational job — failure surfaces in the schedule run
-    # but does not gate any other workflow. A gating threshold via --min
+    # Informational job: it runs in its own scheduled workflow, so it gates no
+    # pull request. Do not add `continue-on-error`. It makes a run whose tests
+    # failed before any mutation ran, and so has no score, report success. A low
+    # score does not fail the job, because no --min threshold is set yet. One
     # will land in a follow-up once baseline scores stabilise (see issue #12).
-    continue-on-error: true
     # Xdebug avoids the hosted PCOV crashes, but the full mutation baseline can
     # exceed two hours. Keep enough headroom for the informational run to
     # produce a usable score instead of being cancelled before completion.

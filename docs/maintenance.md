@@ -822,8 +822,9 @@ operator procedures have been proven in production-like use.
 
 Laravel Swarm ships two scheduled GitHub Actions workflows with different
 failure policies. The moving-development nightly is a hard pull-request and
-pre-tag proof. The daily mutation workflow is informational and uses
-`continue-on-error: true`. The maintainer reviews both weekly as part of
+pre-tag proof. The daily mutation workflow is informational: it gates no pull
+request, and a low score does not fail it. A run that ends without a score does
+fail. The maintainer reviews both weekly as part of
 release-readiness and again before tagging any release.
 
 ### Nightly Laravel 13.x moving branch
@@ -874,6 +875,25 @@ release-readiness and again before tagging any release.
   parallel non-`ci-serial` execution data; serial verification is not merged
   into that report. Do not remove either half or lower the 80% floor.
 
+#### Coverage memory
+
+PHPUnit's coverage data lists every test that executed each line. Pest merges
+those lists from all workers, writes them to a file and loads the file back for
+the `--min` check while still holding the first copy, so the gate's memory grew
+with the number of tests rather than with the source. `composer test:coverage:ci`
+sets `SWARM_COVERAGE_COMPACT=1`, which turns on
+`tests/Support/Coverage/CompactCoverageExtension.php`: each worker reduces a
+line's list to one entry before writing its coverage file.
+Covered, uncovered and non-executable lines stay distinct, so the percentage and
+the 80% floor are unaffected.
+
+- **Leave it off** for anything that needs to know which test covered a line:
+  mutation testing, an HTML report, or `composer test:coverage`.
+- **It uses php-code-coverage classes marked `@internal`**, so a PHPUnit update
+  can break it. Pest's parallel run then exits 1 after reporting every test as
+  passed, with no message. Remove the `<extensions>` block from `phpunit.xml` and
+  run the command again to confirm that the extension is the cause.
+
 ### Daily Pest mutation
 
 `.github/workflows/mutation.yml`
@@ -893,8 +913,11 @@ release-readiness and again before tagging any release.
   trend weekly during release-readiness. There is no per-PR signal to react
   to.
 - **What to do when it fails.** Two failure modes:
-  - **Job error** (composer install, timeout, infrastructure). Re-run
-    manually. If it persists, treat it as a workflow bug.
+  - **Job error** (composer install, failing tests, timeout, infrastructure).
+    The run shows as failed and has no score. Pest runs the covering tests
+    before it mutates anything, so one failing test ends the run. Fix the test,
+    or re-run manually for an infrastructure error. If it persists, treat it as
+    a workflow bug.
   - **Surviving mutants reported.** Open the run output and read the surviving
     mutations. For each, decide whether the gap warrants a new test case, an
     assertion strengthening, or an explicit ignore comment. Do not chase a
@@ -918,7 +941,8 @@ Raise the floor only after the baseline is stable. The criteria:
 
 When those hold, set `--min=<floor>` in the `test:mutation` composer script
 and note the change in `CHANGELOG.md` under the release that adopts it.
-Continue to keep the workflow `continue-on-error: true` for one additional
-release after introducing a floor, so a regression surfaces as a red badge
-rather than a blocked merge. Promote to a blocking job only after the floor
-has held through a full release cycle.
+Keep the job in its own scheduled workflow for one additional release after
+introducing a floor, so a regression surfaces as a red badge rather than a
+blocked merge. Do not add `continue-on-error`: it turns that badge green.
+Promote to a blocking job only after the floor has held through a full release
+cycle.

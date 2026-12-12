@@ -38,7 +38,9 @@ jobs:
           # exit 139. Keep the complete coverage gate on the supported Xdebug
           # driver rather than weakening the matrix, test scope, or floor.
           coverage: xdebug
-          ini-values: memory_limit=1G
+          # Headroom only: composer test:coverage:ci drops the per-line lists of
+          # covering tests that once pushed the merge past 1G.
+          ini-values: memory_limit=2G
 
       - name: Install dependencies
         if: matrix.dependencies == 'stable-latest'

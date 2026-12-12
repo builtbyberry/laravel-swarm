@@ -133,6 +133,8 @@ interface DurableRunStore
     public function cancelBranches(string $runId, ?string $parentNodeId = null): void;
 
     /**
+     * Include stale pending or running branches whose retry deadline has passed and whose lease has expired (#657).
+     *
      * @return array<int, array<string, mixed>>
      */
     public function recoverableBranches(?string $runId = null, ?string $swarmClass = null, int $limit = 50, int $graceSeconds = 300): array;
@@ -184,6 +186,8 @@ interface DurableRunStore
     public function cancel(string $runId): bool;
 
     /**
+     * Include stale pending or running runs whose retry deadline has passed and whose lease has expired (#657).
+     *
      * @return array<int, array<string, mixed>>
      */
     public function recoverable(?string $runId = null, ?string $swarmClass = null, int $limit = 50, int $graceSeconds = 300): array;

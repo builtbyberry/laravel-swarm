@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.30.0 - unreleased
+
+Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps left after v0.29.0, and finish durable child-swarm recovery.
+
+### Fixed
+
+- **A retry whose worker dies after taking its lease is recovered (#657).** `swarm:recover` now redispatches a durable step or branch stranded by a retry worker that crashed after acquiring its lease, before or after it started running, including rows already stranded before upgrading. Recovery follows the existing lease expiry, grace period and batch limit.
+
+### Changed
+
+- **CI: the coverage gate's memory no longer grows with the number of tests.** `composer test:coverage:ci` sets `SWARM_COVERAGE_COMPACT=1`, so each parallel worker reports whether a line was covered, not which tests covered it. The merging process peaks at about 290 MB instead of more than 1 GB, with the same coverage for every file and the same 80% floor. Mutation testing and `composer test:coverage` keep the full data. Two architecture tests now check that runners do not use facades and that `src/Contracts` holds only interfaces. Test tooling only; no package behavior changes.
+
 ## v0.29.0 - 2026-12-11
 
 Durable real-time dispatch and relay cost — with the opt-in `swarm.durable.eager_dispatch` on an asynchronous queue, a durable step reaches the queue the moment it commits instead of waiting for the next swarm:relay tick, with the relay as the fallback, and a relay drain can cost less. The minimum Laravel is now 13.46.0 (#703). Tool input and the `FinalAgent` native chat answer can stream live (both opt-in), durable per-node streaming can batch its writes, and on `laravel/ai` 1.4 a failing native tool of an agent Swarm invokes propagates again by default, as on earlier versions; the new `recover` policy opts out. On database persistence the upgrade needs a drained cutover; see [UPGRADING](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-v0290).

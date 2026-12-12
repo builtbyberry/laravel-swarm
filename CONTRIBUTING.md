@@ -65,7 +65,10 @@ test file from crossing into the next. In the coverage command, Pest merges
 coverage from the parallel non-`ci-serial` tests against the complete source
 filter before enforcing the existing 80% aggregate floor; the following serial
 run verifies provider-tool behavior but does not contribute execution data to
-that percentage. Both processes must pass. Per-file startup and the serial
+that percentage. Both processes must pass. The coverage command also sets
+`SWARM_COVERAGE_COMPACT=1`, which has each worker report only whether a line was
+covered, not which tests covered it; see "Coverage memory" in
+`docs/maintenance.md`. Per-file startup and the serial
 boundary deliberately trade additional hosted runtime for deterministic
 isolation. If workflow runtime becomes prohibitive, maintainers may split
 **lowest**-resolution lint, coverage, or process-concurrency into a nightly job;
@@ -84,7 +87,7 @@ the fixtures in `tests/Unit/Adoption/DependencyProofTest.php`, the requirements
 lines in `README.md` and `docs/getting-started.md`, and a new `UPGRADING.md`
 section; move them together.
 
-The four normal Pest 5 jobs use Xdebug, `memory_limit=1G`, four concurrent test
+The four normal Pest 5 jobs use Xdebug, `memory_limit=2G`, four concurrent test
 workers with a fresh worker for every parallel test-file assignment, the
 complete source filter, and the **80% aggregate** coverage floor, followed by
 the fresh serial `ci-serial` behavior-verification process described above.

@@ -155,7 +155,7 @@ it('preserves full Pest 5 coverage and proves the Laravel floor on the lowest la
     expect($coverage[0])->not->toHaveKeys(['if', 'continue-on-error']);
     $normalSetup = array_values(array_filter($normal['steps'], fn (array $step): bool => str_starts_with($step['uses'] ?? '', 'shivammathur/setup-php@')))[0];
     expect($normalSetup['with']['coverage'])->toBe('xdebug');
-    expect($normalSetup['with']['ini-values'])->toBe('memory_limit=1G');
+    expect($normalSetup['with']['ini-values'])->toBe('memory_limit=2G');
     $normalCommands = implode("\n", array_column($normal['steps'], 'run'));
     expect($normalCommands)->not->toContain('policy.advisories.ignore', 'policy.advisories.block');
     $manifest = json_decode(file_get_contents(dirname(__DIR__, 3).'/composer.json'), true, flags: JSON_THROW_ON_ERROR);
@@ -167,7 +167,7 @@ it('preserves full Pest 5 coverage and proves the Laravel floor on the lowest la
             '@php -d memory_limit=512M vendor/bin/pest --group=ci-serial',
         ])
         ->and($manifest['scripts']['test:coverage:ci'])->toBe([
-            'vendor/bin/pest --parallel --processes=4 --max-batch-size=1 --exclude-group=ci-serial --coverage --min=80',
+            'SWARM_COVERAGE_COMPACT=1 vendor/bin/pest --parallel --processes=4 --max-batch-size=1 --exclude-group=ci-serial --coverage --min=80',
             '@php -d memory_limit=512M vendor/bin/pest --group=ci-serial',
         ]);
     foreach (['test:ci', 'test:coverage:ci'] as $script) {
@@ -242,9 +242,11 @@ it('keeps mutation coverage on the hosted stable driver without weakening its ba
     expect($workflow['on'])->toHaveKeys(['schedule', 'workflow_dispatch']);
     expect($workflow['permissions'])->toBe(['contents' => 'read']);
     $job = $workflow['jobs']['mutate'];
-    expect($job['continue-on-error'])->toBeTrue()
+    // The workflow gates no pull request, so a run that ends without a score must show as failed.
+    expect($job)->not->toHaveKey('continue-on-error')
         ->and($job['timeout-minutes'])->toBe(240);
     $steps = array_column($job['steps'], null, 'name');
+    expect($steps['Run Pest mutation testing'])->not->toHaveKey('continue-on-error');
     expect($steps['Setup PHP']['with'])->toMatchArray([
         'php-version' => '8.5',
         'coverage' => 'xdebug',

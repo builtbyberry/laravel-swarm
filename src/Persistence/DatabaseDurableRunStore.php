@@ -1144,13 +1144,14 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             ->join($durableTable.' as runs', 'branches.run_id', '=', 'runs.run_id')
             ->whereIn('branches.status', ['pending', 'running'])
             ->where('branches.updated_at', '<=', $threshold)
-            ->whereNull('branches.next_retry_at')
             ->where(function ($query) use ($now): void {
                 $query->whereNull('branches.leased_until')
                     ->orWhere('branches.leased_until', '<', $now);
             })
             ->whereNull('runs.finished_at')
             ->select('branches.*');
+
+        $this->whereNoRetryPendingOrStranded($query, $now, 'branches.');
 
         if ($runId !== null) {
             $query->where('branches.run_id', $runId);
@@ -1553,7 +1554,6 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             ->whereIn('status', ['pending', 'running'])
             ->whereNull('finished_at')
             ->where('coordination_profile', '!=', CoordinationProfile::QueueHierarchicalParallel->value)
-            ->whereNull('next_retry_at')
             ->where('updated_at', '<=', $threshold)
             ->where(function ($query) use ($now): void {
                 $query->whereNull('leased_until')
@@ -1561,6 +1561,8 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             })
             ->orderBy('updated_at')
             ->limit($limit);
+
+        $this->whereNoRetryPendingOrStranded($query, $now);
 
         if ($runId !== null) {
             $query->where('run_id', $runId);
@@ -1571,6 +1573,19 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         }
 
         return $this->hydrateSweepRecords($query->get());
+    }
+
+    // A due retry with an expired lease means the worker died after taking its lease (#657).
+    // An unleased due retry belongs to the due-retry sweep.
+    private function whereNoRetryPendingOrStranded(Builder $query, DateTimeInterface $now, string $prefix = ''): void
+    {
+        $query->where(function (Builder $query) use ($now, $prefix): void {
+            $query->whereNull($prefix.'next_retry_at')
+                ->orWhere(function (Builder $query) use ($now, $prefix): void {
+                    $query->where($prefix.'next_retry_at', '<=', $now)
+                        ->where($prefix.'leased_until', '<', $now);
+                });
+        });
     }
 
     public function dueRetries(?string $runId = null, ?string $swarmClass = null, int $limit = 50): array
@@ -2030,14 +2045,13 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     {
         $timestamp = Carbon::now('UTC');
 
-        $this->branchTable()
+        $query = $this->branchTable()
             ->where('run_id', $runId)
             ->where('branch_id', $branchId)
-            ->whereIn('status', ['pending', 'running'])
-            ->whereNull('next_retry_at')
-            ->update([
-                'updated_at' => $timestamp,
-            ]);
+            ->whereIn('status', ['pending', 'running']);
+
+        $this->whereNoRetryPendingOrStranded($query, $timestamp);
+        $query->update(['updated_at' => $timestamp]);
     }
 
     public function markBranchRetryRecoveryDispatched(string $runId, string $branchId): void
