@@ -65,7 +65,10 @@ test file from crossing into the next. In the coverage command, Pest merges
 coverage from the parallel non-`ci-serial` tests against the complete source
 filter before enforcing the existing 80% aggregate floor; the following serial
 run verifies provider-tool behavior but does not contribute execution data to
-that percentage. Both processes must pass. Per-file startup and the serial
+that percentage. Both processes must pass. The coverage command also sets
+`SWARM_COVERAGE_COMPACT=1`, which has each worker report only whether a line was
+covered, not which tests covered it; see "Coverage memory" in
+`docs/maintenance.md`. Per-file startup and the serial
 boundary deliberately trade additional hosted runtime for deterministic
 isolation. If workflow runtime becomes prohibitive, maintainers may split
 **lowest**-resolution lint, coverage, or process-concurrency into a nightly job;

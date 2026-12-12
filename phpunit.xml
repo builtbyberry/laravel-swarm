@@ -15,6 +15,9 @@
             <directory>tests/Installer</directory>
         </testsuite>
     </testsuites>
+    <extensions>
+        <bootstrap class="BuiltByBerry\LaravelSwarm\Tests\Support\Coverage\CompactCoverageExtension"/>
+    </extensions>
     <source>
         <include>
             <directory suffix=".php">src</directory>

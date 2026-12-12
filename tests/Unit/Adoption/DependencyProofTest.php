@@ -167,7 +167,7 @@ it('preserves full Pest 5 coverage and proves the Laravel floor on the lowest la
             '@php -d memory_limit=512M vendor/bin/pest --group=ci-serial',
         ])
         ->and($manifest['scripts']['test:coverage:ci'])->toBe([
-            'vendor/bin/pest --parallel --processes=4 --max-batch-size=1 --exclude-group=ci-serial --coverage --min=80',
+            'SWARM_COVERAGE_COMPACT=1 vendor/bin/pest --parallel --processes=4 --max-batch-size=1 --exclude-group=ci-serial --coverage --min=80',
             '@php -d memory_limit=512M vendor/bin/pest --group=ci-serial',
         ]);
     foreach (['test:ci', 'test:coverage:ci'] as $script) {

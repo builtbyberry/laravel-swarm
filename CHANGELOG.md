@@ -10,7 +10,7 @@ Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps 
 
 ### Changed
 
-_To be filled in during release wrap-up._
+- **CI: the coverage gate's memory no longer grows with the number of tests.** `composer test:coverage:ci` sets `SWARM_COVERAGE_COMPACT=1`, so each parallel worker reports whether a line was covered, not which tests covered it. The merging process peaks at about 290 MB instead of more than 1 GB, with the same coverage for every file and the same 80% floor. Mutation testing and `composer test:coverage` keep the full data. Two architecture tests now check that runners do not use facades and that `src/Contracts` holds only interfaces. Test tooling only; no package behavior changes.
 
 ## v0.29.0 - 2026-12-11
 
