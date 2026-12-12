@@ -138,6 +138,10 @@ php artisan swarm:recover --run-id=<run-id>
 php artisan swarm:recover --swarm='App\Ai\Swarms\ComplianceReviewSwarm' --limit=25
 ```
 
+If a retry worker dies after taking its lease, either before or after it starts running,
+the stale-run sweep in `swarm:recover` redispatches the retry once the lease has expired
+and the row has been idle for `swarm.durable.recovery.grace_seconds`.
+
 Retry jobs use the durable queue routing recorded for the run. If you chain
 `onConnection()` or `onQueue()` on `dispatchDurable()`, later recovery dispatches
 continue using that routing.
