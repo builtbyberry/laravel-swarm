@@ -38,7 +38,9 @@ jobs:
           # exit 139. Keep the complete coverage gate on the supported Xdebug
           # driver rather than weakening the matrix, test scope, or floor.
           coverage: xdebug
-          ini-values: memory_limit=1G
+          # Merging the parallel coverage files needs more than 1G: the merged report
+          # keeps, for every line, the list of tests that covered it.
+          ini-values: memory_limit=2G
 
       - name: Install dependencies
         if: matrix.dependencies == 'stable-latest'
