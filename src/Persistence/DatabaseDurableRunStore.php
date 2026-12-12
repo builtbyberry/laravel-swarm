@@ -32,6 +32,7 @@ use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\QueryException;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use PDOException;
@@ -2652,24 +2653,21 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             'updated_at' => $timestamp,
         ];
 
-        $this->connection->transaction(function () use ($parentRunId, $childRunId, $intent, $timestamp): void {
-            // Insert the child, or only lock the row already under this run id: the key is
-            // set to itself.
-            $this->childRunTable()->upsert([
-                [
-                    ...$intent,
-                    'parent_run_id' => $parentRunId,
-                    'child_run_id' => $childRunId,
-                    'output' => null,
-                    'failure' => null,
-                    'dispatched_at' => null,
-                    'terminal_event_dispatched_at' => null,
-                    'created_at' => $timestamp,
-                ],
-            ], ['child_run_id'], ['child_run_id']);
-
+        try {
+            // In its own transaction, so a run id that already exists undoes only this insert.
+            $this->connection->transaction(fn (): bool => $this->childRunTable()->insert([
+                ...$intent,
+                'parent_run_id' => $parentRunId,
+                'child_run_id' => $childRunId,
+                'output' => null,
+                'failure' => null,
+                'dispatched_at' => null,
+                'terminal_event_dispatched_at' => null,
+                'created_at' => $timestamp,
+            ]));
+        } catch (UniqueConstraintViolationException) {
             $this->replaceableChildIntent($childRunId)->update($intent);
-        });
+        }
     }
 
     /**

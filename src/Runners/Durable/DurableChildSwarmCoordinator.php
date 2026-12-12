@@ -107,7 +107,11 @@ class DurableChildSwarmCoordinator
             $dispatch();
         }
 
-        $child = $this->durableRuns->childRunForChild($context->runId);
+        // Lineage only where the store offers it: a repeated dispatch can meet a child whose
+        // stored input cannot be decrypted, and only its status is needed here.
+        $child = $this->durableRuns instanceof DatabaseDurableRunStore
+            ? $this->durableRuns->childRunLineageForChild($context->runId)
+            : $this->durableRuns->childRunForChild($context->runId);
 
         return new DurableChildRun($parentRunId, $context->runId, $childSwarmClass, (string) ($child['status'] ?? 'pending'));
     }

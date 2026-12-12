@@ -48,6 +48,13 @@ test('a repeated dispatch leaves a claimed child as it is', function (): void {
     Event::assertDispatchedTimes(SwarmChildStarted::class, 1);
 });
 
+test('a repeated dispatch does not fail on a claimed child whose stored input cannot be decrypted', function (): void {
+    repeatedChildDispatch($this->parentId, FakeSequentialSwarm::class, 'first');
+    DB::table('swarm_durable_child_runs')->where('child_run_id', 'child-a')->update(['context_payload' => '{"run_id":"child-a","input":"sw0:bm90LXJlYWw="}']);
+
+    expect(repeatedChildDispatch($this->parentId, FakeSequentialSwarm::class, 'second'))->toBe('pending');
+});
+
 test('recovery continues a parent that dispatched a completed child again', function (): void {
     $store = app(DurableRunStore::class);
     $manager = app(DurableSwarmManager::class);
