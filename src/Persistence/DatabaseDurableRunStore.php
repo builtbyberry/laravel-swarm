@@ -2653,21 +2653,30 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             'updated_at' => $timestamp,
         ];
 
-        try {
-            // In its own transaction, so a run id that already exists undoes only this insert.
-            $this->connection->transaction(fn (): bool => $this->childRunTable()->insert([
-                ...$intent,
-                'parent_run_id' => $parentRunId,
-                'child_run_id' => $childRunId,
-                'output' => null,
-                'failure' => null,
-                'dispatched_at' => null,
-                'terminal_event_dispatched_at' => null,
-                'created_at' => $timestamp,
-            ]));
-        } catch (UniqueConstraintViolationException) {
-            $this->replaceableChildIntent($childRunId)->update($intent);
+        // Looked up first: the error for a duplicate insert carries the child's input, and
+        // Laravel reads an input that mentions a locked database as a deadlock. The catch is
+        // for a row this transaction's snapshot could not show.
+        if ($this->childRunTable()->where('child_run_id', $childRunId)->doesntExist()) {
+            try {
+                // In its own transaction, so a duplicate undoes only this insert.
+                $this->connection->transaction(fn (): bool => $this->childRunTable()->insert([
+                    ...$intent,
+                    'parent_run_id' => $parentRunId,
+                    'child_run_id' => $childRunId,
+                    'output' => null,
+                    'failure' => null,
+                    'dispatched_at' => null,
+                    'terminal_event_dispatched_at' => null,
+                    'created_at' => $timestamp,
+                ]));
+
+                return;
+            } catch (UniqueConstraintViolationException) {
+                // Replaced below, if it may be.
+            }
         }
+
+        $this->replaceableChildIntent($childRunId)->update($intent);
     }
 
     /**

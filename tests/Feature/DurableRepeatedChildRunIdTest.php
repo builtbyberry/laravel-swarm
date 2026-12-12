@@ -55,6 +55,13 @@ test('a repeated dispatch does not fail on a claimed child whose stored input ca
     expect(repeatedChildDispatch($this->parentId, FakeSequentialSwarm::class, 'second'))->toBe('pending');
 });
 
+test('a repeated dispatch whose input mentions a locked database is not taken for a deadlock', function (): void {
+    config()->set('swarm.persistence.encrypt_at_rest', false);
+    repeatedChildDispatch($this->parentId, FakeSequentialSwarm::class, 'first');
+
+    expect(repeatedChildDispatch($this->parentId, FakeSequentialSwarm::class, 'why is the database is locked error shown?'))->toBe('pending');
+});
+
 test('recovery continues a parent that dispatched a completed child again', function (): void {
     $store = app(DurableRunStore::class);
     $manager = app(DurableSwarmManager::class);
