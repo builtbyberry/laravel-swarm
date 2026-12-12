@@ -124,6 +124,41 @@ parent next step.
 Child output and failure details stay on the child lineage row and child run
 history. They are not copied wholesale into the parent runtime context.
 
+### A worker that dies before starting the child
+
+The child's intent and the parent's wait commit together, and the child is started
+right after. If the worker dies in between, `swarm:recover` starts the child on its
+next sweep. What it starts the child with depends on what was kept when the child was
+dispatched:
+
+| When the child was dispatched | What recovery does |
+|---|---|
+| `swarm.durable.child_swarms.retain_input` on (the default) and active context allowed | Starts the child with the input its parent gave it, whatever `swarm.capture.inputs` says. |
+| `retain_input` off, or a capture policy refused active context for that child | Never starts it. Once the child has been idle for `swarm.durable.recovery.grace_seconds`, fails it and continues the parent. |
+| The input could not be kept (it is over a `swarm.limits` size, or is not plain data), or the kept copy is damaged | The same: fails the child after the grace period. |
+| Dispatched by a version before v0.30.0 | Starts it from the recorded evidence if capture did not redact it; otherwise fails it after the grace period. |
+| The kept input cannot be decrypted (`APP_KEY` changed) | Skips it with a warning and leaves it `pending`. The next sweep after the key is corrected starts it. |
+
+A child is never started on `[redacted]` or on a missing input in place of the real
+one. A child recovery fails this way has
+`BuiltByBerry\LaravelSwarm\Exceptions\UnrecoverableChildIntentException` as its
+failure class (recorded even when failure messages are redacted), writes an error to
+the log, closes the parent's wait as `child_failed`, and dispatches
+`SwarmChildFailed`. Dispatch the work again from your application if it is still
+needed.
+
+The grace period gives a live worker time to start the child itself. It runs from the
+last write to the child's record, so it also counts time spent inside your own
+database transaction: if you dispatch a child inside a transaction that stays open
+longer than the grace period, or a `SwarmWaiting` listener runs that long, with
+retention off, a sweep can fail the child before your worker starts it. Keep retention on, or
+raise the grace period, for such code.
+
+For children dispatched before v0.30.0, two things cannot be told apart from the
+record: an input that really was the text `[redacted]` is treated as redacted, and
+artifacts left out because `swarm.capture.artifacts` was off are missing from the
+recovered child.
+
 ### Uncatchable death before child start
 
 A child dispatch claim is handed back after ordinary exceptions, validation
@@ -144,15 +179,13 @@ Use this manual runbook:
    `php artisan swarm:cancel <parent-run-id>`.
 4. Start a replacement through your application's normal dispatch code using
    the original operational input. There is no generic Artisan redispatch
-   command because the package cannot reconstruct redacted input safely.
+   command.
 
 `swarm:recover` cannot clear or retry this stamped claim. If the application did
 not retain the original operational input, it cannot safely create a replacement;
 leave the parent cancelled and investigate from application-owned records.
-Recovery cannot safely automate this yet because the stored child intent is the
-capture/evidence view and may contain `[redacted]` instead of operational input
-when input capture is disabled. The operational-input separation and observable
-degraded recovery path are tracked for v0.26.0.
+The input kept for recovery does not change this: recovery starts only children that
+no worker has claimed.
 
 ## Inspecting Parent And Child Runs
 
@@ -185,6 +218,26 @@ interpret failed child work.
 Child outputs and failures can contain sensitive data. They follow the same
 capture, encryption, redaction, and pruning rules as other durable operational
 records.
+
+Two copies of a child's input are involved, and each has its own setting:
+
+- **Evidence**, shown by `swarm:inspect` and the companion dashboards, follows
+  `swarm.capture.inputs`. Off, it holds `[redacted]`.
+- **The input kept for recovery** follows `swarm.durable.child_swarms.retain_input`
+  (`SWARM_DURABLE_RETAIN_CHILD_INPUT`, on by default) and `swarm.capture.active_context`.
+  It is stored in `swarm_durable_child_runs.recovery_input`, is not part of
+  Swarm's inspection output, events or log messages, and is encrypted when
+  `swarm.persistence.encrypt_at_rest` is on. With encryption at rest off it is plain
+  text in the database, as the running child's own context is.
+  Laravel's own query log and `QueryExecuted` event carry whatever is written to the
+  database, this included. A custom `CapturePolicy` is asked with the child's context and
+  the actor bound to it with `withActor()`; an actor found later, in Laravel Context or
+  the authenticated user, is not known yet.
+
+The kept input is erased when the child completes, fails or is cancelled. A child that
+never finishes keeps it until its record is pruned with its parent run. To store no
+copy at all, set `SWARM_DURABLE_RETAIN_CHILD_INPUT=false`; children whose worker dies
+before starting them are then failed instead of recovered.
 
 Keep child task payloads plain and minimal:
 
