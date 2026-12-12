@@ -242,9 +242,11 @@ it('keeps mutation coverage on the hosted stable driver without weakening its ba
     expect($workflow['on'])->toHaveKeys(['schedule', 'workflow_dispatch']);
     expect($workflow['permissions'])->toBe(['contents' => 'read']);
     $job = $workflow['jobs']['mutate'];
-    expect($job['continue-on-error'])->toBeTrue()
+    // The workflow gates no pull request, so a run that ends without a score must show as failed.
+    expect($job)->not->toHaveKey('continue-on-error')
         ->and($job['timeout-minutes'])->toBe(240);
     $steps = array_column($job['steps'], null, 'name');
+    expect($steps['Run Pest mutation testing'])->not->toHaveKey('continue-on-error');
     expect($steps['Setup PHP']['with'])->toMatchArray([
         'php-version' => '8.5',
         'coverage' => 'xdebug',
