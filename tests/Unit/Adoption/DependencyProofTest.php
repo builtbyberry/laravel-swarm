@@ -155,7 +155,7 @@ it('preserves full Pest 5 coverage and proves the Laravel floor on the lowest la
     expect($coverage[0])->not->toHaveKeys(['if', 'continue-on-error']);
     $normalSetup = array_values(array_filter($normal['steps'], fn (array $step): bool => str_starts_with($step['uses'] ?? '', 'shivammathur/setup-php@')))[0];
     expect($normalSetup['with']['coverage'])->toBe('xdebug');
-    expect($normalSetup['with']['ini-values'])->toBe('memory_limit=1G');
+    expect($normalSetup['with']['ini-values'])->toBe('memory_limit=2G');
     $normalCommands = implode("\n", array_column($normal['steps'], 'run'));
     expect($normalCommands)->not->toContain('policy.advisories.ignore', 'policy.advisories.block');
     $manifest = json_decode(file_get_contents(dirname(__DIR__, 3).'/composer.json'), true, flags: JSON_THROW_ON_ERROR);
