@@ -434,6 +434,18 @@ class SwarmCapture
         return $this->policy->activeContext() === CaptureDecision::Full;
     }
 
+    /**
+     * Whether a context other than the running one may be kept as operational state. The
+     * context-free decision governs every active-context write, and a policy that decides
+     * per run or per actor is asked about this context, and the actor already bound to it,
+     * as well: both must allow it.
+     */
+    public function retainsActiveContextFor(RunContext $context): bool
+    {
+        return $this->capturesActiveContext()
+            && $this->policy->activeContext($context, $context->actor()) === CaptureDecision::Full;
+    }
+
     public function capturesFailures(): bool
     {
         return $this->capturesInputs() && $this->capturesOutputs();

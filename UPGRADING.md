@@ -1,5 +1,50 @@
 # Upgrading Laravel Swarm
 
+## Upgrading to v0.30.0
+
+### A child swarm's input is kept for recovery (#455)
+
+A new migration,
+`2026_12_12_000001_add_recovery_input_to_swarm_durable_child_runs`, adds a nullable
+`recovery_input` column to `swarm_durable_child_runs` (the table named by
+`swarm.tables.durable_child_runs`). It changes no existing rows. With database
+persistence, stop the workers and the `swarm:recover` schedule, run
+`php artisan migrate`, then start only the new version: durable runs refuse to start
+without the column. If your application turned off the package's own migration loading
+(`LaravelSwarm::ignoreMigrations()` or `LaravelSwarm::$runsMigrations = false`) and runs
+published copies, copy this one migration first with
+`php artisan vendor:publish --tag=swarm-migrations`; step 5 of the v0.29 checklist below
+says how to avoid duplicate copies. An older worker left running still recovers a child from its
+redacted record, as it did before.
+
+**What is stored.** By default Swarm now keeps the input a parent gives a child swarm,
+in that column, until the child finishes, even when `swarm.capture.inputs` is off. It
+is encrypted when `swarm.persistence.encrypt_at_rest` is on (the default), is never
+shown by `swarm:inspect` or the companion dashboards, and is erased when the child
+completes, fails or is cancelled. It holds what the running child's own context
+already holds, but exists from the moment the child is recorded. To keep no copy, set
+`SWARM_DURABLE_RETAIN_CHILD_INPUT=false` before you start the new version.
+
+**What recovery does differently.** A child whose worker died before starting it is
+started with its real input. If that input is not available (retention off, or the
+child was recorded by an earlier version with input capture off), recovery fails the
+child with `UnrecoverableChildIntentException` after
+`swarm.durable.recovery.grace_seconds` and continues its parent. Before, it ran the child on the
+text `[redacted]`. See
+[Durable child swarms](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-child-swarms.md#a-worker-that-dies-before-starting-the-child).
+
+**Custom stores.** The `DurableRunStore` contract is unchanged. A subclass of the
+bundled database store that overrides `createChildRun()` should call the parent.
+A subclass that overrides `undispatchedChildRuns()`, `childRuns()` or
+`childRunForChild()` should know that recovery, child completion and parent
+reconciliation no longer call them. If you overrode `childRunForChild()` to give recovery
+a child's real input, remove that override: recovery now uses the kept input.
+
+**Rolling back.** Let pending children start or finish first, then stop the workers and
+roll back the migration with the v0.30 package still installed. Dropping the column
+erases the kept inputs, and an earlier version recovers any child still pending from
+its capture view.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0

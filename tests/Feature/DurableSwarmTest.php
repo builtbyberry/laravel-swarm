@@ -2909,8 +2909,10 @@ test('recovery skips an undecryptable child and leaves it re-dispatchable, not f
 
     $childRunId = app(DurableRunStore::class)->childRuns($response->runId)[0]['child_run_id'];
 
-    // Corrupt the child's stored context payload so it can't decrypt (rotated/wrong APP_KEY).
+    // Corrupt the child's stored context payload so it can't decrypt (rotated/wrong APP_KEY),
+    // on a row from before recovery_input existed: its evidence is all recovery has.
     DB::table('swarm_durable_child_runs')->where('child_run_id', $childRunId)->update([
+        'recovery_input' => null,
         'context_payload' => json_encode(['input' => 'sw0:'.base64_encode('not-real-ciphertext')]),
     ]);
 

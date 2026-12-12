@@ -1494,13 +1494,14 @@ test('an ordinary after-child-intent crash commits its wait and recovers once wi
     $manager->recover(runId: $runId);
     expect($store->childRuns($runId))->toHaveCount(1)
         ->and($store->childRunForChild($child['child_run_id'])['dispatched_at'])->not->toBeNull()
+        // The input the parent gave the child, whatever the evidence view shows (#455).
         ->and(app(ContextStore::class)->find($child['child_run_id'])['input'])
-        ->toBe($child['context_payload']['input']);
+        ->toBe('{"child_task":"parent-task"}');
     expect(array_values(array_filter(
         eagerPushedAdvanceJobs(),
         fn (object $job): bool => $job instanceof AdvanceDurableSwarm && $job->runId === $child['child_run_id'],
     )))->toHaveCount(1);
-    // Capture-off recovery intentionally uses the persisted redacted payload (R4).
+    // The evidence view stays redacted.
     if (! $capture) {
         expect($child['context_payload']['input'])->toBe('[redacted]');
     }

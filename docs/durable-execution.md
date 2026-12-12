@@ -656,7 +656,7 @@ These entry points are part of the contract: they resolve durable state through
 
 | Surface | Query / data path | Primary tables / columns |
 | --- | --- | --- |
-| `swarm:recover` | `DurableRecoveryCoordinator` → `recoverable`, `recoverableBranches`, `dueRetries`, `dueRetryBranches`, `strandedQueuedHierarchicalJoins` (bundled store only), `recoverableWaitingJoins`, `recoverableTimedOutWaits`, `parentsWaitingOnTerminalChildren`, `undispatchedChildRuns` | Typed columns on `swarm_durable_runs`, `swarm_durable_branches`, joins to `swarm_durable_waits` |
+| `swarm:recover` | `DurableRecoveryCoordinator` → `recoverable`, `recoverableBranches`, `dueRetries`, `dueRetryBranches`, `strandedQueuedHierarchicalJoins` (bundled store only), `recoverableWaitingJoins`, `recoverableTimedOutWaits`, `parentsWaitingOnTerminalChildren`, `undispatchedChildRunCandidates` then locked reads of each child (bundled store; others use `undispatchedChildRuns`) | Typed columns on `swarm_durable_runs`, `swarm_durable_branches`, `swarm_durable_child_runs`, joins to `swarm_durable_waits`; `recovery_input` of each child recovered |
 | `swarm:inspect`, `swarm:progress` | `DurableSwarmManager::inspect` → `find`, `labels`, `details`, `waits`, `signals`, `progress`, `childRuns`, `branchesFor` | Main row + satellite tables keyed by `run_id` |
 | `swarm:pause` / `resume` / `cancel` | lifecycle controllers → `DurableRunStore` mutations | Typed status / lease / pause columns |
 | `swarm:health --durable` | store readiness probe | Connection to configured durable tables |

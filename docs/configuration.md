@@ -480,6 +480,12 @@ error propagates. A later relay invocation can claim any remaining eligible
 rows. The reservation still protects a committed claim while its batch runs,
 until the reservation expires.
 
+### Durable Child Swarms
+
+| Key | Type | Default | Env Var | Description |
+|-----|------|---------|---------|-------------|
+| `swarm.durable.child_swarms.retain_input` | bool | `true` | `SWARM_DURABLE_RETAIN_CHILD_INPUT` | Keep the input a parent gives a child swarm until the child finishes, so `swarm:recover` can start a child whose worker died before starting it. Separate from `swarm.capture.inputs`, which controls what history, events and inspection record; also needs `swarm.capture.active_context`. Off: no copy is stored and such a child is failed after `swarm.durable.recovery.grace_seconds`. See [Durable child swarms](durable-child-swarms.md#a-worker-that-dies-before-starting-the-child). |
+
 ### Durable Eager Dispatch
 
 By default a durable step or branch reaches the queue only when `swarm:relay`
