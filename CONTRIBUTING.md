@@ -84,7 +84,7 @@ the fixtures in `tests/Unit/Adoption/DependencyProofTest.php`, the requirements
 lines in `README.md` and `docs/getting-started.md`, and a new `UPGRADING.md`
 section; move them together.
 
-The four normal Pest 5 jobs use Xdebug, `memory_limit=1G`, four concurrent test
+The four normal Pest 5 jobs use Xdebug, `memory_limit=2G`, four concurrent test
 workers with a fresh worker for every parallel test-file assignment, the
 complete source filter, and the **80% aggregate** coverage floor, followed by
 the fresh serial `ci-serial` behavior-verification process described above.
