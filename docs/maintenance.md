@@ -874,6 +874,25 @@ release-readiness and again before tagging any release.
   parallel non-`ci-serial` execution data; serial verification is not merged
   into that report. Do not remove either half or lower the 80% floor.
 
+#### Coverage memory
+
+PHPUnit's coverage data lists every test that executed each line. Pest merges
+those lists from all workers, writes them to a file and loads the file back for
+the `--min` check while still holding the first copy, so the gate's memory grew
+with the number of tests rather than with the source. `composer test:coverage:ci`
+sets `SWARM_COVERAGE_COMPACT=1`, which turns on
+`tests/Support/Coverage/CompactCoverageExtension.php`: each worker reduces a
+line's list to one entry before writing its coverage file.
+Covered, uncovered and non-executable lines stay distinct, so the percentage and
+the 80% floor are unaffected.
+
+- **Leave it off** for anything that needs to know which test covered a line:
+  mutation testing, an HTML report, or `composer test:coverage`.
+- **It uses php-code-coverage classes marked `@internal`**, so a PHPUnit update
+  can break it. Pest's parallel run then exits 1 after reporting every test as
+  passed, with no message. Remove the `<extensions>` block from `phpunit.xml` and
+  run the command again to confirm that the extension is the cause.
+
 ### Daily Pest mutation
 
 `.github/workflows/mutation.yml`

@@ -38,8 +38,8 @@ jobs:
           # exit 139. Keep the complete coverage gate on the supported Xdebug
           # driver rather than weakening the matrix, test scope, or floor.
           coverage: xdebug
-          # Merging the parallel coverage files needs more than 1G: the merged report
-          # keeps, for every line, the list of tests that covered it.
+          # Headroom only: composer test:coverage:ci drops the per-line lists of
+          # covering tests that once pushed the merge past 1G.
           ini-values: memory_limit=2G
 
       - name: Install dependencies
