@@ -22,15 +22,19 @@ use BuiltByBerry\LaravelSwarm\Responses\CitationEvidenceLimits;
 use BuiltByBerry\LaravelSwarm\Responses\NativeStepResult;
 use BuiltByBerry\LaravelSwarm\Support\BranchWaitPayload;
 use BuiltByBerry\LaravelSwarm\Support\DatabaseTtl;
+use BuiltByBerry\LaravelSwarm\Support\DurableChildRecoveryInput;
 use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use DateTimeInterface;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
+use PDOException;
 
 /**
  * @internal
@@ -39,6 +43,24 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 {
     use ConfirmsHeldLease;
     use InteractsWithJsonColumns;
+
+    /**
+     * Values of swarm_durable_child_runs.recovery_input. NULL means the intent was written
+     * by an earlier version, or the child has finished.
+     *
+     * @internal
+     */
+    public const CHILD_INPUT_WITHHELD = 'v1:withheld';
+
+    /** @internal */
+    public const CHILD_INPUT_UNAVAILABLE = 'v1:unavailable';
+
+    private const CHILD_INPUT_RETAINED = 'v1:retained:';
+
+    private const CHILD_LINEAGE_COLUMNS = [
+        'parent_run_id', 'child_run_id', 'child_swarm_class', 'wait_name', 'status', 'failure',
+        'dispatched_at', 'terminal_event_dispatched_at', 'created_at', 'updated_at',
+    ];
 
     protected CitationEvidenceCodec $citations;
 
@@ -335,7 +357,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             'durable_labels' => ['run_id', 'key', 'value_type', 'created_at', 'updated_at'],
             'durable_details' => ['run_id', 'details', 'created_at', 'updated_at'],
             'durable_progress' => ['run_id', 'branch_id', 'progress', 'last_progress_at', 'created_at', 'updated_at'],
-            'durable_child_runs' => ['parent_run_id', 'child_run_id', 'child_swarm_class', 'wait_name', 'context_payload', 'status', 'output', 'failure', 'dispatched_at', 'terminal_event_dispatched_at', 'created_at', 'updated_at'],
+            'durable_child_runs' => ['parent_run_id', 'child_run_id', 'child_swarm_class', 'wait_name', 'context_payload', 'recovery_input', 'status', 'output', 'failure', 'dispatched_at', 'terminal_event_dispatched_at', 'created_at', 'updated_at'],
             'durable_webhook_idempotency' => ['scope', 'idempotency_key', 'request_hash', 'status', 'run_id', 'response_payload', 'completed_at', 'created_at', 'updated_at'],
         ] as $role => $columns) {
             $runtimeTable = (string) $this->config->get("swarm.tables.{$role}");
@@ -2627,6 +2649,9 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 'child_swarm_class' => $childSwarmClass,
                 'wait_name' => $waitName,
                 'context_payload' => $this->encodeJson($this->cipher->sealContextTopLevelInput($contextPayload)),
+                // Reset with every (re)written intent, so a copy kept for an earlier one
+                // under the same run id is never used for this one.
+                'recovery_input' => null,
                 'status' => 'pending',
                 'output' => null,
                 'failure' => null,
@@ -2635,7 +2660,142 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 'created_at' => $timestamp,
                 'updated_at' => $timestamp,
             ],
-        ], ['child_run_id'], ['child_swarm_class', 'wait_name', 'context_payload', 'status', 'updated_at']);
+        ], ['child_run_id'], ['child_swarm_class', 'wait_name', 'context_payload', 'recovery_input', 'status', 'updated_at']);
+    }
+
+    /**
+     * The stored form of a child's operational context, sealed like every other
+     * operational value ({@see SwarmPersistenceCipher::seal()}).
+     *
+     * @internal
+     */
+    public function sealChildRecoveryInput(string $contextJson): string
+    {
+        return self::CHILD_INPUT_RETAINED.$this->cipher->seal($contextJson);
+    }
+
+    /**
+     * Record what recovery may start this child with: {@see sealChildRecoveryInput()}'s
+     * value or one of the CHILD_INPUT_* markers. Call it in the transaction that created
+     * the child.
+     *
+     * @internal
+     */
+    public function storeChildRecoveryInput(string $childRunId, string $value): void
+    {
+        try {
+            $this->childRunTable()->where('child_run_id', $childRunId)->update(['recovery_input' => $value]);
+        } catch (QueryException $exception) {
+            // A query exception prints its bindings. This one can be the child's plain
+            // input, which must not reach a log or the failed_jobs table. The driver's own
+            // exception is kept, so a deadlock is still recognised and retried.
+            throw new QueryException(
+                $exception->getConnectionName(),
+                $exception->getSql(),
+                [],
+                $exception->getPrevious() ?? new PDOException('The query failed.'),
+                $exception->getConnectionDetails(),
+                $exception->readWriteType,
+            );
+        }
+    }
+
+    /**
+     * Lock one child that is still waiting to be started and return its lineage, without
+     * opening any payload. Null when it is terminal or claimed. Call it in a transaction.
+     *
+     * @return array<string, mixed>|null
+     *
+     * @internal
+     */
+    public function lockUndispatchedChildRun(string $childRunId): ?array
+    {
+        $record = $this->childRunTable()
+            ->where('child_run_id', $childRunId)
+            ->whereIn('status', ['pending', 'running'])
+            ->whereNull('dispatched_at')
+            ->lockForUpdate()
+            ->first(self::CHILD_LINEAGE_COLUMNS);
+
+        return $record !== null ? $this->mapChildRunBaseFields($record) : null;
+    }
+
+    /**
+     * What recovery may start this child with. An intent that records its own decision is
+     * answered from that record alone; only one written before the record existed (NULL)
+     * falls back to the evidence view, and only when capture did not redact it. Call it
+     * holding the child's lock.
+     *
+     * @throws SwarmException when the value exists but cannot be decrypted
+     *
+     * @internal
+     */
+    public function childRecoveryInput(string $childRunId): DurableChildRecoveryInput
+    {
+        $record = $this->childRunTable()
+            ->where('child_run_id', $childRunId)
+            ->lockForUpdate()
+            ->first(['recovery_input', 'context_payload']);
+
+        if ($record === null) {
+            return DurableChildRecoveryInput::unusable('its record no longer exists');
+        }
+
+        if ($record->recovery_input === null) {
+            return $this->childEvidenceAsRecoveryInput($record->context_payload, $childRunId);
+        }
+
+        $stored = (string) $record->recovery_input;
+
+        if ($stored === self::CHILD_INPUT_WITHHELD) {
+            return DurableChildRecoveryInput::unusable('keeping its input was turned off when it was dispatched (swarm.durable.child_swarms.retain_input or swarm.capture.active_context)');
+        }
+
+        if ($stored === self::CHILD_INPUT_UNAVAILABLE) {
+            return DurableChildRecoveryInput::unusable('its input could not be kept when it was dispatched');
+        }
+
+        if (! str_starts_with($stored, self::CHILD_INPUT_RETAINED)) {
+            return DurableChildRecoveryInput::unusable('its kept input is in a format this version does not read');
+        }
+
+        $json = $this->openStrictOrFail(substr($stored, strlen(self::CHILD_INPUT_RETAINED)), 'child recovery input', $childRunId, 'kept for recovery');
+        $context = json_decode((string) $json, true);
+
+        try {
+            if (is_array($context) && RunContext::fromPayload($context)->runId === $childRunId) {
+                return DurableChildRecoveryInput::usable($context);
+            }
+        } catch (SwarmException) {
+            // Not a context: reported below, without its content.
+        }
+
+        return DurableChildRecoveryInput::unusable('its kept input is damaged');
+    }
+
+    private function childEvidenceAsRecoveryInput(mixed $contextPayload, string $childRunId): DurableChildRecoveryInput
+    {
+        $payload = json_decode((string) $contextPayload, true);
+
+        if (! is_array($payload)) {
+            return DurableChildRecoveryInput::unusable('its recorded context is damaged');
+        }
+
+        $context = $this->openChildContextOrFail($payload, true, $childRunId);
+        $data = is_array($context['data'] ?? null) ? $context['data'] : [];
+        $captured = [
+            $context['input'] ?? null,
+            $data['input'] ?? '',
+            $data['last_output'] ?? '',
+            $data['hierarchical_node_outputs'] ?? '',
+            $data['durable_hierarchical_cursor'] ?? '',
+        ];
+
+        if (! is_string($captured[0]) || in_array(SwarmCapture::REDACTED, $captured, true)) {
+            return DurableChildRecoveryInput::unusable('it was recorded by an earlier version, which kept only a redacted input');
+        }
+
+        return DurableChildRecoveryInput::usable($context);
     }
 
     public function childRunForChild(string $childRunId): ?array
@@ -2687,14 +2847,19 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             $query->whereIn('status', $fromStatuses);
         }
 
-        $updated = $query->update([
+        $values = [
             'status' => $status,
             'output' => $output !== null ? $this->cipher->seal($output) : null,
             'failure' => $failure !== null ? $this->encodeJson($failure) : null,
             'updated_at' => Carbon::now('UTC'),
-        ]);
+        ];
 
-        return $updated === 1;
+        // A finished child is never started again: nothing needs its input any more.
+        if (in_array($status, ['completed', 'failed', 'cancelled'], true)) {
+            $values['recovery_input'] = null;
+        }
+
+        return $query->update($values) === 1;
     }
 
     public function markChildTerminalEventDispatched(string $childRunId): bool
@@ -2712,6 +2877,46 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     }
 
     public function undispatchedChildRuns(?string $runId = null, ?string $swarmClass = null, int $limit = 50): array
+    {
+        // Cross-run read: non-strict so one child's key mismatch cannot abort the whole
+        // batch. Recovery does not start children from this view; see
+        // undispatchedChildRunCandidates() and childRecoveryInput().
+        return $this->undispatchedChildRunQuery($runId, $swarmClass, $limit)
+            ->select('children.*')
+            ->get()
+            ->map(fn (object $record): array => $this->mapChildRun($record, strict: false))
+            ->all();
+    }
+
+    /**
+     * The children undispatchedChildRuns() selects, as ids only: the recovery sweep opens
+     * each child's payload on its own, so none can abort the batch whatever the
+     * decrypt-failure policy. A child recorded without its input is left out until it has
+     * been idle for the grace period: the sweep could only skip it, and it would take the
+     * place of one that can be started.
+     *
+     * @return array<int, array{child_run_id: string, parent_run_id: string}>
+     *
+     * @internal
+     */
+    public function undispatchedChildRunCandidates(int $graceSeconds, ?string $runId = null, ?string $swarmClass = null, int $limit = 50): array
+    {
+        return $this->undispatchedChildRunQuery($runId, $swarmClass, $limit)
+            ->where(static function (Builder $query) use ($graceSeconds): void {
+                $query->whereNull('children.recovery_input')
+                    ->orWhereNotIn('children.recovery_input', [self::CHILD_INPUT_WITHHELD, self::CHILD_INPUT_UNAVAILABLE])
+                    ->orWhere('children.updated_at', '<=', Carbon::now('UTC')->subSeconds($graceSeconds));
+            })
+            ->select(['children.child_run_id', 'children.parent_run_id'])
+            ->get()
+            ->map(static fn (object $record): array => [
+                'child_run_id' => (string) $record->child_run_id,
+                'parent_run_id' => (string) $record->parent_run_id,
+            ])
+            ->all();
+    }
+
+    private function undispatchedChildRunQuery(?string $runId, ?string $swarmClass, int $limit): Builder
     {
         $childTable = (string) $this->config->get('swarm.tables.durable_child_runs', 'swarm_durable_child_runs');
         $durableTable = (string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs');
@@ -2732,8 +2937,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             ->whereNull('children.dispatched_at')
             ->whereNull('parents.finished_at')
             ->orderBy('children.created_at')
-            ->limit($limit)
-            ->select('children.*');
+            ->limit($limit);
 
         if ($runId !== null) {
             $query->where('children.parent_run_id', $runId);
@@ -2743,13 +2947,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             $query->where('parents.swarm_class', $swarmClass);
         }
 
-        // Cross-run recovery sweep: non-strict so one child's key mismatch cannot abort the
-        // whole batch. DurableRecoveryCoordinator re-reads each swept child strictly via
-        // childRunForChild() before dispatch, so an undecryptable child is skipped (and
-        // retried next pass) rather than failing the sweep.
-        return $query->get()
-            ->map(fn (object $record): array => $this->mapChildRun($record, strict: false))
-            ->all();
+        return $query;
     }
 
     public function parentsWaitingOnTerminalChildren(?string $runId = null, ?string $swarmClass = null, int $limit = 50): array
@@ -2791,13 +2989,44 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
     public function childRuns(string $runId): array
     {
-        // Non-strict: the operational consumers of childRuns() (reconcile/cancel) read only
-        // status/wait_name/failure, never the child context payload. The operational child
-        // resume input is read strictly per-row via childRunForChild() at dispatch, so a
-        // wrong-key child need not throw here.
+        // Non-strict: no consumer of childRuns() starts a child from it. Recovery reads the
+        // operational input per row, strictly, via childRecoveryInput(), so a wrong-key child
+        // need not throw here.
         return $this->childRunRowsFor($runId)
             ->map(fn (object $record): array => $this->mapChildRun($record, strict: false))
             ->all();
+    }
+
+    /**
+     * A parent's children without their payloads: what delivering their outcomes needs,
+     * readable whatever happened to the encryption key.
+     *
+     * @return array<int, array<string, mixed>>
+     *
+     * @internal
+     */
+    public function childRunLineage(string $runId): array
+    {
+        return $this->childRunTable()
+            ->where('parent_run_id', $runId)
+            ->orderBy('id')
+            ->get(self::CHILD_LINEAGE_COLUMNS)
+            ->map(fn (object $record): array => $this->mapChildRunBaseFields($record))
+            ->all();
+    }
+
+    /**
+     * One child as childRunLineage() returns it.
+     *
+     * @return array<string, mixed>|null
+     *
+     * @internal
+     */
+    public function childRunLineageForChild(string $childRunId): ?array
+    {
+        $record = $this->childRunTable()->where('child_run_id', $childRunId)->first(self::CHILD_LINEAGE_COLUMNS);
+
+        return $record !== null ? $this->mapChildRunBaseFields($record) : null;
     }
 
     /**

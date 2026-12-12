@@ -8,6 +8,12 @@ Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps 
 
 - **A retry whose worker dies after taking its lease is recovered (#657).** `swarm:recover` now redispatches a durable step or branch stranded by a retry worker that crashed after acquiring its lease, before or after it started running, including rows already stranded before upgrading. Recovery follows the existing lease expiry, grace period and batch limit.
 
+- **A child swarm is recovered with its real input, never with `[redacted]` (#455).** When a worker died after recording a child swarm and before starting it, `swarm:recover` started the child from the capture view, so with `swarm.capture.inputs` off (the default) it ran on the text `[redacted]`. The input the parent gave the child is now kept separately for recovery, in a new `recovery_input` column (additive migration), sealed under `swarm.persistence.encrypt_at_rest`, left out of every inspection view, and erased when the child finishes. A child whose input is not available is failed with `UnrecoverableChildIntentException` after `swarm.durable.recovery.grace_seconds` and its parent continues; one that cannot be decrypted is skipped until the key is corrected, and no longer stops the sweep under `decrypt_failure_policy=throw`.
+
+### Added
+
+- **`swarm.durable.child_swarms.retain_input` (`SWARM_DURABLE_RETAIN_CHILD_INPUT`, default `true`) (#455).** Controls whether a child swarm's input is kept for recovery, separately from `swarm.capture.inputs`. Turn it off to store no copy; see [Upgrading to v0.30.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-v0300).
+
 ### Changed
 
 - **CI: the coverage gate's memory no longer grows with the number of tests.** `composer test:coverage:ci` sets `SWARM_COVERAGE_COMPACT=1`, so each parallel worker reports whether a line was covered, not which tests covered it. The merging process peaks at about 290 MB instead of more than 1 GB, with the same coverage for every file and the same 80% floor. Mutation testing and `composer test:coverage` keep the full data. Two architecture tests now check that runners do not use facades and that `src/Contracts` holds only interfaces. Test tooling only; no package behavior changes.

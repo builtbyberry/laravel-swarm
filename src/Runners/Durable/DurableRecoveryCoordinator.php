@@ -222,33 +222,9 @@ class DurableRecoveryCoordinator
             $this->children->reconcileTerminalChildrenForParent($run);
         }
 
-        $undispatchedChildren = $this->durableRuns->undispatchedChildRuns(
-            runId: $runId,
-            swarmClass: $swarmClass,
-            limit: $limit,
-        );
-
-        foreach ($undispatchedChildren as $child) {
-            // The sweep decrypts non-strictly (so one bad row can't abort the cross-run
-            // batch). Re-read this child strictly here: a wrong/rotated APP_KEY throws and
-            // we SKIP it (it stays pending → re-swept next pass, re-dispatchable once the key
-            // is corrected) rather than feeding a null/ciphertext payload into its resume or
-            // marking it permanently failed.
-            try {
-                $strictChild = $this->durableRuns->childRunForChild((string) $child['child_run_id']);
-            } catch (SwarmException $exception) {
-                $this->logger->warning('laravel-swarm: skipping undecryptable durable child during recovery; it will retry after APP_KEY is corrected.', [
-                    'child_run_id' => $child['child_run_id'] ?? null,
-                    'parent_run_id' => $child['parent_run_id'] ?? null,
-                ]);
-
-                continue;
-            }
-
-            if ($strictChild !== null) {
-                $this->children->dispatchChildIntent($strictChild);
-            }
-        }
+        $childParentIds = $this->durableRuns instanceof DatabaseDurableRunStore
+            ? $this->recoverChildIntents($this->durableRuns, $runId, $swarmClass, $limit, $graceSeconds)
+            : $this->recoverChildIntentsFromEvidence($runId, $swarmClass, $limit);
 
         // Fan-out cap liveness net: release held branches into free slots of every
         // run holding some, e.g. after a worker died between a branch's commit and
@@ -265,8 +241,59 @@ class DurableRecoveryCoordinator
             array_map(static fn (array $run): string => $run['run_id'], $queuedResumes),
             array_map(static fn (array $run): string => $run['run_id'], $timedOutWaits),
             array_map(static fn (array $run): string => $run['run_id'], $childParents),
-            array_map(static fn (array $child): string => $child['parent_run_id'], $undispatchedChildren),
+            $childParentIds,
         )));
+    }
+
+    /**
+     * Start, or fail, the children their parents never started, and return those parents'
+     * run ids. The candidates carry no payload, so one undecryptable row cannot abort the
+     * cross-run batch. Each child's input is opened strictly on its own: a wrong/rotated
+     * APP_KEY skips that child (it stays pending, is swept again next pass, and can be
+     * started once the key is corrected).
+     *
+     * @return array<int, string>
+     */
+    protected function recoverChildIntents(DatabaseDurableRunStore $store, ?string $runId, ?string $swarmClass, int $limit, int $graceSeconds): array
+    {
+        $parentRunIds = [];
+
+        foreach ($store->undispatchedChildRunCandidates($graceSeconds, $runId, $swarmClass, $limit) as $child) {
+            if ($this->children->recoverChildIntent($store, $child, $graceSeconds)) {
+                $parentRunIds[] = $child['parent_run_id'];
+            }
+        }
+
+        return $parentRunIds;
+    }
+
+    /**
+     * The same for a store that keeps only the evidence view.
+     *
+     * @return array<int, string>
+     */
+    protected function recoverChildIntentsFromEvidence(?string $runId, ?string $swarmClass, int $limit): array
+    {
+        $undispatchedChildren = $this->durableRuns->undispatchedChildRuns(runId: $runId, swarmClass: $swarmClass, limit: $limit);
+
+        foreach ($undispatchedChildren as $child) {
+            try {
+                $strictChild = $this->durableRuns->childRunForChild((string) $child['child_run_id']);
+            } catch (SwarmException $exception) {
+                $this->logger->warning('laravel-swarm: skipping undecryptable durable child during recovery; it will retry after APP_KEY is corrected.', [
+                    'child_run_id' => $child['child_run_id'] ?? null,
+                    'parent_run_id' => $child['parent_run_id'] ?? null,
+                ]);
+
+                continue;
+            }
+
+            if ($strictChild !== null) {
+                $this->children->dispatchChildIntent($strictChild);
+            }
+        }
+
+        return array_map(static fn (array $child): string => $child['parent_run_id'], $undispatchedChildren);
     }
 
     /**

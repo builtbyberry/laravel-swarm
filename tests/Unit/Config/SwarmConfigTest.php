@@ -102,6 +102,7 @@ test('durable boolean flags parse common boolean environment values', function (
     expect(data_get($config, $path))->toBe($expected);
 })->with([
     'eager dispatch' => ['SWARM_DURABLE_EAGER_DISPATCH', ['durable', 'eager_dispatch']],
+    'retain child input' => ['SWARM_DURABLE_RETAIN_CHILD_INPUT', ['durable', 'child_swarms', 'retain_input']],
     'stream batching' => ['SWARM_DURABLE_STREAM_BATCHING', ['durable', 'stream_batching', 'enabled']],
     'relay skip idle run evidence' => ['SWARM_DURABLE_RELAY_SKIP_IDLE_RUN_EVIDENCE', ['durable', 'relay', 'skip_idle_run_evidence']],
 ])->with([

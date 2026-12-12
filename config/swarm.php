@@ -933,6 +933,22 @@ return [
         'eager_dispatch' => filter_var(env('SWARM_DURABLE_EAGER_DISPATCH', false), FILTER_VALIDATE_BOOLEAN),
 
         /*
+         * Keep the input a parent gives a child swarm until the child finishes, so
+         * swarm:recover can start a child whose parent's worker died before starting it.
+         * Independent of capture.inputs: the inspector and every other evidence view
+         * still show what the capture settings allow, never this copy. Kept only while
+         * capture.active_context allows operational context, sealed when
+         * persistence.encrypt_at_rest is on, and erased when the child finishes.
+         *
+         * Off: no copy is stored, and a child stranded that way is failed and its parent
+         * told once it has been idle for recovery.grace_seconds. Read when the child is
+         * dispatched; changing it does not affect children already recorded.
+         */
+        'child_swarms' => [
+            'retain_input' => filter_var(env('SWARM_DURABLE_RETAIN_CHILD_INPUT', true), FILTER_VALIDATE_BOOLEAN),
+        ],
+
+        /*
          * AdvanceDurableSwarm / AdvanceDurableBranch queue settings.
          * Job timeout is step_timeout + timeout_margin_seconds (not a separate absolute cap).
          */

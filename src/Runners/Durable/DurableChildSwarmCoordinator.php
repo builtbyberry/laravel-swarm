@@ -14,6 +14,8 @@ use BuiltByBerry\LaravelSwarm\Events\SwarmChildStarted;
 use BuiltByBerry\LaravelSwarm\Events\SwarmWaiting;
 use BuiltByBerry\LaravelSwarm\Exceptions\DurableWaitSetChangedException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use BuiltByBerry\LaravelSwarm\Exceptions\UnrecoverableChildIntentException;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableChildRun;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
@@ -21,6 +23,7 @@ use BuiltByBerry\LaravelSwarm\Support\ApplicationTransactionBoundary;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
+use BuiltByBerry\LaravelSwarm\Support\SwarmPayloadLimits;
 use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
@@ -56,6 +59,7 @@ class DurableChildSwarmCoordinator
         protected LoggerInterface $logger,
         protected SwarmAuditDispatcher $audit,
         protected DurableJoinRelease $joinRelease,
+        protected SwarmPayloadLimits $limits,
     ) {}
 
     public function afterChildIntentForTesting(?callable $hook): void
@@ -121,9 +125,19 @@ class DurableChildSwarmCoordinator
             'child_swarm_class' => $childSwarmClass,
         ]);
 
-        $this->connection->transaction(function () use ($parentRunId, $childContext, $childSwarmClass, $waitName, $reason, $metadata, $dedupeKey): void {
+        // Prepared before the transaction: a context that cannot be encoded or sealed must
+        // not cost the parent its checkpoint. Such a child is still dispatched below, or
+        // refused there, exactly as it would be without the copy.
+        $store = $this->durableRuns;
+        $recoveryInput = $store instanceof DatabaseDurableRunStore ? $this->prepareRecoveryInput($store, $childContext) : null;
+
+        $this->connection->transaction(function () use ($parentRunId, $childContext, $childSwarmClass, $waitName, $reason, $metadata, $dedupeKey, $store, $recoveryInput): void {
             $this->durableRuns->createWait($parentRunId, $waitName, $reason, null, $metadata);
             $this->durableRuns->createChildRun($parentRunId, $childContext->runId, $childSwarmClass, $waitName, $this->capture->context($childContext)->toArray());
+
+            if ($store instanceof DatabaseDurableRunStore && $recoveryInput !== null) {
+                $store->storeChildRecoveryInput($childContext->runId, $recoveryInput);
+            }
 
             // The parent context is read only now, with a locking read, once createWait()
             // holds the parent run: a signal, child outcome or fan-out committed before that
@@ -158,19 +172,142 @@ class DurableChildSwarmCoordinator
     }
 
     /**
+     * The stored value that tells recovery what it may start this child with: the sealed
+     * context, or a marker that retention was refused or the context could not be kept.
+     * Every intent gets one, so an intent whose input was withheld is never mistaken for
+     * one written before the column existed.
+     */
+    protected function prepareRecoveryInput(DatabaseDurableRunStore $store, RunContext $childContext): string
+    {
+        try {
+            if (! (bool) $this->config->get('swarm.durable.child_swarms.retain_input', true)
+                || ! $this->capture->retainsActiveContextFor($childContext)) {
+                return DatabaseDurableRunStore::CHILD_INPUT_WITHHELD;
+            }
+
+            // The checks the child's own durable dispatch makes: what it would refuse is
+            // not worth keeping, and an oversized copy would fail this write instead.
+            $this->limits->checkContextInput($childContext);
+            $this->limits->checkMetadata($childContext->metadata);
+
+            return $store->sealChildRecoveryInput(json_encode(
+                $childContext->toArray(),
+                // Unescaped: escaping stores most text outside ASCII at about twice its size.
+                JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES,
+            ));
+        } catch (Throwable $exception) {
+            $this->safeLog($this->logger, 'warning', 'laravel-swarm: could not keep the input of a durable child swarm for recovery; if its parent dies before starting it, the child is failed instead of recovered.', [
+                'child_run_id' => $childContext->runId,
+                'exception' => $exception::class,
+            ]);
+
+            return DatabaseDurableRunStore::CHILD_INPUT_UNAVAILABLE;
+        }
+    }
+
+    /**
+     * Start, or fail, a child whose parent committed its intent and never started it.
+     *
+     * The decision is read and acted on under the child's row lock, so it is the decision
+     * stored with that same intent: a repeated dispatch under the same run id cannot swap
+     * the row between the read and the claim, and a worker that dies before the commit
+     * leaves no claim behind. The child is never started on the evidence view of an intent
+     * that records its own decision, nor on a redacted one.
+     *
+     * Returns false when the child was left for a later sweep: its input is not available,
+     * but its parent may still be starting it inline with the live input.
+     *
+     * @param  array{child_run_id: string, parent_run_id: string}  $candidate
+     */
+    public function recoverChildIntent(DatabaseDurableRunStore $store, array $candidate, int $graceSeconds): bool
+    {
+        $childRunId = $candidate['child_run_id'];
+        $dispatchedAt = CarbonImmutable::now('UTC');
+
+        try {
+            /** @var array{child: array<string, mixed>|null, context: array<string, mixed>|null, reason: string|null, waiting: bool} $outcome */
+            $outcome = $this->connection->transaction(function () use ($store, $childRunId, $dispatchedAt, $graceSeconds): array {
+                $none = ['child' => null, 'context' => null, 'reason' => null, 'waiting' => false];
+                $child = $store->lockUndispatchedChildRun($childRunId);
+
+                if ($child === null) {
+                    return $none;
+                }
+
+                // Started already, with its claim handed back: keep it claimed, as
+                // dispatchChildIntent() does, and leave the run to its own recovery.
+                if ($store->find($childRunId) !== null) {
+                    $store->markChildRunDispatched($childRunId, $dispatchedAt);
+
+                    return $none;
+                }
+
+                $input = $store->childRecoveryInput($childRunId);
+
+                if ($input->context !== null) {
+                    return $store->markChildRunDispatched($childRunId, $dispatchedAt)
+                        ? ['child' => $child, 'context' => $input->context, 'reason' => null, 'waiting' => false]
+                        : $none;
+                }
+
+                if (CarbonImmutable::parse((string) $child['updated_at'], 'UTC')->addSeconds($graceSeconds)->isAfter($dispatchedAt)) {
+                    return [...$none, 'waiting' => true];
+                }
+
+                $reason = (string) $input->reason;
+
+                return $store->updateChildRun($childRunId, 'failed', null, $this->failurePayload($this->unrecoverable($childRunId, $reason)), ['pending', 'running'])
+                    ? ['child' => $child, 'context' => null, 'reason' => $reason, 'waiting' => false]
+                    : $none;
+            }, 3);
+        } catch (SwarmException) {
+            $this->logger->warning('laravel-swarm: skipping undecryptable durable child during recovery; it will retry after APP_KEY is corrected.', [
+                'child_run_id' => $childRunId,
+                'parent_run_id' => $candidate['parent_run_id'],
+            ]);
+
+            return true;
+        }
+
+        $child = $outcome['child'];
+
+        if ($child === null) {
+            return ! $outcome['waiting'];
+        }
+
+        if ($outcome['context'] !== null) {
+            $this->dispatchClaimedChild([...$child, 'context_payload' => $outcome['context']], $dispatchedAt);
+
+            return true;
+        }
+
+        $this->safeLog($this->logger, 'error', 'laravel-swarm: failed a durable child swarm that recovery cannot start, because the input its parent gave it is not available. Dispatch the work again if it is still needed.', [
+            'parent_run_id' => $child['parent_run_id'],
+            'child_run_id' => $childRunId,
+            'child_swarm_class' => $child['child_swarm_class'],
+            'reason' => $outcome['reason'],
+        ]);
+
+        $parent = $store->find((string) $child['parent_run_id']);
+
+        if ($parent !== null) {
+            $this->reconcileTerminalChildrenForParent($parent);
+        }
+
+        return true;
+    }
+
+    protected function unrecoverable(string $childRunId, string $reason): UnrecoverableChildIntentException
+    {
+        return new UnrecoverableChildIntentException("Durable child swarm run [{$childRunId}] was never started and cannot be recovered: {$reason}.");
+    }
+
+    /**
      * @param  array<string, mixed>  $child
      */
     public function dispatchChildIntent(array $child): void
     {
         $childRunId = (string) $child['child_run_id'];
-        $childSwarmClass = (string) $child['child_swarm_class'];
-        // Use the caller-provided payload. First dispatch passes the live in-memory
-        // RunContext (the real, unsealed input); the recovery path passes a child that
-        // DurableRecoveryCoordinator already re-read strictly (decrypt-or-throw) so a
-        // wrong/rotated APP_KEY is isolated to that child before we ever get here. Do NOT
-        // re-read the stored context_payload for the operational input — that column is the
-        // capture/evidence view and is `[redacted]` under swarm.capture.inputs=false.
-        $contextPayload = is_array($child['context_payload'] ?? null) ? $child['context_payload'] : [];
 
         // The CLAIM is authoritative, not the error classifier. More than one worker can
         // arrive here for the same child: `swarm:recover` sweeps children the parent may be
@@ -200,6 +337,25 @@ class DurableChildSwarmCoordinator
         if ($this->durableRuns->find($childRunId) !== null) {
             return;
         }
+
+        $this->dispatchClaimedChild($child, $dispatchedAt);
+    }
+
+    /**
+     * Start a child this worker holds the claim for.
+     *
+     * @param  array<string, mixed>  $child
+     */
+    protected function dispatchClaimedChild(array $child, CarbonImmutable $dispatchedAt): void
+    {
+        $childRunId = (string) $child['child_run_id'];
+        $childSwarmClass = (string) $child['child_swarm_class'];
+        // Use the caller-provided payload. First dispatch passes the live in-memory
+        // RunContext (the real, unsealed input); recovery passes the context
+        // recoverChildIntent() read strictly (decrypt-or-throw). Do NOT re-read the stored
+        // context_payload for the operational input — that column is the capture/evidence
+        // view and is `[redacted]` under swarm.capture.inputs=false.
+        $contextPayload = is_array($child['context_payload'] ?? null) ? $child['context_payload'] : [];
 
         try {
             $swarm = $this->application->make($childSwarmClass);
@@ -283,10 +439,8 @@ class DurableChildSwarmCoordinator
             return;
         }
 
-        // A dispatch failure stays terminal: the retry path is gated on separating the
-        // child's operational input from the capture/evidence view, because a swept retry
-        // re-reads a `[redacted]` input under swarm.capture.inputs=false and would run the
-        // child on the literal sentinel. Until that lands the child fails loudly.
+        // A dispatch failure is terminal: the child is failed and its parent told, rather
+        // than retried by a later sweep.
         //
         // The write is conditional: the child may have completed under another worker while
         // this dispatch was failing, and a no-op means that worker owns its terminal state
@@ -341,7 +495,11 @@ class DurableChildSwarmCoordinator
      */
     public function markChildTerminalIfNeeded(string $childRunId, string $status, ?string $output, ?array $failure): void
     {
-        $child = $this->durableRuns->childRunForChild($childRunId);
+        // Lineage only where the store offers it: a child started from its kept input must be
+        // able to finish although its evidence cannot be decrypted.
+        $child = $this->durableRuns instanceof DatabaseDurableRunStore
+            ? $this->durableRuns->childRunLineageForChild($childRunId)
+            : $this->durableRuns->childRunForChild($childRunId);
 
         if ($child === null || in_array($child['status'], ['completed', 'failed', 'cancelled'], true)) {
             return;
@@ -360,7 +518,13 @@ class DurableChildSwarmCoordinator
      */
     public function reconcileTerminalChildrenForParent(array $parent): void
     {
-        foreach ($this->durableRuns->childRuns($parent['run_id']) as $child) {
+        // Lineage only where the store offers it: delivering an outcome never needs a
+        // child's input or output, and one that cannot be decrypted must not stop it.
+        $children = $this->durableRuns instanceof DatabaseDurableRunStore
+            ? $this->durableRuns->childRunLineage($parent['run_id'])
+            : $this->durableRuns->childRuns($parent['run_id']);
+
+        foreach ($children as $child) {
             if (! in_array($child['status'], ['completed', 'failed', 'cancelled'], true)) {
                 continue;
             }

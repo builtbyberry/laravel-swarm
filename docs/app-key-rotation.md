@@ -15,7 +15,8 @@ rotation in different ways:
 
 - **Operational rows** stored in `swarm_*` database tables (context input,
   run history step I/O, durable branch input and output, hierarchical node
-  outputs, child durable run outputs, native-input operational envelopes, and
+  outputs, child durable run outputs, the child input kept for recovery,
+  native-input operational envelopes, and
   native step-result envelopes).
   When `encrypt_at_rest` is on, the
   sealed values are prefixed `sw0:` and decrypt with the configured encrypter.
@@ -91,6 +92,7 @@ History](persistence-and-history.md) with these locations:
 | --- | --- |
 | `swarm_native_inputs.payload` | The whole strict operational envelope. Every active row must remain `sw0:` sealed; do not convert it to legacy plaintext. |
 | `swarm_run_histories`, `swarm_run_steps`, `swarm_durable_branches`, `swarm_durable_node_outputs`, `swarm_stream_step_checkpoints` | Direct `citation_evidence` and `native_result` columns, when their values start with `sw0:`. |
+| `swarm_durable_child_runs.recovery_input` | The part after the `v1:retained:` marker, when it starts with `sw0:`. Keep the marker. Leave `v1:withheld` and `v1:unavailable` as they are. While no configured key can read it (`APP_KEY` or `APP_PREVIOUS_KEYS`), a child waiting to be recovered is skipped with a warning and its parent keeps waiting. |
 | `swarm_run_histories.steps` legacy inline JSON | Each step's nested `citation_evidence` and `native_result`, alongside its existing sealed I/O fields. |
 | `swarm_stream_events.payload` JSON, including causal-log events | Nested `citation_evidence`, `provider_tool_evidence`, and `native_result` strings, when present. The entire JSON column does not start with `sw0:`. |
 | `swarm_cold_archives.payload`, where `archive_type = event` | Nested `citation_evidence`, `provider_tool_evidence`, and `native_result` strings copied from the hot event. |

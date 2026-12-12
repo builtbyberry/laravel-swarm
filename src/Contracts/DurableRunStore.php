@@ -342,6 +342,10 @@ interface DurableRunStore
     public function progress(string $runId): array;
 
     /**
+     * `$contextPayload` is the capture/evidence view of the child's context, so it is
+     * redacted when `swarm.capture.*` says so. It is not what recovery starts the child
+     * with: the bundled database store keeps that separately.
+     *
      * @param  array<string, mixed>  $contextPayload
      */
     public function createChildRun(string $parentRunId, string $childRunId, string $childSwarmClass, string $waitName, array $contextPayload): void;
@@ -362,10 +366,7 @@ interface DurableRunStore
      * The claim does NOT expire. A worker killed uncatchably between claiming and
      * committing the child's run — SIGKILL on deploy, `queue:work --timeout`, OOM,
      * eviction — therefore leaves a claim nobody hands back, and that child is not
-     * re-dispatched. That is a known, documented limitation: re-dispatching a stranded
-     * child requires an operational input distinct from the capture/evidence view,
-     * because the stored payload is `[redacted]` under `swarm.capture.inputs=false`
-     * and a sweep would otherwise run the child on the sentinel. See UPGRADING.md.
+     * re-dispatched. That is a known, documented limitation. See UPGRADING.md.
      */
     public function markChildRunDispatched(string $childRunId, ?DateTimeInterface $dispatchedAt = null): bool;
 
