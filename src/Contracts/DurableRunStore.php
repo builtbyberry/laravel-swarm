@@ -346,6 +346,10 @@ interface DurableRunStore
      * redacted when `swarm.capture.*` says so. It is not what recovery starts the child
      * with: the bundled database store keeps that separately.
      *
+     * Repeating a run id replaces an intent nobody has started. It must leave a claimed or
+     * completed child as it is: reset to pending with its claim kept, the child is never
+     * started and its parent waits forever.
+     *
      * @param  array<string, mixed>  $contextPayload
      */
     public function createChildRun(string $parentRunId, string $childRunId, string $childSwarmClass, string $waitName, array $contextPayload): void;

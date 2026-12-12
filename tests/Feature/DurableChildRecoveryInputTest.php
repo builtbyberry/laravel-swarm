@@ -474,10 +474,10 @@ test('the failure says what happened without the input', function (): void {
 test('a failed write of the kept input does not print it, and a deadlock is still retried', function (): void {
     $parentRunId = FakeSequentialSwarm::make()->dispatchDurable('parent')->runId;
     $store = app(DurableRunStore::class);
-    DB::statement("create trigger refuse_input before update of recovery_input on swarm_durable_child_runs begin select raise(abort, 'deadlock detected'); end");
+    DB::statement("create trigger refuse_input before update of recovery_input on swarm_durable_child_runs when new.recovery_input is not null begin select raise(abort, 'deadlock detected'); end");
     $attempts = 0;
     DB::connection()->beforeExecuting(function (string $sql) use (&$attempts): void {
-        $attempts += (int) str_starts_with($sql, 'update "swarm_durable_child_runs"');
+        $attempts += (int) str_starts_with($sql, 'update "swarm_durable_child_runs" set "recovery_input"');
     });
 
     try {
