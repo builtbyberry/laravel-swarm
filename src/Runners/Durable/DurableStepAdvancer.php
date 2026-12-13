@@ -220,6 +220,12 @@ class DurableStepAdvancer
             return;
         } catch (Throwable $exception) {
             try {
+                // The parent's failure names the child, not what this step threw; the job
+                // still reports that below.
+                if ($this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds)) {
+                    throw $exception;
+                }
+
                 $retry = $this->retryHandler->scheduleRunRetryIfAllowed($run, $swarm, $context, $token, $stepLeaseSeconds, $expectedStepIndex, $exception);
                 if ($retry['scheduled']) {
                     return;

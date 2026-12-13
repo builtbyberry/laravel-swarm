@@ -89,7 +89,8 @@ a child's real input, remove that override: recovery now uses the kept input.
 **Rolling back.** Let pending children start or finish first, then stop the workers and
 roll back the migration with the v0.30 package still installed. Dropping the column
 erases the kept inputs, and an earlier version recovers any child still pending from
-its capture view.
+its capture view. An earlier version also ignores `required` (#716): let parents with a
+required child end first.
 
 ## Upgrading to v0.29.0
 

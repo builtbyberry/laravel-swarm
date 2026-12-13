@@ -142,33 +142,45 @@ app(DurableSwarmManager::class)->dispatchChildSwarm(
 
 If a required child fails or is cancelled, for any reason, the parent fails with
 `RequiredChildSwarmFailedException` and runs no later step. Its failure record holds
-`child_run_id` and `child_swarm_class`, also when `swarm.capture.failures` is off. The
+`child_run_id` and `child_swarm_class`, also when capture settings redact its message. The
 failure is recorded and announced (`SwarmFailed`) like any other, and is never retried.
 A required child that completes changes nothing.
 
 | The parent, when its required child ends badly | What happens |
 |---|---|
 | Waits on this child, alone or with other waits | Fails without waiting for the others. |
-| Waits at a parallel join | Fails, and its unfinished branches are cancelled. |
+| Waits at a parallel join | Fails. A branch already running may finish; the others are cancelled without running. |
 | Is paused | Stays paused, and fails when it is resumed. |
 | Waits to retry a step | Fails when the retry is due, before an agent runs. |
-| Is running a step | That step may finish. Nothing after it runs. |
+| Is running a step | That step may finish. Nothing after it runs. If the step throws, the parent's failure still names the child. |
 | Is past its deadline | Fails naming the child, not as timed out. |
-| Has been asked to cancel | Is cancelled. |
+| Has been asked to cancel | Is cancelled, or timed out if it is also past its deadline. |
 | Is itself a required child | Its own parent fails too. |
 
 The parent's other children keep running when it fails. Cancel them yourself if they are
 no longer needed.
 
 A child dispatched more than once under one run ID is required if any of those dispatches
-said so. Sending the signal `child:<child-run-id>` to the parent by hand closes the wait
+said so. A required child that could not be started has failed: dispatching it again does
+not save the parent. Sending the signal `child:<child-run-id>` to the parent by hand closes the wait
 before the child ends: the parent then continues whatever becomes of the child. Use it
 only to override the requirement on purpose.
 
-A required child is refused with a `SwarmException`, before anything is written for it,
-when the durable store is not the bundled database store (or a subclass of it), and when
-the parent is a queued hierarchical run. Declared in `durableChildSwarms()`, that refusal
-fails the step that declares it.
+If a parallel branch fails the parent first, the parent's failure names that branch.
+
+`dispatchChildSwarm()` refuses a required child with a `SwarmException`, before anything
+is written for it, when the durable store is not the bundled database store (or a subclass
+of it), and when the parent is a queued hierarchical run. A required child declared in
+`durableChildSwarms()` on another store is refused the same way, which rolls back the
+checkpoint: recovery then
+[repeats the step](durable-waits-and-signals.md), and its provider cost, until you fix the
+declaration or cancel the run.
+
+Only a child that was started can fail its parent. Declared children are started one at a
+time, between two steps of the parent, and the parent waits for each before it starts the
+next. A parent with no step left completes without starting the rest, required or not, and
+top-level parallel and queued hierarchical parents start none. Use `dispatchChildSwarm()`
+when the child must run.
 
 ## What Happens At Runtime
 

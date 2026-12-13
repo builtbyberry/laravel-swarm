@@ -429,8 +429,10 @@ by the child finishing, the join is released if the branches are done, or by the
 last branch to finish otherwise; if that hand-off cannot run (for example the
 attempt after the closer's commit fails), `swarm:recover` releases the join on a
 later sweep. A wait that is never signalled and has no timeout keeps the run
-`waiting` at its join; `php artisan swarm:inspect <run-id> --json` shows it. The one exception is `fail_run`: no join is
-released past a branch that fails. On a store that implements
+`waiting` at its join; `php artisan swarm:inspect <run-id> --json` shows it. There are two exceptions. A failed or cancelled
+[required child](durable-child-swarms.md#requiring-a-child-swarm) fails the parent at
+once, open wait or not, and recovery does so if that job is lost. The other is
+`fail_run`: no join is released past a branch that fails. On a store that implements
 `Contracts\ReleasesWaitingRunForFailure`, as the bundled `DatabaseDurableRunStore`
 does, the failure fails the parent at once, open wait or not. A custom or
 decorating store without it falls back: the parent is not failed while a wait is
@@ -656,7 +658,7 @@ These entry points are part of the contract: they resolve durable state through
 
 | Surface | Query / data path | Primary tables / columns |
 | --- | --- | --- |
-| `swarm:recover` | `DurableRecoveryCoordinator` → `recoverable`, `recoverableBranches`, `dueRetries`, `dueRetryBranches`, `strandedQueuedHierarchicalJoins` (bundled store only), `recoverableWaitingJoins`, `recoverableTimedOutWaits`, `endedChildRunCandidates` (bundled store only), `waitingOnFailedRequiredChild` (bundled store only; reads the `required` mark in the metadata of a run's own closed child waits, found by `run_id` and `status`), `parentsWaitingOnTerminalChildren`, `undispatchedChildRunCandidates` then locked reads of each child (bundled store; others use `undispatchedChildRuns`) | Typed columns on `swarm_durable_runs`, `swarm_durable_branches`, `swarm_durable_child_runs`, joins to `swarm_durable_waits`; `recovery_input` of each child recovered |
+| `swarm:recover` | `DurableRecoveryCoordinator` → `recoverable`, `recoverableBranches`, `dueRetries`, `dueRetryBranches`, `strandedQueuedHierarchicalJoins` (bundled store only), `recoverableWaitingJoins`, `recoverableTimedOutWaits`, `endedChildRunCandidates` (bundled store only), `waitingOnFailedRequiredChild` (bundled store only; reads the metadata of closed child waits of waiting runs for the `child_required` mark, in PHP), `parentsWaitingOnTerminalChildren`, `undispatchedChildRunCandidates` then locked reads of each child (bundled store; others use `undispatchedChildRuns`) | Typed columns on `swarm_durable_runs`, `swarm_durable_branches`, `swarm_durable_child_runs`, joins to `swarm_durable_waits`; `recovery_input` of each child recovered |
 | `swarm:inspect`, `swarm:progress` | `DurableSwarmManager::inspect` → `find`, `labels`, `details`, `waits`, `signals`, `progress`, `childRuns`, `branchesFor` | Main row + satellite tables keyed by `run_id` |
 | `swarm:pause` / `resume` / `cancel` | lifecycle controllers → `DurableRunStore` mutations | Typed status / lease / pause columns |
 | `swarm:health --durable` | store readiness probe | Connection to configured durable tables |

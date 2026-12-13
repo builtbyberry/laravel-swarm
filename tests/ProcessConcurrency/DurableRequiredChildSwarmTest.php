@@ -113,4 +113,23 @@ test('a parent fails whatever its other waits do while its required child ends (
 
     expect(array_unique($ended))->toBe(['failed '.RequiredChildSwarmFailedException::class])
         ->and(array_column($results, 'prompts'))->toBe([0, 0, 0]);
+
+    // Both other closers really raced: either may be refused once the parent has failed.
+    $waits = DB::table('swarm_durable_waits')->whereIn('run_id', array_keys($this->races));
+    expect((clone $waits)->where('name', 'approval')->where('status', 'signalled')->count())->toBeGreaterThan(0, json_encode($results))
+        ->and((clone $waits)->where('name', 'late')->count())->toBeGreaterThan(0, json_encode($results));
+});
+
+test('recovery fails a parent whose failing job was lost while it waits on something else (#716)', function (): void {
+    [$parentRunId, $leftAlone] = array_keys($this->races);
+    $manager = app(DurableSwarmManager::class);
+    $manager->cancel($this->races[$parentRunId]);
+    $this->travel((int) config('swarm.durable.recovery.grace_seconds') + 1)->seconds();
+
+    expect($manager->recover(runId: $parentRunId))->toContain($parentRunId)
+        ->and($manager->recover(runId: $leftAlone))->not->toContain($leftAlone);
+    (new AdvanceDurableSwarm($parentRunId, 0))->handle($manager);
+
+    expect(app(DurableRunStore::class)->find($parentRunId)['status'])->toBe('failed')
+        ->and(app(DurableRunStore::class)->find($leftAlone)['status'])->toBe('waiting');
 });

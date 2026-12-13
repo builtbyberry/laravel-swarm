@@ -115,6 +115,12 @@ class DurableBranchAdvancer
             return;
         }
 
+        // The run is about to fail for a required child: its step job, or recovery if that
+        // job is lost, fails it and cancels its branches.
+        if ($this->durableRuns instanceof DatabaseDurableRunStore && $this->durableRuns->failedRequiredChild($runId) !== null) {
+            return;
+        }
+
         $stepLeaseSeconds = $this->runs->validateStepTimeoutSeconds((int) $run['step_timeout_seconds']);
         $attemptStartedAt = Carbon::now('UTC');
         $token = $this->acquireAdmittedBranchLease($runId, $branchId, $stepLeaseSeconds, $held);

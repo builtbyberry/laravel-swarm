@@ -61,6 +61,13 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     /** What a child's wait reads once that child failed or was cancelled. */
     private const CHILD_ENDED_BADLY = ['child_failed', 'child_cancelled'];
 
+    /**
+     * The key in a child wait's metadata that marks the child as required.
+     *
+     * @internal
+     */
+    public const CHILD_REQUIRED = 'child_required';
+
     private const CHILD_LINEAGE_COLUMNS = [
         'parent_run_id', 'child_run_id', 'child_swarm_class', 'wait_name', 'status', 'failure',
         'dispatched_at', 'terminal_event_dispatched_at', 'created_at', 'updated_at',
@@ -2530,15 +2537,14 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
      */
     public function failedRequiredChild(string $runId, ?string $waitName = null): ?array
     {
-        /** @var object|null $wait */
         $wait = $this->waitTable()
             ->useWritePdo()
             ->where('run_id', $runId)
             ->whereIn('status', self::CHILD_ENDED_BADLY)
-            ->where('metadata->required', true)
             ->when($waitName !== null, fn (Builder $query) => $query->where('name', $waitName))
             ->orderBy('id')
-            ->first(['status', 'outcome']);
+            ->get(['status', 'outcome', 'metadata'])
+            ->first(fn (object $wait): bool => $this->waitRequiresChild($wait));
 
         if ($wait === null) {
             return null;
@@ -2553,11 +2559,18 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         ];
     }
 
+    /** The mark is read here rather than in SQL: no JSON-path filters on durable tables. */
+    private function waitRequiresChild(object $wait): bool
+    {
+        return ($this->decodeJson($wait->metadata ?? null, [])[self::CHILD_REQUIRED] ?? null) === true;
+    }
+
     /**
      * Runs still waiting on something else after a required child failed, that no step job
      * has failed: the job was lost, or its worker died. Counted from when the child's wait
      * closed, since other waits keep changing the run's own timestamp. A run that is not
-     * waiting any more is found by recoverable() or dueRetries().
+     * waiting any more is found by recoverable() or dueRetries(). Waits of children that
+     * were not required do not use up the limit: the read pages past them.
      *
      * @return array<int, array<string, mixed>>
      *
@@ -2570,24 +2583,38 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         $runTable = (string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs');
         $waitTable = (string) $this->config->get('swarm.tables.durable_waits', 'swarm_durable_waits');
 
-        return $this->hydrateSweepRecords($this->table()
-            ->where('status', 'waiting')
-            ->whereNull('finished_at')
-            ->where(fn (Builder $query) => $query->whereNull('leased_until')->orWhere('leased_until', '<', $now))
-            ->where(fn (Builder $query) => $query->whereNull('next_retry_at')->orWhere('next_retry_at', '<=', $now))
-            ->where(fn (Builder $query) => $query->whereNull('last_recovered_at')->orWhere('last_recovered_at', '<=', $threshold))
-            ->whereExists(fn (Builder $waits) => $waits
-                ->select($this->connection->raw('1'))
-                ->from($waitTable)
-                ->whereColumn($waitTable.'.run_id', $runTable.'.run_id')
-                ->whereIn($waitTable.'.status', self::CHILD_ENDED_BADLY)
-                ->where($waitTable.'.metadata->required', true)
-                ->where($waitTable.'.finished_at', '<=', $threshold))
-            ->when($runId !== null, fn (Builder $query) => $query->where('run_id', $runId))
-            ->when($swarmClass !== null, fn (Builder $query) => $query->where('swarm_class', $swarmClass))
-            ->orderBy('id')
-            ->limit($limit)
-            ->get());
+        $runIds = [];
+        $afterId = 0;
+
+        do {
+            $waits = $this->connection->table($waitTable.' as waits')
+                ->join($runTable.' as runs', 'runs.run_id', '=', 'waits.run_id')
+                ->where('waits.id', '>', $afterId)
+                ->whereIn('waits.status', self::CHILD_ENDED_BADLY)
+                ->where('waits.finished_at', '<=', $threshold)
+                ->where('runs.status', 'waiting')
+                ->whereNull('runs.finished_at')
+                ->where(fn (Builder $query) => $query->whereNull('runs.leased_until')->orWhere('runs.leased_until', '<', $now))
+                ->where(fn (Builder $query) => $query->whereNull('runs.next_retry_at')->orWhere('runs.next_retry_at', '<=', $now))
+                ->where(fn (Builder $query) => $query->whereNull('runs.last_recovered_at')->orWhere('runs.last_recovered_at', '<=', $threshold))
+                ->when($runId !== null, fn (Builder $query) => $query->where('runs.run_id', $runId))
+                ->when($swarmClass !== null, fn (Builder $query) => $query->where('runs.swarm_class', $swarmClass))
+                ->orderBy('waits.id')
+                ->limit($limit)
+                ->get(['waits.id', 'waits.run_id', 'waits.metadata']);
+
+            foreach ($waits as $wait) {
+                $afterId = (int) $wait->id;
+
+                if (count($runIds) < $limit && $this->waitRequiresChild($wait)) {
+                    $runIds[(string) $wait->run_id] = true;
+                }
+            }
+        } while ($waits->count() === $limit && count($runIds) < $limit);
+
+        return $runIds === []
+            ? []
+            : $this->hydrateSweepRecords($this->table()->whereIn('run_id', array_map(strval(...), array_keys($runIds)))->get());
     }
 
     /**

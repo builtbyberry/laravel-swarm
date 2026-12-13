@@ -153,7 +153,7 @@ class DurableChildSwarmCoordinator
 
         // After the capture policy, which may redact what it is given.
         if ($required) {
-            $metadata['required'] = true;
+            $metadata[DatabaseDurableRunStore::CHILD_REQUIRED] = true;
         }
 
         // Prepared before the transaction: a context that cannot be encoded or sealed must

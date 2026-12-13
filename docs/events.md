@@ -497,7 +497,7 @@ Event::listen(SwarmChildCompleted::class, function (SwarmChildCompleted $event):
 
 **Full class:** `BuiltByBerry\LaravelSwarm\Events\SwarmChildFailed`
 
-**When it fires:** when a durable child swarm fails or is cancelled. The `failure` property carries structured failure information if available. The parent continues, unless the child was [required](durable-child-swarms.md#requiring-a-child-swarm): then `SwarmFailed` follows for the parent.
+**When it fires:** when a durable child swarm fails or is cancelled. The `failure` property carries structured failure information if available. The parent continues, unless the child was [required](durable-child-swarms.md#requiring-a-child-swarm): then `SwarmFailed` follows for a parent that has not itself been cancelled.
 
 | Property | Type | Description |
 |---|---|---|

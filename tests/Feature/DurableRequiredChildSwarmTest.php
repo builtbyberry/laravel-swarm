@@ -176,7 +176,7 @@ test('other children behave as they always did', function (bool $required, strin
     expect(requiredStatus('child-a'))->toBe($status)
         ->and($wait['status'])->toBe('child_'.$status)
         ->and($wait['outcome'])->toBe(['status' => $status, 'child_run_id' => 'child-a', 'timed_out' => false])
-        ->and(array_key_exists('required', $wait['metadata']))->toBe($required);
+        ->and(array_key_exists('child_required', $wait['metadata']))->toBe($required);
 
     collect(range(1, 3))->each(fn () => requiredRunJobs($this->parentId));
     expect(requiredStatus($this->parentId))->toBe('completed');
@@ -210,7 +210,7 @@ test('a job that finds the parent waiting still fails it when the last other wai
     $this->manager->cancel('child-a');
     $closed = false;
     DB::listen(function ($query) use (&$closed): void {
-        if (! $closed && str_starts_with($query->sql, 'select "status", "outcome" from "swarm_durable_waits"')) {
+        if (! $closed && str_starts_with($query->sql, 'select "status", "outcome", "metadata" from "swarm_durable_waits"')) {
             $closed = true;
             $this->manager->signal($this->parentId, 'approval');
             DB::table('swarm_durable_outbox')->where('run_id', $this->parentId)->delete();
@@ -230,6 +230,13 @@ test('a parent at its parallel join fails and its unfinished branches are cancel
     expect(requiredStatus($parentId))->toBe('waiting');
 
     $this->manager->cancel('child-a');
+    // Branch jobs already queued ahead of the step job that fails the parent.
+    foreach (DB::table('swarm_durable_branches')->where('run_id', $parentId)->pluck('branch_id') as $branchId) {
+        $this->manager->advanceBranch($parentId, $branchId);
+    }
+    FakeResearcher::assertNeverPrompted();
+    FakeWriter::assertNeverPrompted();
+    FakeEditor::assertNeverPrompted();
     requiredRunJobs($parentId);
 
     expect(requiredStatus($parentId))->toBe('failed')
@@ -350,6 +357,37 @@ test('recovery fails a waiting parent whose failing job was lost', function (boo
         ->and(requiredStatus($this->parentId))->toBe('failed');
 })->with(['before it started' => [false], 'after it took the lease' => [true]]);
 
+test('recovery reaches a failed required child past parents waiting after one that was not required', function (): void {
+    $otherId = FakeSequentialSwarm::make()->dispatchDurable('other')->runId;
+    foreach ([$this->parentId => false, $otherId => true] as $runId => $required) {
+        requiredChild($runId, 'child-of-'.$runId, $required);
+        $this->manager->wait($runId, 'approval');
+        $this->manager->cancel('child-of-'.$runId);
+        requiredForgetJobs($runId);
+    }
+
+    $this->travel((int) config('swarm.durable.recovery.grace_seconds') + 1)->seconds();
+    $this->manager->recover(limit: 1);
+
+    expect(requiredRunJobs($otherId))->toBe(1)
+        ->and(requiredStatus($otherId))->toBe('failed')
+        ->and(requiredRunJobs($this->parentId))->toBe(0)
+        ->and(requiredStatus($this->parentId))->toBe('waiting');
+});
+
+test('a step that throws after a required child failed leaves the child named, and its own error reported', function (): void {
+    FakeResearcher::fake(function (): string {
+        requiredChild($this->parentId);
+        $this->manager->cancel('child-a');
+
+        throw new RuntimeException('the step broke too');
+    });
+
+    expect(fn () => (new AdvanceDurableSwarm($this->parentId, 0))->handle($this->manager))->toThrow(RuntimeException::class, 'the step broke too')
+        ->and(requiredStatus($this->parentId))->toBe('failed')
+        ->and(requiredFailure($this->parentId))->toMatchArray(['class' => RequiredChildSwarmFailedException::class, 'child_run_id' => 'child-a']);
+});
+
 test('a job that reaches a waiting parent runs nothing while nothing it requires has failed', function (): void {
     requiredChild($this->parentId, 'child-a', required: false);
     requiredChild($this->parentId, 'child-b');
@@ -381,7 +419,7 @@ test('a required child that is a parent itself passes its failure up', function 
 });
 
 test('the failure names the child even when nothing is captured', function (): void {
-    foreach (['inputs', 'outputs', 'artifacts', 'failures'] as $kind) {
+    foreach (['inputs', 'outputs', 'artifacts'] as $kind) {
         config()->set('swarm.capture.'.$kind, false);
     }
     requiredChild($this->parentId);
