@@ -1028,6 +1028,14 @@ Durable execution keeps the existing swarm timeout as the overall workflow
 deadline. Each durable step job also uses a dedicated step timeout and lease
 window.
 
+A run whose worker died during a step is picked up by `swarm:recover` once the step's
+lease has expired and the recovery grace period has passed. If the run's deadline has
+passed by then, it fails as timed out instead of running the step again. With the default
+settings it always has: the timeout, the step lease and the grace period are all 300
+seconds. For a recovered run to continue, set `swarm.timeout` or `#[Timeout]` above the
+time its steps need, plus the longer of the step lease and the grace period, plus the gap
+between `swarm:recover` runs.
+
 Configure the per-step lease window with `SWARM_DURABLE_STEP_TIMEOUT`. The
 value must be a positive integer number of seconds:
 
