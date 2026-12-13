@@ -220,9 +220,9 @@ class DurableStepAdvancer
             return;
         } catch (Throwable $exception) {
             try {
-                // The parent's failure names the child, not what this step threw; the job
-                // still reports that below. A requested cancellation comes first here too.
-                if (($this->runs->requireRun($runId)['cancel_requested_at'] ?? null) === null && $this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds)) {
+                // A run whose required child failed ends as it would have had this step not
+                // thrown, and is not retried. The job still reports what the step threw.
+                if ($this->endForRequiredChild($run, $token, $context, $stepLeaseSeconds)) {
                     throw $exception;
                 }
 
@@ -303,6 +303,32 @@ class DurableStepAdvancer
         } catch (LostDurableLeaseException|LostSwarmLeaseException) {
             return;
         }
+    }
+
+    /**
+     * failForRequiredChild(), except that a cancellation requested meanwhile comes first.
+     *
+     * @param  array<string, mixed>  $run
+     */
+    protected function endForRequiredChild(array $run, string $token, RunContext $context, int $stepLeaseSeconds): bool
+    {
+        $runId = (string) $run['run_id'];
+
+        if (($this->runs->requireRun($runId)['cancel_requested_at'] ?? null) === null) {
+            return $this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds);
+        }
+
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || $this->durableRuns->failedRequiredChild($runId) === null) {
+            return false;
+        }
+
+        try {
+            $this->terminal->cancelRun($run, $token, $context);
+        } catch (LostDurableLeaseException|LostSwarmLeaseException) {
+            // Another worker holds the run, or recovery will queue its step again.
+        }
+
+        return true;
     }
 
     /**

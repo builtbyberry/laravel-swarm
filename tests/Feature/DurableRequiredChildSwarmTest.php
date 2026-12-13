@@ -389,22 +389,20 @@ test('a step that throws after a required child failed leaves the child named, a
         ->and(requiredFailure($this->parentId))->toMatchArray(['class' => RequiredChildSwarmFailedException::class, 'child_run_id' => 'child-a']);
 });
 
-test('a step that throws after the parent was asked to cancel leaves it to be cancelled', function (): void {
-    $parentId = RetryableNativeSettingsSwarm::make()->dispatchDurable('parent')->runId;
+test('a step that throws after the parent was asked to cancel leaves it cancelled', function (string $swarm): void {
+    $parentId = $swarm::make()->dispatchDurable('parent')->runId;
     FakeResearcher::fake(function () use ($parentId): string {
+        $this->manager->cancel($parentId);
+        expect(requiredStatus($parentId))->toBe('running');
         requiredChild($parentId);
         $this->manager->cancel('child-a');
-        $this->manager->cancel($parentId);
 
         throw new RuntimeException('the step broke too');
     });
 
-    (new AdvanceDurableSwarm($parentId, 0))->handle($this->manager);
-    $this->travel(61)->seconds();
-    (new AdvanceDurableSwarm($parentId, 0))->handle($this->manager);
-
-    expect(requiredStatus($parentId))->toBe('cancelled');
-});
+    expect(fn () => (new AdvanceDurableSwarm($parentId, 0))->handle($this->manager))->toThrow(RuntimeException::class, 'the step broke too')
+        ->and(requiredStatus($parentId))->toBe('cancelled');
+})->with(['without a retry policy' => [FakeSequentialSwarm::class], 'with a retry left' => [RetryableNativeSettingsSwarm::class]]);
 
 test('a parallel parent fails when its required child ends while its branches are fanned out', function (): void {
     $parentId = FakeParallelSwarm::make()->dispatchDurable('parallel')->runId;
