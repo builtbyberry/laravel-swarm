@@ -30,6 +30,7 @@ use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Database\Connection;
+use PDOException;
 use Psr\Log\LoggerInterface;
 use Throwable;
 
@@ -620,10 +621,17 @@ class DurableChildSwarmCoordinator
             return null;
         }
 
-        // The outcome is owed to the parent whether or not the output can be decrypted.
-        [$output, $readable] = $ended['status'] === 'completed'
-            ? $this->historyStore->outputForDisplay($childRunId, $latest)
-            : [null, true];
+        // The outcome is owed to the parent whether or not the output can be decrypted, the
+        // application's logger failing to report that included. A database error is retried.
+        try {
+            [$output, $readable] = $ended['status'] === 'completed'
+                ? $this->historyStore->outputForDisplay($childRunId, $latest)
+                : [null, true];
+        } catch (PDOException $exception) {
+            throw $exception;
+        } catch (Throwable) {
+            [$output, $readable] = [null, false];
+        }
 
         if (! $readable) {
             $this->safeLog($this->logger, 'warning', 'laravel-swarm: recording the outcome of a completed durable child without its output, which could not be decrypted.', [

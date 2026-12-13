@@ -3059,8 +3059,10 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
      * `timed_out` is kept only for a run Swarm itself ended past its deadline. The run is
      * marked by the wording of its error, which an ordinary failure can share.
      *
+     * Never from a read replica, which could pair the status with a failure not there yet.
+     *
      * @param  bool  $latest  Read the latest committed rows, which locks them: an older MySQL
-     *                        snapshot or a lagging replica shows a finished run as running.
+     *                        snapshot shows a finished run as running.
      * @return array{status: string, failure: array<string, mixed>|null}|null
      *
      * @internal
@@ -3070,6 +3072,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         $run = $this->table()
             ->where('run_id', $runId)
             ->whereIn('status', ['completed', 'failed', 'cancelled'])
+            ->useWritePdo()
             ->when($latest, fn (Builder $query) => $query->lockForUpdate())
             ->first(['status', 'finished_at', 'timeout_at']);
 
@@ -3079,6 +3082,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
         $failure = $this->decodeJson($this->runStateTable()
             ->where('run_id', $runId)
+            ->useWritePdo()
             ->when($latest, fn (Builder $query) => $query->lockForUpdate())
             ->value('failure'), null);
         $failure = is_array($failure) ? $failure : null;

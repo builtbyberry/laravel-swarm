@@ -617,7 +617,8 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
 
     /**
      * A run's output alone, so that nothing else in its history can keep it from being read:
-     * null, with false beside it, when it cannot be decrypted.
+     * null, with false beside it, when it cannot be decrypted. Never from a read replica,
+     * where a run just completed could still have none.
      *
      * @param  bool  $latest  Read the latest committed row, which locks it.
      * @return array{0: ?string, 1: bool}
@@ -628,6 +629,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
     {
         $output = $this->table()
             ->where('run_id', $runId)
+            ->useWritePdo()
             ->when($latest, fn ($query) => $query->lockForUpdate())
             ->value('output');
 
