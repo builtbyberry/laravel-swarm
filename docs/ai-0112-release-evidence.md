@@ -177,7 +177,8 @@ record-before-release and run/key idempotency leave a crash window (*update
 (v0.29.0, #611):* the database store now records a signal inside its
 acceptance transaction, so that window is closed there; a store without
 `Contracts\AcceptsDurableSignals` keeps it); child recovery
-needs captured input and claimed intents can strand; non-final stream checkpoints
+needs captured input and claimed intents can strand (*update (v0.30.0):* both
+are closed for the bundled database store); non-final stream checkpoints
 are best-effort, final/unfinished work may reexecute; cancellation is cooperative;
 durable stores have concrete database requirements. No child recovery repair,
 universal custom-store parity, or new effect-safety guarantee ships here.

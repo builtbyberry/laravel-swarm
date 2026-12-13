@@ -152,3 +152,82 @@ test('racing sweeps fail a child without its input once, and continue its parent
         ->and($store->waits($parentRunId)[0]['status'])->toBe('child_failed')
         ->and($store->find($parentRunId)['status'])->toBe('pending');
 });
+
+test('racing sweeps fail a child whose worker died holding its claim once', function (): void {
+    [$parentRunId, $childRunId] = childRecoveryInputStrand(retain: true);
+    expect(app(DurableRunStore::class)->markChildRunDispatched($childRunId))->toBeTrue();
+
+    $startAt = microtime(true) + 3;
+    $results = app(ConcurrencyManager::class)->driver('process')
+        ->run(array_fill(0, 4, childRecoveryInputSweep($parentRunId, (string) config('app.key'), $startAt)));
+
+    expect(array_sum(array_column($results, 'failed')))->toBe(1)
+        ->and(array_sum(array_column($results, 'started')))->toBe(0)
+        ->and(app(DurableRunStore::class)->find($childRunId))->toBeNull()
+        ->and(app(DurableRunStore::class)->childRunLineageForChild($childRunId)['status'])->toBe('failed')
+        ->and(app(DurableRunStore::class)->find($parentRunId)['status'])->toBe('pending');
+});
+
+/**
+ * The worker that claimed the child holds still for a while, either before it creates the
+ * run or with the run written and not committed, and a sweep runs in the meantime.
+ */
+test('a child is started by its worker or failed by a sweep, never both', function (bool $runWritten): void {
+    $parentRunId = FakeSequentialSwarm::make()->dispatchDurable('parent')->runId;
+    $childRunId = RunContext::newRunId();
+    $this->childRecoveryRunIds = [$childRunId, $parentRunId];
+    $key = (string) config('app.key');
+    $startAt = microtime(true) + 3;
+
+    $starter = static function () use ($parentRunId, $childRunId, $key, $startAt, $runWritten): array {
+        config()->set('app.key', $key);
+        config()->set('swarm.persistence.driver', 'database');
+        config()->set('swarm.persistence.encrypt_at_rest', true);
+        config()->set('swarm.capture.inputs', false);
+        config()->set('queue.connections.durable-test', ['driver' => 'null']);
+        config()->set('swarm.durable.queue.connection', 'durable-test');
+
+        foreach ([AiServiceProvider::class, SwarmServiceProvider::class] as $provider) {
+            if (! app()->providerIsLoaded($provider)) {
+                app()->register($provider);
+            }
+        }
+
+        $claimed = $held = false;
+        DB::listen(function ($query) use (&$claimed, &$held, $runWritten): void {
+            $sql = str_replace(['`', '"'], '', $query->sql);
+            $isClaim = str_starts_with($sql, 'update swarm_durable_child_runs set dispatched_at');
+            $isAdmission = $claimed && str_starts_with($sql, 'update swarm_durable_child_runs set updated_at');
+            $claimed = $claimed || $isClaim;
+
+            if (! $held && ($runWritten ? $isAdmission : $isClaim)) {
+                $held = true;
+                usleep(4_000_000);
+            }
+        });
+        $manager = app(DurableSwarmManager::class);
+        DB::select('select 1');
+        usleep((int) max(0, ($startAt - microtime(true)) * 1_000_000));
+        $manager->dispatchChildSwarm($parentRunId, FakeSequentialSwarm::class, new RunContext($childRunId, 'operational-secret'));
+
+        return ['held' => $held, 'failed' => 0];
+    };
+
+    $sweep = static function () use ($parentRunId, $key, $startAt): array {
+        // Before any other query, so that the sweep's transactions run at this level too.
+        if (DB::connection()->getDriverName() === 'pgsql') {
+            DB::statement('set session characteristics as transaction isolation level repeatable read');
+        }
+
+        return ['held' => true, ...childRecoveryInputSweep($parentRunId, $key, $startAt + 1.5)()];
+    };
+
+    $results = app(ConcurrencyManager::class)->driver('process')->run([$starter, $sweep]);
+    $store = app(DurableRunStore::class);
+
+    expect(array_column($results, 'held'))->toBe([true, true])
+        ->and(array_sum(array_column($results, 'failed')))->toBe($runWritten ? 0 : 1)
+        ->and($store->find($childRunId) !== null)->toBe($runWritten)
+        ->and($store->childRunLineageForChild($childRunId)['status'])->toBe($runWritten ? 'pending' : 'failed')
+        ->and(DB::table('swarm_contexts')->where('run_id', $childRunId)->exists())->toBe($runWritten);
+})->with(['the sweep decides first' => false, 'the run is written first' => true]);

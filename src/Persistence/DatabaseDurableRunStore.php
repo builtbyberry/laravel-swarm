@@ -2857,6 +2857,85 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         return $claimed === 1;
     }
 
+    /**
+     * Children claimed for longer than the grace period that have no run: their worker died
+     * between the claim and the run's commit.
+     *
+     * @return array<int, array{child_run_id: string, parent_run_id: string}>
+     *
+     * @internal
+     */
+    public function strandedChildRunCandidates(int $graceSeconds, ?string $runId = null, ?string $swarmClass = null, int $limit = 50): array
+    {
+        $childTable = (string) $this->config->get('swarm.tables.durable_child_runs', 'swarm_durable_child_runs');
+        $durableTable = (string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs');
+
+        return $this->connection->table($childTable.' as children')
+            ->join($durableTable.' as parents', 'children.parent_run_id', '=', 'parents.run_id')
+            ->whereIn('children.status', ['pending', 'running'])
+            ->where('children.dispatched_at', '<=', Carbon::now('UTC')->subSeconds($graceSeconds))
+            ->whereNull('parents.finished_at')
+            ->whereNotExists(fn (Builder $runs) => $runs
+                ->select($this->connection->raw('1'))
+                ->from($durableTable.' as child_runs')
+                ->whereColumn('child_runs.run_id', 'children.child_run_id'))
+            ->when($runId !== null, fn (Builder $query) => $query->where('children.parent_run_id', $runId))
+            ->when($swarmClass !== null, fn (Builder $query) => $query->where('parents.swarm_class', $swarmClass))
+            ->orderBy('children.dispatched_at')
+            ->limit($limit)
+            ->get(['children.child_run_id', 'children.parent_run_id'])
+            ->map(static fn (object $record): array => [
+                'child_run_id' => (string) $record->child_run_id,
+                'parent_run_id' => (string) $record->parent_run_id,
+            ])
+            ->all();
+    }
+
+    /**
+     * Lock one child whose claim is still past the grace period and return its lineage, or
+     * null. The caller checks that it has no run. Call it in a transaction.
+     *
+     * @return array<string, mixed>|null
+     *
+     * @internal
+     */
+    public function lockStrandedChildRun(string $childRunId, int $graceSeconds): ?array
+    {
+        $record = $this->childRunTable()
+            ->where('child_run_id', $childRunId)
+            ->whereIn('status', ['pending', 'running'])
+            ->where('dispatched_at', '<=', Carbon::now('UTC')->subSeconds($graceSeconds))
+            ->lockForUpdate()
+            ->first(self::CHILD_LINEAGE_COLUMNS);
+
+        return $record !== null ? $this->mapChildRunBaseFields($record) : null;
+    }
+
+    /**
+     * Whether a child may start, decided in the transaction that creates its run: false
+     * once it has finished, as when recovery failed it. The row is written, not only
+     * locked: a sweep waiting for it on PostgreSQL at REPEATABLE READ must fail and start
+     * over, rather than go on with a snapshot that does not show the run.
+     *
+     * @internal
+     */
+    public function admitChildRunStart(string $childRunId): bool
+    {
+        $child = $this->childRunTable()->where('child_run_id', $childRunId)->lockForUpdate()->first(['status']);
+
+        if ($child === null) {
+            return true;
+        }
+
+        if (! in_array($child->status, ['pending', 'running'], true)) {
+            return false;
+        }
+
+        $this->childRunTable()->where('child_run_id', $childRunId)->update(['updated_at' => Carbon::now('UTC')]);
+
+        return true;
+    }
+
     public function releaseChildRunDispatch(string $childRunId, DateTimeInterface $dispatchedAt): bool
     {
         $released = $this->childRunTable()

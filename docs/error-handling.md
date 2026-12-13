@@ -391,7 +391,7 @@ try {
 
 **Full class:** `BuiltByBerry\LaravelSwarm\Exceptions\UnrecoverableChildIntentException`
 
-**When used:** `swarm:recover` found a child swarm whose worker died before starting it, and the input its parent gave it is not available. You cannot catch it: recovery records it as the failure class of the child, closes the parent's wait as `child_failed`, dispatches `SwarmChildFailed` and logs an error. Dispatch the work again if it is still needed.
+**When used:** `swarm:recover` found a child swarm whose worker died before starting it, and either the input its parent gave it is not available or the worker had already claimed the child. You cannot catch it: recovery records it as the failure class of the child, closes the parent's wait as `child_failed`, dispatches `SwarmChildFailed` and logs an error. Dispatch the work again, under a new run id, if it is still needed.
 
 See [A worker that dies before starting the child](durable-child-swarms.md#a-worker-that-dies-before-starting-the-child).
 
