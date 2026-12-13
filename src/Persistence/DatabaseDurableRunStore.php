@@ -3054,32 +3054,37 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
     /**
      * How a child's own run ended, or null while it has not (or has no run). Reads nothing
-     * sealed. The latest committed rows: an older MySQL snapshot or a lagging replica would
-     * show a child that has finished as still running.
+     * sealed.
      *
-     * `timed_out` is kept only for a run that ended past its deadline. The run is marked by
-     * the wording of its error, which an ordinary failure can share.
+     * `timed_out` is kept only for a run Swarm itself ended past its deadline. The run is
+     * marked by the wording of its error, which an ordinary failure can share.
      *
+     * @param  bool  $latest  Read the latest committed rows, which locks them: an older MySQL
+     *                        snapshot or a lagging replica shows a finished run as running.
      * @return array{status: string, failure: array<string, mixed>|null}|null
      *
      * @internal
      */
-    public function endedRunOutcome(string $runId): ?array
+    public function endedRunOutcome(string $runId, bool $latest = false): ?array
     {
         $run = $this->table()
             ->where('run_id', $runId)
             ->whereIn('status', ['completed', 'failed', 'cancelled'])
-            ->lockForUpdate()
+            ->when($latest, fn (Builder $query) => $query->lockForUpdate())
             ->first(['status', 'finished_at', 'timeout_at']);
 
         if ($run === null) {
             return null;
         }
 
-        $failure = $this->decodeJson($this->runStateTable()->where('run_id', $runId)->lockForUpdate()->value('failure'), null);
+        $failure = $this->decodeJson($this->runStateTable()
+            ->where('run_id', $runId)
+            ->when($latest, fn (Builder $query) => $query->lockForUpdate())
+            ->value('failure'), null);
         $failure = is_array($failure) ? $failure : null;
 
         if (($failure['timed_out'] ?? false) !== true
+            || ($failure['class'] ?? null) !== SwarmException::class
             || Carbon::parse($run->finished_at, 'UTC')->lessThan(Carbon::parse($run->timeout_at, 'UTC'))) {
             unset($failure['timed_out']);
         }

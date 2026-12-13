@@ -608,33 +608,40 @@ class DurableChildSwarmCoordinator
     /**
      * The outcome a child's worker would have recorded on it, read back from its ended run.
      *
+     * @param  bool  $latest  Lock the child's rows to read what is committed now. Only where the
+     *                        parent is held already: delivering takes the child before the parent.
      * @return array{status: string, output: string|null, failure: array<string, mixed>|null}|null
      */
-    protected function endedChildOutcome(DatabaseDurableRunStore $store, string $childRunId): ?array
+    protected function endedChildOutcome(DatabaseDurableRunStore $store, string $childRunId, bool $latest = false): ?array
     {
-        $ended = $store->endedRunOutcome($childRunId);
+        $ended = $store->endedRunOutcome($childRunId, $latest);
 
         if ($ended === null) {
             return null;
         }
 
-        // The display read: the outcome is owed to the parent whether or not the output can
-        // be decrypted, and it gives null for one that cannot.
-        $history = $ended['status'] === 'completed' ? $this->historyStore->findForDisplay($childRunId) : null;
+        // The outcome is owed to the parent whether or not the output can be decrypted.
+        [$output, $readable] = $ended['status'] === 'completed'
+            ? $this->historyStore->outputForDisplay($childRunId, $latest)
+            : [null, true];
 
-        if (($history['output_available'] ?? true) === false) {
+        if (! $readable) {
             $this->safeLog($this->logger, 'warning', 'laravel-swarm: recording the outcome of a completed durable child without its output, which could not be decrypted.', [
                 'child_run_id' => $childRunId,
             ]);
         }
 
-        return ['status' => $ended['status'], 'output' => $history['output'] ?? null, 'failure' => $ended['failure']];
+        return ['status' => $ended['status'], 'output' => $output, 'failure' => $ended['failure']];
     }
 
     /**
      * A listener of the events below runs after the outcome is committed. Its error reaches
      * the caller, or with $logListenerFailures is logged, so that a sweep and a cancel count
      * the parent as told. Inside an application transaction it always reaches the caller.
+     *
+     * A child that cannot be delivered does not keep the parent's other children from being
+     * delivered: the first such error is thrown after them, or at once inside an application
+     * transaction, which the database may already have ended.
      *
      * @param  array<string, mixed>  $parent
      */
@@ -645,6 +652,7 @@ class DurableChildSwarmCoordinator
         $children = $this->durableRuns instanceof DatabaseDurableRunStore
             ? $this->durableRuns->childRunLineage($parent['run_id'])
             : $this->durableRuns->childRuns($parent['run_id']);
+        $failed = null;
 
         foreach ($children as $child) {
             if (! in_array($child['status'], ['completed', 'failed', 'cancelled'], true)) {
@@ -672,6 +680,14 @@ class DurableChildSwarmCoordinator
                 ]);
 
                 continue;
+            } catch (Throwable $exception) {
+                if ($this->connection->transactionLevel() > 0) {
+                    throw $exception;
+                }
+
+                $failed ??= $exception;
+
+                continue;
             }
 
             // The event is announced once per child, on its first delivery. A wait of the
@@ -692,15 +708,17 @@ class DurableChildSwarmCoordinator
                     throw $exception;
                 }
 
-                $failure = $this->capture->failureArray($exception);
-
+                // Never the raw message: it can carry a prompt or output.
                 $this->safeLog($this->logger, 'warning', 'laravel-swarm: a SwarmChildCompleted or SwarmChildFailed listener failed after the outcome was delivered to the parent; the event will not be sent again.', [
                     'parent_run_id' => $parent['run_id'],
                     'child_run_id' => $child['child_run_id'],
-                    'exception_class' => $failure['class'],
-                    'exception_message' => $failure['message'] ?? null,
+                    'exception_class' => $exception::class,
                 ]);
             }
+        }
+
+        if ($failed !== null) {
+            throw $failed;
         }
     }
 
@@ -817,7 +835,7 @@ class DurableChildSwarmCoordinator
 
                 // Its run is missing, or ended before it could be cancelled: that outcome
                 // stands, and so does one recorded on the child meanwhile.
-                $outcome = $this->endedChildOutcome($store, $childRunId) ?? ['status' => 'cancelled', 'output' => null, 'failure' => null];
+                $outcome = $this->endedChildOutcome($store, $childRunId, latest: true) ?? ['status' => 'cancelled', 'output' => null, 'failure' => null];
                 $store->updateChildRun($childRunId, $outcome['status'], $outcome['output'], $outcome['failure'], ['pending', 'running']);
             }
         }

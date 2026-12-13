@@ -41,13 +41,15 @@ period of 0, raise it above the time your application needs to start a child.
 
 **Parents that were never told their child ended (#717).** If a child swarm was cancelled
 while idle, or its worker died between ending the child's run and telling the parent, the
-parent waited forever. `swarm:recover` on the new version delivers those outcomes, at most
-`--limit` (50 by default) per sweep, and **the stuck parents continue**. A run's deadline
+parent waited forever. `swarm:recover` on the new version delivers those outcomes in batches
+sized by `--limit` (50 by default), so a large backlog takes several sweeps, and **the stuck
+parents continue**. A run's deadline
 (`swarm.timeout`, 300 seconds by default, or `#[Timeout]`) counts from its start, waiting
 included, so:
 
 - a parent past its deadline fails as timed out at its next step and dispatches
-  `SwarmFailed`. With the default timeout, that is every parent stuck this way;
+  `SwarmFailed`. With the default timeout and the default
+  `swarm.durable.recovery.grace_seconds` (300), that is every parent stuck this way;
 - a parent still inside its deadline runs its next agents.
 
 To find the stuck parents before you start `swarm:recover` on the new version (with the
@@ -62,6 +64,9 @@ WHERE children.status IN ('pending', 'running')
   AND child_runs.status IN ('completed', 'failed', 'cancelled')
   AND parents.finished_at IS NULL;
 ```
+
+It also lists a parent whose child ended only moments ago. It leaves out a parent whose
+child's outcome is already on the child's row: earlier versions deliver those too.
 
 To stop one from continuing, cancel it with `php artisan swarm:cancel <parent-run-id>`
 first. If the child's run was already pruned, its outcome is lost and the child is recorded

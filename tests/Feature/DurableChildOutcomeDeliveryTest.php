@@ -5,6 +5,7 @@ declare(strict_types=1);
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Events\SwarmChildCompleted;
 use BuiltByBerry\LaravelSwarm\Events\SwarmChildFailed;
+use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
@@ -38,7 +39,7 @@ function outcomeChild(string $parentRunId, string $childRunId = 'child-a'): stri
 }
 
 /** End the child's own run, and die before its parent is told. */
-function outcomeEndRunOnly(string $childRunId, string $status, string $message = 'it broke'): void
+function outcomeEndRunOnly(string $childRunId, string $status, string $message = 'it broke', string $class = RuntimeException::class): void
 {
     $store = app(DurableRunStore::class);
 
@@ -52,7 +53,7 @@ function outcomeEndRunOnly(string $childRunId, string $status, string $message =
     $token = $store->acquireLease($childRunId, 0, 60);
     $status === 'completed'
         ? $store->markCompleted($childRunId, $token)
-        : $store->markFailed($childRunId, $token, ['message' => $message, 'class' => RuntimeException::class, 'timed_out' => str_contains($message, 'timeout')]);
+        : $store->markFailed($childRunId, $token, ['message' => $message, 'class' => $class, 'timed_out' => str_contains($message, 'timeout')]);
 }
 
 function outcomeStatus(string $runId): ?string
@@ -123,7 +124,7 @@ test('an outcome recovery delivers carries the child output, and is delivered wi
     config()->set('swarm.persistence.decrypt_failure_policy', $policy);
     $child = outcomeChild($this->parentId);
     outcomeEndRunOnly($child, 'completed');
-    DB::table('swarm_run_histories')->where('run_id', $child)->update(['output' => $stored]);
+    DB::table('swarm_run_histories')->where('run_id', $child)->update(['output' => $stored, 'context' => 'null']);
 
     outcomeSweep();
 
@@ -136,18 +137,19 @@ test('an outcome recovery delivers carries the child output, and is delivered wi
     'undecryptable, legacy policy' => ['legacy', 'sw0:not-a-payload', null],
 ]);
 
-test('recovery marks a child as timed out only when its run passed its deadline', function (bool $pastDeadline, string $message, ?bool $expected): void {
+test('recovery marks a child as timed out only when its run passed its deadline', function (bool $pastDeadline, string $message, string $class, ?bool $expected): void {
     $child = outcomeChild($this->parentId);
     $this->travel($pastDeadline ? (int) config('swarm.timeout') + 1 : 1)->seconds();
-    outcomeEndRunOnly($child, 'failed', $message);
+    outcomeEndRunOnly($child, 'failed', $message, $class);
 
     outcomeSweep();
 
     expect(json_decode(outcomeRow()->failure, true)['timed_out'] ?? null)->toBe($expected);
 })->with([
-    'ordinary failure that mentions a timeout' => [false, 'connection timeout', null],
-    'ordinary failure past the deadline' => [true, 'it broke', null],
-    'past its deadline' => [true, 'exceeded its configured timeout', true],
+    'ordinary failure that mentions a timeout' => [false, 'connection timeout', SwarmException::class, null],
+    'the same after the deadline' => [true, 'connection timeout', RuntimeException::class, null],
+    'ordinary failure past the deadline' => [true, 'it broke', SwarmException::class, null],
+    'past its deadline' => [true, 'exceeded its configured timeout', SwarmException::class, true],
 ]);
 
 test('a listener that throws does not undo, repeat or hide a delivery', function (): void {
@@ -224,6 +226,22 @@ test('a parent that cannot be told does not stop the next one, even at a limit o
     expect(outcomeStatus($this->parentId))->toBe('waiting')
         ->and(outcomeStatus($other))->toBe('pending');
 })->with(['child not recorded' => [false], 'child recorded, parent not told' => [true]]);
+
+test('a child that cannot be delivered does not stop the next child of the same parent', function (): void {
+    foreach (['child-a', 'child-b'] as $child) {
+        outcomeEndRunOnly(outcomeChild($this->parentId, $child), 'completed');
+    }
+    DB::listen(function ($query): void {
+        if (str_starts_with($query->sql, 'update "swarm_durable_waits"') && in_array('child:child-a', $query->bindings, true)) {
+            throw new RuntimeException('child-a cannot be delivered');
+        }
+    });
+
+    outcomeSweep();
+
+    expect(DB::table('swarm_durable_waits')->pluck('status', 'name')->all())
+        ->toBe(['child:child-a' => 'waiting', 'child:child-b' => 'child_completed']);
+});
 
 test('inside an application transaction a failed delivery still reaches the caller', function (): void {
     outcomeEndRunOnly(outcomeChild($this->parentId), 'completed');
