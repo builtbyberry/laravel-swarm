@@ -123,10 +123,17 @@ parent run is locked, not from an earlier read or your transaction's older view.
 A signal, child outcome or fan-out committed on the parent before that lock is
 kept (#650).
 
-When the child reaches a terminal state, recovery reconciles the child row,
-writes the terminal status to parent metadata at
-`durable_child_runs.{childRunId}`, releases the parent wait, and dispatches the
-parent next step.
+When the child's run ends (completed, failed, or cancelled, even while it was idle),
+Swarm records the outcome on the child row, writes the terminal status to parent
+metadata at `durable_child_runs.{childRunId}`, releases the parent wait, and
+dispatches the parent next step.
+
+The worker that ends the child does this right away. If it dies first, or the parent
+cannot be updated at that moment, `swarm:recover` does it once the child's run has been
+over for `swarm.durable.recovery.grace_seconds`. The parent is told once either way. If
+the child's output cannot be decrypted, the outcome is delivered without it. An error on
+one parent or child is logged and does not stop the others. `swarm:prune` keeps the
+child's run until its parent has been told or has ended.
 
 Child output and failure details stay on the child lineage row and child run
 history. They are not copied wholesale into the parent runtime context.
@@ -189,11 +196,11 @@ its input guardrails; with a grace period of 0, a sweep can fail a child whose w
 just starting it.
 
 In one other case a child has a claim and no run: its run finished, the worker died
-before recording the outcome on the child, and `swarm:prune` has deleted the run since.
-That child is failed too, although its work was done.
+before recording the outcome on the child, and a version before v0.30.0 pruned the run
+since. That child is failed too, although its work was done.
 
 A custom `DurableRunStore` that does not extend the bundled one does not get this
-recovery. There, cancel the waiting parent with
+recovery, or the recovery of a child whose run ended without its parent being told. There, cancel the waiting parent with
 `php artisan swarm:cancel <parent-run-id>` and dispatch a replacement from your
 application.
 
@@ -216,8 +223,10 @@ child lineage, progress, and operator state for application dashboards.
 
 ## Cancellation And Failure
 
-Parent cancellation cancels active child durable runs by default. Completed
-children remain terminal. Child failures are recorded on the child run and
+Parent cancellation cancels active child durable runs by default, and dispatches
+`SwarmChildFailed` for each one it cancels. A child whose run has already ended keeps its
+own outcome. Cancelling a child that is not running a step tells its parent right away,
+and the parent continues. Child failures are recorded on the child run and
 lineage row; the parent observes the terminal child state through reconciliation.
 
 Use application code or a later agent step to decide how the parent should

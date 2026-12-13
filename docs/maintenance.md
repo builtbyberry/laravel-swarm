@@ -68,6 +68,10 @@ stream replay, durable runtime, durable node state, durable run state,
 node-output, and branch rows are not pruned, even if their retention window has
 elapsed.
 
+The rows of a child swarm's run that has ended are also kept while its parent is
+unfinished and has not been told the outcome. `swarm:recover` tells it, and the next
+prune removes them.
+
 History pruning only removes expired terminal rows (`completed`, `failed`, and
 `cancelled`). Context and artifact pruning skip rows that belong to active runs.
 Durable runtime pruning removes terminal runtime rows once their matching

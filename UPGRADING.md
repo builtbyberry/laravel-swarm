@@ -39,11 +39,22 @@ has no run, and continues its parent. Before, the parent waited forever. The fir
 after upgrading does this for children already in that state. If you run with a grace
 period of 0, raise it above the time your application needs to start a child.
 
+**Parents that were never told their child ended (#717).** If a child swarm was cancelled
+while idle, or its worker died between ending the child's run and telling the parent, the
+parent waited forever. The first `swarm:recover` after upgrading delivers those outcomes:
+**the stuck parents continue and run their next agents**, however old they are. To stop one
+from continuing, cancel it with `php artisan swarm:cancel <parent-run-id>` before you start
+`swarm:recover` on the new version. If the child's run was already pruned, its outcome is
+lost and the child is recorded as failed.
+
+Cancelling a parent now also dispatches `SwarmChildFailed` for its idle children, not only
+for the running ones.
+
 **Custom stores.** The `DurableRunStore` contract is unchanged. A subclass of the
 bundled database store that overrides `createChildRun()` should call the parent.
-A subclass that overrides `undispatchedChildRuns()`, `childRuns()` or
-`childRunForChild()` should know that recovery, child completion and parent
-reconciliation no longer call them. If you overrode `childRunForChild()` to give recovery
+A subclass that overrides `undispatchedChildRuns()`, `childRuns()`,
+`childRunForChild()` or `parentsWaitingOnTerminalChildren()` should know that recovery,
+child completion, parent cancellation and parent reconciliation no longer call them. If you overrode `childRunForChild()` to give recovery
 a child's real input, remove that override: recovery now uses the kept input.
 
 **Rolling back.** Let pending children start or finish first, then stop the workers and

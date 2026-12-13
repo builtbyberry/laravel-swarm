@@ -6,6 +6,7 @@ namespace BuiltByBerry\LaravelSwarm\Commands;
 
 use BuiltByBerry\LaravelSwarm\Audit\Actor;
 use BuiltByBerry\LaravelSwarm\Audit\SwarmAuditDispatcher;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
 use Illuminate\Console\Command;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
@@ -27,6 +28,14 @@ class SwarmPruneCommand extends Command
 
     protected int $nativeInputsRetained = 0;
 
+    /**
+     * Runs of children that ended without their unfinished parent being told (#717). They
+     * hold the only copy of the outcome the next swarm:recover delivers.
+     *
+     * @var array<int, string>
+     */
+    protected array $untoldChildRunIds = [];
+
     public function handle(Connection $connection, ConfigRepository $config, SwarmAuditDispatcher $audit): int
     {
         /** @var SwarmPersistenceCipher $cipher */
@@ -36,6 +45,7 @@ class SwarmPruneCommand extends Command
         /** @var LoggerInterface $logger */
         $logger = $this->laravel->make(LoggerInterface::class);
         $this->nativeInputsRetained = 0;
+        $this->untoldChildRunIds = [];
         $actorMetadata = ['actor' => Actor::system('artisan')->toArray()];
         $preventPrune = $config->get('swarm.retention.prevent_prune', false) === true;
 
@@ -88,6 +98,12 @@ class SwarmPruneCommand extends Command
             $this->components->warn("Skipping swarm pruning because history table [{$tables['history']}] does not exist. Run the Laravel Swarm migrations before pruning database persistence.");
 
             return self::SUCCESS;
+        }
+
+        if ($schema->hasTable($tables['durable']) && $schema->hasTable($tables['durable_child_runs'])) {
+            // Read once, before any table is pruned: MySQL refuses a delete that reads its own
+            // table, and a child told half way through must not lose part of its run.
+            $this->untoldChildRunIds = $this->laravel->make(DatabaseDurableRunStore::class)->untoldEndedChildRunIds();
         }
 
         foreach ($tables as $name => $table) {
@@ -302,6 +318,14 @@ class SwarmPruneCommand extends Command
                         ->select('run_id')
                         ->whereIn('status', ['pending', 'running', 'paused', 'waiting']);
                 });
+        }
+
+        if ($this->untoldChildRunIds !== [] && $role !== 'audit_outbox') {
+            $column = $role === 'durable_child_runs' ? 'parent_run_id' : 'run_id';
+
+            $query->where(fn (Builder $query) => $query
+                ->whereNull($column)
+                ->orWhereNotIn($column, $this->untoldChildRunIds));
         }
 
         return $query;

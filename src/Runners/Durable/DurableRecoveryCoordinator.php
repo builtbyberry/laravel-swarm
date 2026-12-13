@@ -216,15 +216,13 @@ class DurableRecoveryCoordinator
             }
         }
 
-        $childParents = $this->durableRuns->parentsWaitingOnTerminalChildren(
-            runId: $runId,
-            swarmClass: $swarmClass,
-            limit: $limit,
-        );
-
-        foreach ($childParents as $run) {
-            $this->children->reconcileTerminalChildrenForParent($run);
-        }
+        // First the children nothing recorded as ended, then those recorded and not delivered.
+        $toldParentIds = [
+            ...($this->durableRuns instanceof DatabaseDurableRunStore
+                ? $this->deliverEndedChildren($this->durableRuns, $runId, $swarmClass, $limit, $graceSeconds)
+                : []),
+            ...$this->deliverTerminalChildren($runId, $swarmClass, $limit),
+        ];
 
         $childParentIds = $this->durableRuns instanceof DatabaseDurableRunStore
             ? $this->recoverChildIntents($this->durableRuns, $runId, $swarmClass, $limit, $graceSeconds)
@@ -244,9 +242,107 @@ class DurableRecoveryCoordinator
             array_values(array_diff(array_map(static fn (array $run): string => $run['run_id'], [...$strandedJoins, ...$waitingJoins]), $failedJoinRunIds)),
             array_map(static fn (array $run): string => $run['run_id'], $queuedResumes),
             array_map(static fn (array $run): string => $run['run_id'], $timedOutWaits),
-            array_map(static fn (array $run): string => $run['run_id'], $childParents),
+            $toldParentIds,
             $childParentIds,
         )));
+    }
+
+    /**
+     * Tell the parents of children whose own run ended without it being recorded on the
+     * child (#717). One that fails does not count against the limit, so children that can
+     * never be delivered do not keep the others waiting.
+     *
+     * @return array<int, string> The parents told.
+     */
+    protected function deliverEndedChildren(DatabaseDurableRunStore $store, ?string $runId, ?string $swarmClass, int $limit, int $graceSeconds): array
+    {
+        $parentRunIds = [];
+        $lastId = 0;
+
+        while (count($parentRunIds) < $limit) {
+            $children = $store->endedChildRunCandidates($graceSeconds, $runId, $swarmClass, $limit - count($parentRunIds), $lastId);
+
+            if ($children === []) {
+                break;
+            }
+
+            foreach ($children as $child) {
+                $lastId = $child['id'];
+
+                if ($this->deliverChildOutcome(
+                    fn () => $this->children->deliverEndedChild($store, $child['child_run_id']),
+                    ['parent_run_id' => $child['parent_run_id'], 'child_run_id' => $child['child_run_id']],
+                )) {
+                    $parentRunIds[] = $child['parent_run_id'];
+                }
+            }
+        }
+
+        return $parentRunIds;
+    }
+
+    /**
+     * Tell the parents still waiting on a child recorded as ended. As above, the bundled
+     * store's sweep goes past a parent that cannot be told.
+     *
+     * @return array<int, string> The parents told.
+     */
+    protected function deliverTerminalChildren(?string $runId, ?string $swarmClass, int $limit): array
+    {
+        $store = $this->durableRuns;
+        $told = [];
+        $tried = [];
+
+        do {
+            $remaining = $limit - count($told);
+            $parents = $store instanceof DatabaseDurableRunStore
+                ? $store->parentsWaitingOnTerminalChildrenExcept($tried, $runId, $swarmClass, $remaining)
+                : $store->parentsWaitingOnTerminalChildren(runId: $runId, swarmClass: $swarmClass, limit: $remaining);
+            $failed = false;
+
+            foreach ($parents as $parent) {
+                $tried[] = (string) $parent['run_id'];
+
+                if ($this->deliverChildOutcome(
+                    fn () => $this->children->reconcileTerminalChildrenForParent($parent),
+                    ['parent_run_id' => $parent['run_id']],
+                )) {
+                    $told[] = (string) $parent['run_id'];
+                } else {
+                    $failed = true;
+                }
+            }
+        } while ($failed && count($told) < $limit && $store instanceof DatabaseDurableRunStore);
+
+        return $told;
+    }
+
+    /**
+     * Inside an application transaction the failure reaches the caller, as it always has:
+     * the database may already have ended that transaction, and going on would hide it.
+     *
+     * @param  Closure(): void  $deliver
+     * @param  array<string, mixed>  $logContext
+     */
+    protected function deliverChildOutcome(Closure $deliver, array $logContext): bool
+    {
+        try {
+            $deliver();
+
+            return true;
+        } catch (Throwable $exception) {
+            if ($this->connection->transactionLevel() > 0) {
+                throw $exception;
+            }
+
+            $this->safeLog($this->logger, 'warning', 'laravel-swarm: could not deliver a durable child outcome to its parent; an undelivered outcome is retried on the next sweep.', [
+                ...$logContext,
+                'exception' => $exception::class,
+                'message' => $exception->getMessage(),
+            ]);
+
+            return false;
+        }
     }
 
     /**

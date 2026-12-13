@@ -591,6 +591,57 @@ class DurableChildSwarmCoordinator
     }
 
     /**
+     * Tell the parent about a child whose own run has ended without anything recording it
+     * on the child (#717): its worker died in between, or a version before v0.30.0
+     * cancelled it while it was idle.
+     */
+    public function deliverEndedChild(DatabaseDurableRunStore $store, string $childRunId): void
+    {
+        $outcome = $this->endedChildOutcome($store, $childRunId);
+
+        if ($outcome !== null) {
+            $this->markChildTerminalIfNeeded($childRunId, $outcome['status'], $outcome['output'], $outcome['failure']);
+        }
+    }
+
+    /**
+     * The outcome a child's worker would have recorded on it, read back from its ended run.
+     *
+     * @return array{status: string, output: string|null, failure: array<string, mixed>|null}|null
+     */
+    protected function endedChildOutcome(DatabaseDurableRunStore $store, string $childRunId): ?array
+    {
+        $ended = $store->endedRunOutcome($childRunId);
+
+        if ($ended === null) {
+            return null;
+        }
+
+        $output = null;
+
+        if ($ended['status'] === 'completed') {
+            try {
+                $output = $this->historyStore->find($childRunId)['output'] ?? null;
+            } catch (Throwable $exception) {
+                // The outcome is owed to the parent whether or not the output can be read.
+                $this->safeLog($this->logger, 'warning', 'laravel-swarm: recording the outcome of a completed durable child without its output, which could not be read from its run history.', [
+                    'child_run_id' => $childRunId,
+                    'exception' => $exception::class,
+                ]);
+            }
+        }
+
+        $failure = $ended['failure'];
+
+        // The run keeps this marker on every failure; a child record has it only when the run timed out.
+        if (($failure['timed_out'] ?? null) === false) {
+            unset($failure['timed_out']);
+        }
+
+        return ['status' => $ended['status'], 'output' => $output, 'failure' => $failure];
+    }
+
+    /**
      * @param  array<string, mixed>  $parent
      */
     public function reconcileTerminalChildrenForParent(array $parent): void
@@ -732,15 +783,33 @@ class DurableChildSwarmCoordinator
 
     public function cancelActiveChildren(string $parentRunId, callable $cancelChild): void
     {
-        foreach ($this->durableRuns->childRuns($parentRunId) as $child) {
+        // Lineage only where the store offers it: a child that cannot be decrypted must not
+        // keep the others from being cancelled.
+        $store = $this->durableRuns;
+        $children = $store instanceof DatabaseDurableRunStore
+            ? $store->childRunLineage($parentRunId)
+            : $store->childRuns($parentRunId);
+
+        foreach ($children as $child) {
             if (in_array($child['status'], ['completed', 'failed', 'cancelled'], true)) {
                 continue;
             }
 
+            $childRunId = (string) $child['child_run_id'];
+
             try {
-                $cancelChild((string) $child['child_run_id']);
+                $cancelChild($childRunId);
             } catch (SwarmException) {
-                $this->durableRuns->updateChildRun((string) $child['child_run_id'], 'cancelled');
+                if (! $store instanceof DatabaseDurableRunStore) {
+                    $store->updateChildRun($childRunId, 'cancelled');
+
+                    continue;
+                }
+
+                // Its run is missing, or ended before it could be cancelled: that outcome
+                // stands, and so does one recorded on the child meanwhile.
+                $outcome = $this->endedChildOutcome($store, $childRunId) ?? ['status' => 'cancelled', 'output' => null, 'failure' => null];
+                $store->updateChildRun($childRunId, $outcome['status'], $outcome['output'], $outcome['failure'], ['pending', 'running']);
             }
         }
     }
