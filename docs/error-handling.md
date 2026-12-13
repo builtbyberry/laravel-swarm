@@ -767,6 +767,7 @@ Note: for `queue()` and `broadcastOnQueue()`, input guardrails run twice — onc
 - Dispatches due retries (runs where `next_retry_at` has passed)
 - Redispatches a retry in the stale-run sweep if its worker dies after taking the lease, before or after it starts running, once the lease has expired and the row has been idle for `swarm.durable.recovery.grace_seconds`.
 - Releases timed-out durable waits
+- Delivers the outcome of a child swarm whose parent was never told, and continues the parent (with a custom store, only an outcome already recorded on the child)
 
 Recovery is safe to run repeatedly — it is idempotent. It does not replay completed steps. Schedule it frequently:
 

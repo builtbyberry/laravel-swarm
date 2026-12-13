@@ -17,11 +17,13 @@ use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableCancelResult;
 use BuiltByBerry\LaravelSwarm\Responses\DurablePauseResult;
 use BuiltByBerry\LaravelSwarm\Responses\DurableResumeResult;
+use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\Connection;
 use Illuminate\Database\DeadlockException;
 use Illuminate\Database\DetectsConcurrencyErrors;
+use Psr\Log\LoggerInterface;
 use Throwable;
 
 /**
@@ -30,6 +32,7 @@ use Throwable;
 class DurableLifecycleController
 {
     use DetectsConcurrencyErrors;
+    use SafeReporting;
 
     private const RESUME_ATTEMPTS = 3;
 
@@ -45,6 +48,7 @@ class DurableLifecycleController
         protected DurableChildSwarmCoordinator $children,
         protected SwarmAuditDispatcher $audit,
         protected DurableEagerDispatcher $eager,
+        protected LoggerInterface $logger,
     ) {}
 
     public function pause(string $runId): DurablePauseResult
@@ -293,12 +297,41 @@ class DurableLifecycleController
             'immediately_cancelled' => $immediatelyCancelled,
         ]);
 
+        if ($immediatelyCancelled) {
+            // Last: a listener that throws here must not cost this run's own children their
+            // cancellation. A run still executing tells its parent when its worker ends it.
+            $this->tellParentOfCancelledRun($runId, $run['parent_run_id'] ?? null);
+        }
+
         return new DurableCancelResult(
             runId: $runId,
             swarmClass: (string) $run['swarm_class'],
             topology: (string) $run['topology'],
             status: $immediatelyCancelled ? DurableLifecycleStatus::Cancelled : DurableLifecycleStatus::CancelScheduled,
         );
+    }
+
+    /**
+     * The run is cancelled whether or not its parent can be told, so a failure to tell it is
+     * logged and left to swarm:recover. Inside an application transaction it reaches the
+     * caller instead: the database may already have ended that transaction.
+     */
+    protected function tellParentOfCancelledRun(string $runId, ?string $parentRunId): void
+    {
+        try {
+            $this->children->markChildTerminalIfNeeded($runId, 'cancelled', null, null, logListenerFailures: true);
+        } catch (Throwable $exception) {
+            if ($this->connection->transactionLevel() > 0) {
+                throw $exception;
+            }
+
+            // Never the raw message: a database error carries the bound prompt or output.
+            $this->safeLog($this->logger, 'warning', 'laravel-swarm: a cancelled durable child could not be reported to its parent; swarm:recover retries it.', [
+                'parent_run_id' => $parentRunId,
+                'child_run_id' => $runId,
+                'exception_class' => $exception::class,
+            ]);
+        }
     }
 
     public function updateQueueRouting(string $runId, ?string $connection, ?string $queue): void

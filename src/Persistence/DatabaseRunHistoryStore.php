@@ -615,6 +615,32 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
         return $this->mapRecord($record, forDisplay: true);
     }
 
+    /**
+     * A run's output alone, so that nothing else in its history can keep it from being read:
+     * null, with false beside it, when it cannot be decrypted. Never from a read replica,
+     * where a run just completed could still have none.
+     *
+     * @param  bool  $latest  Read the latest committed row, which locks it.
+     * @return array{0: ?string, 1: bool}
+     *
+     * @internal
+     */
+    public function outputForDisplay(string $runId, bool $latest = false): array
+    {
+        $output = $this->table()
+            ->where('run_id', $runId)
+            ->useWritePdo()
+            ->when($latest, fn ($query) => $query->lockForUpdate())
+            ->value('output');
+
+        try {
+            return $this->cipher->openForDisplay($output === null ? null : (string) $output);
+        } catch (Throwable) {
+            // The application's logger failed to report the value that cannot be decrypted.
+            return [null, false];
+        }
+    }
+
     public function findMatching(string $swarmClass, ?string $status, ?array $contextSubset): iterable
     {
         $query = $this->table()

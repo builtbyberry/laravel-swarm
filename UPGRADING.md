@@ -39,11 +39,48 @@ has no run, and continues its parent. Before, the parent waited forever. The fir
 after upgrading does this for children already in that state. If you run with a grace
 period of 0, raise it above the time your application needs to start a child.
 
+**Parents that were never told their child ended (#717).** If a child swarm was cancelled
+while idle, or its worker died between ending the child's run and telling the parent, the
+parent waited forever. `swarm:recover` on the new version delivers those outcomes in batches
+sized by `--limit` (50 by default), so a large backlog takes several sweeps, and **the stuck
+parents continue**. A run's deadline
+(`swarm.timeout`, 300 seconds by default, or `#[Timeout]`) counts from its start, waiting
+included, so:
+
+- a parent past its deadline fails as timed out at its next step and dispatches
+  `SwarmFailed`. With the default timeout and the default
+  `swarm.durable.recovery.grace_seconds` (300), that is every parent stuck this way;
+- a parent still inside its deadline runs its next agents.
+
+To find the stuck parents before you start `swarm:recover` on the new version (with the
+default table names):
+
+```sql
+SELECT children.parent_run_id, children.child_run_id, child_runs.status
+FROM swarm_durable_child_runs AS children
+JOIN swarm_durable_runs AS child_runs ON child_runs.run_id = children.child_run_id
+JOIN swarm_durable_runs AS parents ON parents.run_id = children.parent_run_id
+WHERE children.status IN ('pending', 'running')
+  AND child_runs.status IN ('completed', 'failed', 'cancelled')
+  AND parents.finished_at IS NULL;
+```
+
+It also lists a parent whose child ended only moments ago. It leaves out a parent whose
+child's outcome is already on the child's row: earlier versions deliver those too.
+
+To stop one from continuing, cancel it with `php artisan swarm:cancel <parent-run-id>`
+first. If the child's run was already pruned, its outcome is lost and the child is recorded
+as failed.
+
+Cancelling an idle child now continues its parent at once and dispatches `SwarmChildFailed`
+with a null `failure`. Cancelling a parent dispatches it for its idle children too, not only
+for the running ones.
+
 **Custom stores.** The `DurableRunStore` contract is unchanged. A subclass of the
 bundled database store that overrides `createChildRun()` should call the parent.
-A subclass that overrides `undispatchedChildRuns()`, `childRuns()` or
-`childRunForChild()` should know that recovery, child completion and parent
-reconciliation no longer call them. If you overrode `childRunForChild()` to give recovery
+A subclass that overrides `undispatchedChildRuns()`, `childRuns()`,
+`childRunForChild()` or `parentsWaitingOnTerminalChildren()` should know that recovery,
+child completion, parent cancellation and parent reconciliation no longer call them. If you overrode `childRunForChild()` to give recovery
 a child's real input, remove that override: recovery now uses the kept input.
 
 **Rolling back.** Let pending children start or finish first, then stop the workers and
