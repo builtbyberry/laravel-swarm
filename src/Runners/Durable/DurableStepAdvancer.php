@@ -221,8 +221,8 @@ class DurableStepAdvancer
         } catch (Throwable $exception) {
             try {
                 // The parent's failure names the child, not what this step threw; the job
-                // still reports that below.
-                if ($this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds)) {
+                // still reports that below. A requested cancellation comes first here too.
+                if (($this->runs->requireRun($runId)['cancel_requested_at'] ?? null) === null && $this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds)) {
                     throw $exception;
                 }
 

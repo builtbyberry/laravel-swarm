@@ -114,7 +114,7 @@ test('a parent fails whatever its other waits do while its required child ends (
     expect(array_unique($ended))->toBe(['failed '.RequiredChildSwarmFailedException::class])
         ->and(array_column($results, 'prompts'))->toBe([0, 0, 0]);
 
-    // Both other closers really raced: either may be refused once the parent has failed.
+    // The other two really took part: a signal closes nothing once the parent has failed.
     $waits = DB::table('swarm_durable_waits')->whereIn('run_id', array_keys($this->races));
     expect((clone $waits)->where('name', 'approval')->where('status', 'signalled')->count())->toBeGreaterThan(0, json_encode($results))
         ->and((clone $waits)->where('name', 'late')->count())->toBeGreaterThan(0, json_encode($results));

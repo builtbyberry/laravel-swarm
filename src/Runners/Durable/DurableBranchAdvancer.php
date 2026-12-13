@@ -115,9 +115,14 @@ class DurableBranchAdvancer
             return;
         }
 
-        // The run is about to fail for a required child: its step job, or recovery if that
-        // job is lost, fails it and cancels its branches.
+        // The run is about to fail for a required child: its step job fails it and cancels
+        // its branches. That job is queued again here, because the one queued when the child
+        // ended is stale if the child ended while these branches were being fanned out.
         if ($this->durableRuns instanceof DatabaseDurableRunStore && $this->durableRuns->failedRequiredChild($runId) !== null) {
+            if ($run['status'] === 'waiting') {
+                $this->connection->transaction(fn (): int => $this->eager->enqueueStep($runId, (int) $run['next_step_index'], $run['queue_connection'], $run['queue_name']));
+            }
+
             return;
         }
 

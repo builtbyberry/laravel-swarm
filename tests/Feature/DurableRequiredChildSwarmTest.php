@@ -21,6 +21,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\ChildDispatchingSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeParallelSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\RequiredChildDispatchingSwarm;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\RetryableNativeSettingsSwarm;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
@@ -386,6 +387,49 @@ test('a step that throws after a required child failed leaves the child named, a
     expect(fn () => (new AdvanceDurableSwarm($this->parentId, 0))->handle($this->manager))->toThrow(RuntimeException::class, 'the step broke too')
         ->and(requiredStatus($this->parentId))->toBe('failed')
         ->and(requiredFailure($this->parentId))->toMatchArray(['class' => RequiredChildSwarmFailedException::class, 'child_run_id' => 'child-a']);
+});
+
+test('a step that throws after the parent was asked to cancel leaves it to be cancelled', function (): void {
+    $parentId = RetryableNativeSettingsSwarm::make()->dispatchDurable('parent')->runId;
+    FakeResearcher::fake(function () use ($parentId): string {
+        requiredChild($parentId);
+        $this->manager->cancel('child-a');
+        $this->manager->cancel($parentId);
+
+        throw new RuntimeException('the step broke too');
+    });
+
+    (new AdvanceDurableSwarm($parentId, 0))->handle($this->manager);
+    $this->travel(61)->seconds();
+    (new AdvanceDurableSwarm($parentId, 0))->handle($this->manager);
+
+    expect(requiredStatus($parentId))->toBe('cancelled');
+});
+
+test('a parallel parent fails when its required child ends while its branches are fanned out', function (): void {
+    $parentId = FakeParallelSwarm::make()->dispatchDurable('parallel')->runId;
+    $raced = false;
+    DB::listen(function ($query) use (&$raced, $parentId): void {
+        // After the step's own check for a failed required child, before its branches exist.
+        if (! $raced && str_starts_with($query->sql, 'select "status", "outcome", "metadata" from "swarm_durable_waits"')) {
+            $raced = true;
+            requiredChild($parentId);
+            $this->manager->cancel('child-a');
+        }
+    });
+    (new AdvanceDurableSwarm($parentId, 0))->handle($this->manager);
+    requiredRunJobs($parentId);
+    expect($raced)->toBeTrue()
+        ->and(requiredStatus($parentId))->toBe('waiting');
+
+    foreach (DB::table('swarm_durable_branches')->where('run_id', $parentId)->pluck('branch_id') as $branchId) {
+        $this->manager->advanceBranch($parentId, $branchId);
+    }
+    requiredRunJobs($parentId);
+
+    expect(requiredStatus($parentId))->toBe('failed')
+        ->and(requiredFailure($parentId)['child_run_id'])->toBe('child-a');
+    FakeResearcher::assertNeverPrompted();
 });
 
 test('a job that reaches a waiting parent runs nothing while nothing it requires has failed', function (): void {

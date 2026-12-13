@@ -176,7 +176,7 @@ checkpoint: recovery then
 [repeats the step](durable-waits-and-signals.md), and its provider cost, until you fix the
 declaration or cancel the run.
 
-Only a child that was started can fail its parent. Declared children are started one at a
+Only a child the parent has dispatched can fail it. Declared children are started one at a
 time, between two steps of the parent, and the parent waits for each before it starts the
 next. A parent with no step left completes without starting the rest, required or not, and
 top-level parallel and queued hierarchical parents start none. Use `dispatchChildSwarm()`
