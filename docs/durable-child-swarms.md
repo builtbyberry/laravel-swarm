@@ -66,6 +66,13 @@ $child->childSwarmClass;
 `dedupeKey` is optional. Use it when retried parent work might request the same
 child intent again.
 
+Dispatching again with a child run ID that already exists does not start a second
+run. A child that is already claimed, running or completed is left as it is, and
+the parent waits for that child's outcome; if the child has already completed,
+the next `swarm:recover` delivers it. A child whose dispatch failed before it
+started is dispatched again with the new task. Use a new run ID to run the work
+again.
+
 The parent-child relation is stored in `swarm_durable_child_runs`. UI surfaces
 should use that lineage instead of inferring relationships from prompt text,
 metadata, or labels.

@@ -32,6 +32,7 @@ use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\QueryException;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use PDOException;
@@ -2641,26 +2642,56 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     public function createChildRun(string $parentRunId, string $childRunId, string $childSwarmClass, string $waitName, array $contextPayload): void
     {
         $timestamp = Carbon::now('UTC');
+        $intent = [
+            'child_swarm_class' => $childSwarmClass,
+            'wait_name' => $waitName,
+            'context_payload' => $this->encodeJson($this->cipher->sealContextTopLevelInput($contextPayload)),
+            // Reset with every (re)written intent, so a copy kept for an earlier one
+            // under the same run id is never used for this one.
+            'recovery_input' => null,
+            'status' => 'pending',
+            'updated_at' => $timestamp,
+        ];
 
-        $this->childRunTable()->upsert([
-            [
-                'parent_run_id' => $parentRunId,
-                'child_run_id' => $childRunId,
-                'child_swarm_class' => $childSwarmClass,
-                'wait_name' => $waitName,
-                'context_payload' => $this->encodeJson($this->cipher->sealContextTopLevelInput($contextPayload)),
-                // Reset with every (re)written intent, so a copy kept for an earlier one
-                // under the same run id is never used for this one.
-                'recovery_input' => null,
-                'status' => 'pending',
-                'output' => null,
-                'failure' => null,
-                'dispatched_at' => null,
-                'terminal_event_dispatched_at' => null,
-                'created_at' => $timestamp,
-                'updated_at' => $timestamp,
-            ],
-        ], ['child_run_id'], ['child_swarm_class', 'wait_name', 'context_payload', 'recovery_input', 'status', 'updated_at']);
+        // Looked up first: the error for a duplicate insert carries the child's input, and
+        // Laravel reads an input that mentions a locked database as a deadlock. The catch is
+        // for a row this transaction's snapshot could not show.
+        if ($this->childRunTable()->where('child_run_id', $childRunId)->doesntExist()) {
+            try {
+                // In its own transaction, so a duplicate undoes only this insert.
+                $this->connection->transaction(fn (): bool => $this->childRunTable()->insert([
+                    ...$intent,
+                    'parent_run_id' => $parentRunId,
+                    'child_run_id' => $childRunId,
+                    'output' => null,
+                    'failure' => null,
+                    'dispatched_at' => null,
+                    'terminal_event_dispatched_at' => null,
+                    'created_at' => $timestamp,
+                ]));
+
+                return;
+            } catch (UniqueConstraintViolationException) {
+                // Replaced below, if it may be.
+            }
+        }
+
+        $this->replaceableChildIntent($childRunId)->update($intent);
+    }
+
+    /**
+     * The child's row, while a repeated dispatch under its run id may still replace it. A
+     * claimed child belongs to the worker starting it, or is already running, and a
+     * completed one has an outcome to deliver: rewriting either leaves a pending child
+     * that nothing starts and a parent that waits forever. A child that failed without a
+     * claim never started, so it can be dispatched again.
+     */
+    private function replaceableChildIntent(string $childRunId): Builder
+    {
+        return $this->childRunTable()
+            ->where('child_run_id', $childRunId)
+            ->whereNull('dispatched_at')
+            ->where('status', '!=', 'completed');
     }
 
     /**
@@ -2677,14 +2708,14 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     /**
      * Record what recovery may start this child with: {@see sealChildRecoveryInput()}'s
      * value or one of the CHILD_INPUT_* markers. Call it in the transaction that created
-     * the child.
+     * the child. A child createChildRun() left alone keeps what it had.
      *
      * @internal
      */
     public function storeChildRecoveryInput(string $childRunId, string $value): void
     {
         try {
-            $this->childRunTable()->where('child_run_id', $childRunId)->update(['recovery_input' => $value]);
+            $this->replaceableChildIntent($childRunId)->update(['recovery_input' => $value]);
         } catch (QueryException $exception) {
             // A query exception prints its bindings. This one can be the child's plain
             // input, which must not reach a log or the failed_jobs table. The driver's own
