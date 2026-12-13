@@ -562,8 +562,9 @@ class DurableChildSwarmCoordinator
 
     /**
      * @param  array<string, mixed>|null  $failure
+     * @param  bool  $logListenerFailures  See reconcileTerminalChildrenForParent().
      */
-    public function markChildTerminalIfNeeded(string $childRunId, string $status, ?string $output, ?array $failure): void
+    public function markChildTerminalIfNeeded(string $childRunId, string $status, ?string $output, ?array $failure, bool $logListenerFailures = false): void
     {
         // Lineage only where the store offers it: a child started from its kept input must be
         // able to finish although its evidence cannot be decrypted.
@@ -586,7 +587,7 @@ class DurableChildSwarmCoordinator
         $parent = $this->durableRuns->find((string) $child['parent_run_id']);
 
         if ($parent !== null) {
-            $this->reconcileTerminalChildrenForParent($parent);
+            $this->reconcileTerminalChildrenForParent($parent, $logListenerFailures);
         }
     }
 
@@ -600,7 +601,7 @@ class DurableChildSwarmCoordinator
         $outcome = $this->endedChildOutcome($store, $childRunId);
 
         if ($outcome !== null) {
-            $this->markChildTerminalIfNeeded($childRunId, $outcome['status'], $outcome['output'], $outcome['failure']);
+            $this->markChildTerminalIfNeeded($childRunId, $outcome['status'], $outcome['output'], $outcome['failure'], logListenerFailures: true);
         }
     }
 
@@ -617,34 +618,27 @@ class DurableChildSwarmCoordinator
             return null;
         }
 
-        $output = null;
+        // The display read: the outcome is owed to the parent whether or not the output can
+        // be decrypted, and it gives null for one that cannot.
+        $history = $ended['status'] === 'completed' ? $this->historyStore->findForDisplay($childRunId) : null;
 
-        if ($ended['status'] === 'completed') {
-            try {
-                $output = $this->historyStore->find($childRunId)['output'] ?? null;
-            } catch (Throwable $exception) {
-                // The outcome is owed to the parent whether or not the output can be read.
-                $this->safeLog($this->logger, 'warning', 'laravel-swarm: recording the outcome of a completed durable child without its output, which could not be read from its run history.', [
-                    'child_run_id' => $childRunId,
-                    'exception' => $exception::class,
-                ]);
-            }
+        if (($history['output_available'] ?? true) === false) {
+            $this->safeLog($this->logger, 'warning', 'laravel-swarm: recording the outcome of a completed durable child without its output, which could not be decrypted.', [
+                'child_run_id' => $childRunId,
+            ]);
         }
 
-        $failure = $ended['failure'];
-
-        // The run keeps this marker on every failure; a child record has it only when the run timed out.
-        if (($failure['timed_out'] ?? null) === false) {
-            unset($failure['timed_out']);
-        }
-
-        return ['status' => $ended['status'], 'output' => $output, 'failure' => $failure];
+        return ['status' => $ended['status'], 'output' => $history['output'] ?? null, 'failure' => $ended['failure']];
     }
 
     /**
+     * A listener of the events below runs after the outcome is committed. Its error reaches
+     * the caller, or with $logListenerFailures is logged, so that a sweep and a cancel count
+     * the parent as told. Inside an application transaction it always reaches the caller.
+     *
      * @param  array<string, mixed>  $parent
      */
-    public function reconcileTerminalChildrenForParent(array $parent): void
+    public function reconcileTerminalChildrenForParent(array $parent, bool $logListenerFailures = false): void
     {
         // Lineage only where the store offers it: delivering an outcome never needs a
         // child's input or output, and one that cannot be decrypted must not stop it.
@@ -687,10 +681,25 @@ class DurableChildSwarmCoordinator
                 continue;
             }
 
-            if ($child['status'] === 'completed') {
-                $this->events->dispatch(new SwarmChildCompleted($parent['run_id'], (string) $child['child_run_id'], (string) $child['child_swarm_class']));
-            } else {
-                $this->events->dispatch(new SwarmChildFailed($parent['run_id'], (string) $child['child_run_id'], (string) $child['child_swarm_class'], is_array($child['failure'] ?? null) ? $child['failure'] : null));
+            try {
+                if ($child['status'] === 'completed') {
+                    $this->events->dispatch(new SwarmChildCompleted($parent['run_id'], (string) $child['child_run_id'], (string) $child['child_swarm_class']));
+                } else {
+                    $this->events->dispatch(new SwarmChildFailed($parent['run_id'], (string) $child['child_run_id'], (string) $child['child_swarm_class'], is_array($child['failure'] ?? null) ? $child['failure'] : null));
+                }
+            } catch (Throwable $exception) {
+                if (! $logListenerFailures || $this->connection->transactionLevel() > 0) {
+                    throw $exception;
+                }
+
+                $failure = $this->capture->failureArray($exception);
+
+                $this->safeLog($this->logger, 'warning', 'laravel-swarm: a SwarmChildCompleted or SwarmChildFailed listener failed after the outcome was delivered to the parent; the event will not be sent again.', [
+                    'parent_run_id' => $parent['run_id'],
+                    'child_run_id' => $child['child_run_id'],
+                    'exception_class' => $failure['class'],
+                    'exception_message' => $failure['message'] ?? null,
+                ]);
             }
         }
     }

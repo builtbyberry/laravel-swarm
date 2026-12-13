@@ -2997,7 +2997,8 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
      */
     public function endedChildRunCandidates(int $graceSeconds, ?string $runId = null, ?string $swarmClass = null, int $limit = 50, int $afterId = 0): array
     {
-        return $this->untoldEndedChildRuns()
+        return $this->endedChildRunsOfUnfinishedParents()
+            ->whereIn('children.status', ['pending', 'running'])
             ->where('children.id', '>', $afterId)
             ->where('child_runs.finished_at', '<=', Carbon::now('UTC')->subSeconds($graceSeconds))
             ->when($runId !== null, fn (Builder $query) => $query->where('children.parent_run_id', $runId))
@@ -3014,8 +3015,8 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     }
 
     /**
-     * The runs of every child endedChildRunCandidates() has still to deliver, whatever
-     * their age: pruning one would lose the outcome its parent is waiting for.
+     * The ended runs of children whose parent has not been told, whatever their age: nothing
+     * recorded the outcome on the child, or the parent's wait for it is still open.
      *
      * @return array<int, string>
      *
@@ -3023,13 +3024,23 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
      */
     public function untoldEndedChildRunIds(): array
     {
-        return $this->untoldEndedChildRuns()
+        $waitTable = (string) $this->config->get('swarm.tables.durable_waits', 'swarm_durable_waits');
+
+        return $this->endedChildRunsOfUnfinishedParents()
+            ->where(fn (Builder $query) => $query
+                ->whereIn('children.status', ['pending', 'running'])
+                ->orWhereExists(fn (Builder $waits) => $waits
+                    ->select($this->connection->raw('1'))
+                    ->from($waitTable)
+                    ->whereColumn($waitTable.'.run_id', 'children.parent_run_id')
+                    ->whereColumn($waitTable.'.name', 'children.wait_name')
+                    ->where($waitTable.'.status', 'waiting')))
             ->pluck('children.child_run_id')
             ->map(static fn (mixed $id): string => (string) $id)
             ->all();
     }
 
-    private function untoldEndedChildRuns(): Builder
+    private function endedChildRunsOfUnfinishedParents(): Builder
     {
         $childTable = (string) $this->config->get('swarm.tables.durable_child_runs', 'swarm_durable_child_runs');
         $durableTable = (string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs');
@@ -3037,14 +3048,17 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         return $this->connection->table($childTable.' as children')
             ->join($durableTable.' as child_runs', 'child_runs.run_id', '=', 'children.child_run_id')
             ->join($durableTable.' as parents', 'parents.run_id', '=', 'children.parent_run_id')
-            ->whereIn('children.status', ['pending', 'running'])
             ->whereIn('child_runs.status', ['completed', 'failed', 'cancelled'])
             ->whereNull('parents.finished_at');
     }
 
     /**
      * How a child's own run ended, or null while it has not (or has no run). Reads nothing
-     * sealed.
+     * sealed. The latest committed rows: an older MySQL snapshot or a lagging replica would
+     * show a child that has finished as still running.
+     *
+     * `timed_out` is kept only for a run that ended past its deadline. The run is marked by
+     * the wording of its error, which an ordinary failure can share.
      *
      * @return array{status: string, failure: array<string, mixed>|null}|null
      *
@@ -3052,18 +3066,25 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
      */
     public function endedRunOutcome(string $runId): ?array
     {
-        $status = $this->table()
+        $run = $this->table()
             ->where('run_id', $runId)
             ->whereIn('status', ['completed', 'failed', 'cancelled'])
-            ->value('status');
+            ->lockForUpdate()
+            ->first(['status', 'finished_at', 'timeout_at']);
 
-        if ($status === null) {
+        if ($run === null) {
             return null;
         }
 
-        $failure = $this->decodeJson($this->runStateTable()->where('run_id', $runId)->value('failure'), null);
+        $failure = $this->decodeJson($this->runStateTable()->where('run_id', $runId)->lockForUpdate()->value('failure'), null);
+        $failure = is_array($failure) ? $failure : null;
 
-        return ['status' => (string) $status, 'failure' => is_array($failure) ? $failure : null];
+        if (($failure['timed_out'] ?? false) !== true
+            || Carbon::parse($run->finished_at, 'UTC')->lessThan(Carbon::parse($run->timeout_at, 'UTC'))) {
+            unset($failure['timed_out']);
+        }
+
+        return ['status' => (string) $run->status, 'failure' => $failure];
     }
 
     public function markChildTerminalEventDispatched(string $childRunId): bool

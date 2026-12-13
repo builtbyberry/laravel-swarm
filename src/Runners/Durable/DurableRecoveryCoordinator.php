@@ -304,7 +304,7 @@ class DurableRecoveryCoordinator
                 $tried[] = (string) $parent['run_id'];
 
                 if ($this->deliverChildOutcome(
-                    fn () => $this->children->reconcileTerminalChildrenForParent($parent),
+                    fn () => $this->children->reconcileTerminalChildrenForParent($parent, logListenerFailures: true),
                     ['parent_run_id' => $parent['run_id']],
                 )) {
                     $told[] = (string) $parent['run_id'];
@@ -335,10 +335,10 @@ class DurableRecoveryCoordinator
                 throw $exception;
             }
 
-            $this->safeLog($this->logger, 'warning', 'laravel-swarm: could not deliver a durable child outcome to its parent; an undelivered outcome is retried on the next sweep.', [
+            // Never the raw message: a database error carries the bound prompt or output.
+            $this->safeLog($this->logger, 'warning', 'laravel-swarm: could not deliver a durable child outcome to its parent; the next sweep retries it.', [
                 ...$logContext,
-                'exception' => $exception::class,
-                'message' => $exception->getMessage(),
+                'exception_class' => $exception::class,
             ]);
 
             return false;

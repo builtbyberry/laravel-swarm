@@ -300,7 +300,7 @@ class DurableLifecycleController
         if ($immediatelyCancelled) {
             // Last: a listener that throws here must not cost this run's own children their
             // cancellation. A run still executing tells its parent when its worker ends it.
-            $this->tellParentOfCancelledRun($runId);
+            $this->tellParentOfCancelledRun($runId, $run['parent_run_id'] ?? null);
         }
 
         return new DurableCancelResult(
@@ -316,19 +316,20 @@ class DurableLifecycleController
      * logged and left to swarm:recover. Inside an application transaction it reaches the
      * caller instead: the database may already have ended that transaction.
      */
-    protected function tellParentOfCancelledRun(string $runId): void
+    protected function tellParentOfCancelledRun(string $runId, ?string $parentRunId): void
     {
         try {
-            $this->children->markChildTerminalIfNeeded($runId, 'cancelled', null, null);
+            $this->children->markChildTerminalIfNeeded($runId, 'cancelled', null, null, logListenerFailures: true);
         } catch (Throwable $exception) {
             if ($this->connection->transactionLevel() > 0) {
                 throw $exception;
             }
 
+            // Never the raw message: a database error carries the bound prompt or output.
             $this->safeLog($this->logger, 'warning', 'laravel-swarm: a cancelled durable child could not be reported to its parent; swarm:recover retries it.', [
+                'parent_run_id' => $parentRunId,
                 'child_run_id' => $runId,
-                'exception' => $exception::class,
-                'message' => $exception->getMessage(),
+                'exception_class' => $exception::class,
             ]);
         }
     }

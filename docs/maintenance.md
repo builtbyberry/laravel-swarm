@@ -69,8 +69,9 @@ node-output, and branch rows are not pruned, even if their retention window has
 elapsed.
 
 The rows of a child swarm's run that has ended are also kept while its parent is
-unfinished and has not been told the outcome. `swarm:recover` tells it, and the next
-prune removes them.
+unfinished and has not been told the outcome, except its native inputs, which telling the
+parent does not need. `swarm:recover` tells it, and the next prune removes them. This
+applies to the bundled database store and its subclasses.
 
 History pruning only removes expired terminal rows (`completed`, `failed`, and
 `cancelled`). Context and artifact pruning skip rows that belong to active runs.
@@ -109,8 +110,9 @@ already-targeted rows and does not produce orphan rows or constraint errors.
 `swarm_durable_runs.parent_run_id` and `swarm_durable_webhook_idempotency.run_id`
 use `ON DELETE SET NULL` so a pruned parent does not block child-run or
 idempotency-record retention. `swarm_durable_child_runs.child_run_id` has **no
-foreign key**: the referenced durable run may be pruned on its own retention
-timeline without affecting the parent's child-run registry.
+foreign key**: once the parent has been told the outcome, the referenced durable run
+may be pruned on its own retention timeline without affecting the parent's child-run
+registry.
 
 **Custom table names:** If you publish and rename any of these tables, your
 published migration copies must include the equivalent `ON DELETE CASCADE` /

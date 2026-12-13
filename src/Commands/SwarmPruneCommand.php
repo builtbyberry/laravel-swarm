@@ -6,6 +6,7 @@ namespace BuiltByBerry\LaravelSwarm\Commands;
 
 use BuiltByBerry\LaravelSwarm\Audit\Actor;
 use BuiltByBerry\LaravelSwarm\Audit\SwarmAuditDispatcher;
+use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
 use Illuminate\Console\Command;
@@ -29,7 +30,7 @@ class SwarmPruneCommand extends Command
     protected int $nativeInputsRetained = 0;
 
     /**
-     * Runs of children that ended without their unfinished parent being told (#717). They
+     * Runs of children that ended without their unfinished parent being told (#717). They can
      * hold the only copy of the outcome the next swarm:recover delivers.
      *
      * @var array<int, string>
@@ -100,10 +101,13 @@ class SwarmPruneCommand extends Command
             return self::SUCCESS;
         }
 
-        if ($schema->hasTable($tables['durable']) && $schema->hasTable($tables['durable_child_runs'])) {
+        if ($schema->hasTable($tables['durable']) && $schema->hasTable($tables['durable_child_runs']) && $schema->hasTable($tables['durable_waits'])) {
             // Read once, before any table is pruned: MySQL refuses a delete that reads its own
             // table, and a child told half way through must not lose part of its run.
-            $this->untoldChildRunIds = $this->laravel->make(DatabaseDurableRunStore::class)->untoldEndedChildRunIds();
+            // Only for a store whose recovery delivers them: with another, nothing would let go
+            // of these runs until their parents ended.
+            $store = $this->laravel->make(DurableRunStore::class);
+            $this->untoldChildRunIds = $store instanceof DatabaseDurableRunStore ? $store->untoldEndedChildRunIds() : [];
         }
 
         foreach ($tables as $name => $table) {
@@ -320,7 +324,9 @@ class SwarmPruneCommand extends Command
                 });
         }
 
-        if ($this->untoldChildRunIds !== [] && $role !== 'audit_outbox') {
+        // Not the native inputs: telling the parent needs none of them, and they hold prompts
+        // and files whose retention is promised separately.
+        if ($this->untoldChildRunIds !== [] && ! in_array($role, ['audit_outbox', 'native_inputs'], true)) {
             $column = $role === 'durable_child_runs' ? 'parent_run_id' : 'run_id';
 
             $query->where(fn (Builder $query) => $query

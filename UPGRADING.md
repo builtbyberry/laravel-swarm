@@ -41,13 +41,34 @@ period of 0, raise it above the time your application needs to start a child.
 
 **Parents that were never told their child ended (#717).** If a child swarm was cancelled
 while idle, or its worker died between ending the child's run and telling the parent, the
-parent waited forever. The first `swarm:recover` after upgrading delivers those outcomes:
-**the stuck parents continue and run their next agents**, however old they are. To stop one
-from continuing, cancel it with `php artisan swarm:cancel <parent-run-id>` before you start
-`swarm:recover` on the new version. If the child's run was already pruned, its outcome is
-lost and the child is recorded as failed.
+parent waited forever. `swarm:recover` on the new version delivers those outcomes, at most
+`--limit` (50 by default) per sweep, and **the stuck parents continue**. A run's deadline
+(`swarm.timeout`, 300 seconds by default, or `#[Timeout]`) counts from its start, waiting
+included, so:
 
-Cancelling a parent now also dispatches `SwarmChildFailed` for its idle children, not only
+- a parent past its deadline fails as timed out at its next step and dispatches
+  `SwarmFailed`. With the default timeout, that is every parent stuck this way;
+- a parent still inside its deadline runs its next agents.
+
+To find the stuck parents before you start `swarm:recover` on the new version (with the
+default table names):
+
+```sql
+SELECT children.parent_run_id, children.child_run_id, child_runs.status
+FROM swarm_durable_child_runs AS children
+JOIN swarm_durable_runs AS child_runs ON child_runs.run_id = children.child_run_id
+JOIN swarm_durable_runs AS parents ON parents.run_id = children.parent_run_id
+WHERE children.status IN ('pending', 'running')
+  AND child_runs.status IN ('completed', 'failed', 'cancelled')
+  AND parents.finished_at IS NULL;
+```
+
+To stop one from continuing, cancel it with `php artisan swarm:cancel <parent-run-id>`
+first. If the child's run was already pruned, its outcome is lost and the child is recorded
+as failed.
+
+Cancelling an idle child now continues its parent at once and dispatches `SwarmChildFailed`
+with a null `failure`. Cancelling a parent dispatches it for its idle children too, not only
 for the running ones.
 
 **Custom stores.** The `DurableRunStore` contract is unchanged. A subclass of the

@@ -135,6 +135,11 @@ the child's output cannot be decrypted, the outcome is delivered without it. An 
 one parent or child is logged and does not stop the others. `swarm:prune` keeps the
 child's run until its parent has been told or has ended.
 
+The parent's deadline (`swarm.timeout` or `#[Timeout]`) counts from its start, time spent
+waiting on a child included. A parent told after its deadline fails as timed out at its
+next step instead of running it, so set the timeout above the longest child plus, if a
+parent should survive a lost worker, the grace period and one recovery interval.
+
 Child output and failure details stay on the child lineage row and child run
 history. They are not copied wholesale into the parent runtime context.
 
@@ -199,8 +204,9 @@ In one other case a child has a claim and no run: its run finished, the worker d
 before recording the outcome on the child, and a version before v0.30.0 pruned the run
 since. That child is failed too, although its work was done.
 
-A custom `DurableRunStore` that does not extend the bundled one does not get this
-recovery, or the recovery of a child whose run ended without its parent being told. There, cancel the waiting parent with
+A custom `DurableRunStore` that does not extend the bundled one, including one that wraps
+it, does not get this recovery, or the recovery and prune protection of a child whose run
+ended without its parent being told. There, cancel the waiting parent with
 `php artisan swarm:cancel <parent-run-id>` and dispatch a replacement from your
 application.
 
@@ -224,8 +230,8 @@ child lineage, progress, and operator state for application dashboards.
 ## Cancellation And Failure
 
 Parent cancellation cancels active child durable runs by default, and dispatches
-`SwarmChildFailed` for each one it cancels. A child whose run has already ended keeps its
-own outcome. Cancelling a child that is not running a step tells its parent right away,
+`SwarmChildFailed` for each one it cancels. With the bundled database store, a child whose
+run has already ended keeps its own outcome. Cancelling a child that is not running a step tells its parent right away,
 and the parent continues. Child failures are recorded on the child run and
 lineage row; the parent observes the terminal child state through reconciliation.
 
