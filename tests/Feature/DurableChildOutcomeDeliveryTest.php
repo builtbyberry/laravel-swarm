@@ -137,14 +137,14 @@ test('an outcome recovery delivers carries the child output, and is delivered wi
     'undecryptable, legacy policy' => ['legacy', 'sw0:not-a-payload', null],
 ]);
 
-test('a logger that throws does not keep an outcome from its parent', function (): void {
+test('a logger that throws does not keep an outcome from its parent', function (Throwable $error): void {
     $child = outcomeChild($this->parentId);
     outcomeEndRunOnly($child, 'completed');
     DB::table('swarm_run_histories')->where('run_id', $child)->update(['output' => 'sw0:not-a-payload']);
     $logged = 0;
-    Event::listen(MessageLogged::class, function () use (&$logged): void {
+    Event::listen(MessageLogged::class, function () use (&$logged, $error): void {
         $logged++;
-        throw new RuntimeException('logger broke');
+        throw $error;
     });
 
     outcomeSweep();
@@ -152,7 +152,7 @@ test('a logger that throws does not keep an outcome from its parent', function (
     expect($logged)->toBeGreaterThan(0)
         ->and(outcomeRow()->status)->toBe('completed')
         ->and(outcomeStatus($this->parentId))->toBe('pending');
-});
+})->with(['any error' => [new RuntimeException('logger broke')], 'a logger that writes to a database' => [new PDOException('logger broke')]]);
 
 test('recovery marks a child as timed out only when its run passed its deadline', function (bool $pastDeadline, string $message, string $class, ?bool $expected): void {
     $child = outcomeChild($this->parentId);

@@ -3045,7 +3045,9 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         $childTable = (string) $this->config->get('swarm.tables.durable_child_runs', 'swarm_durable_child_runs');
         $durableTable = (string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs');
 
+        // Never from a read replica: prune would miss a child it does not show as ended yet.
         return $this->connection->table($childTable.' as children')
+            ->useWritePdo()
             ->join($durableTable.' as child_runs', 'child_runs.run_id', '=', 'children.child_run_id')
             ->join($durableTable.' as parents', 'parents.run_id', '=', 'children.parent_run_id')
             ->whereIn('child_runs.status', ['completed', 'failed', 'cancelled'])

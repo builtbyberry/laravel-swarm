@@ -633,7 +633,12 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             ->when($latest, fn ($query) => $query->lockForUpdate())
             ->value('output');
 
-        return $this->cipher->openForDisplay($output === null ? null : (string) $output);
+        try {
+            return $this->cipher->openForDisplay($output === null ? null : (string) $output);
+        } catch (Throwable) {
+            // The application's logger failed to report the value that cannot be decrypted.
+            return [null, false];
+        }
     }
 
     public function findMatching(string $swarmClass, ?string $status, ?array $contextSubset): iterable
