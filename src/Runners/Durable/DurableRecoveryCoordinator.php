@@ -10,12 +10,14 @@ use BuiltByBerry\LaravelSwarm\Events\SwarmWaitTimedOut;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
+use BuiltByBerry\LaravelSwarm\Runners\Durable\Concerns\RunsAfterOutermostCommit;
 use BuiltByBerry\LaravelSwarm\Support\ApplicationTransactionBoundary;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Closure;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\Connection;
 use Psr\Log\LoggerInterface;
@@ -26,6 +28,7 @@ use Throwable;
  */
 class DurableRecoveryCoordinator
 {
+    use RunsAfterOutermostCommit;
     use SafeReporting;
 
     public function __construct(
@@ -42,6 +45,7 @@ class DurableRecoveryCoordinator
         protected DurableBranchAdmission $admission,
         protected Connection $connection,
         protected DurableJoinRelease $joinRelease,
+        protected Container $container,
     ) {}
 
     /**
@@ -263,6 +267,23 @@ class DurableRecoveryCoordinator
                 $parentRunIds[] = $child['parent_run_id'];
             }
         }
+
+        // Children whose worker claimed them and died are failed, never started. Not inside
+        // an application's transaction: its older snapshot could hide a run that exists.
+        $this->runAfterOutermostCommit(function () use ($store, $runId, $swarmClass, $limit, $graceSeconds, &$parentRunIds): void {
+            try {
+                foreach ($store->strandedChildRunCandidates($graceSeconds, $runId, $swarmClass, $limit) as $child) {
+                    if ($this->children->failStrandedChild($store, $child, $graceSeconds)) {
+                        $parentRunIds[] = $child['parent_run_id'];
+                    }
+                }
+            } catch (Throwable $exception) {
+                $this->safeLog($this->logger, 'warning', 'laravel-swarm: could not settle durable children whose worker died while starting them; the next sweep retries.', [
+                    'exception' => $exception::class,
+                    'message' => $exception->getMessage(),
+                ]);
+            }
+        });
 
         return $parentRunIds;
     }

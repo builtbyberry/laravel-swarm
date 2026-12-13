@@ -210,6 +210,7 @@ class DurableManagerCollaboratorFactory
             'admission' => $admission,
             'connection' => $connection,
             'joinRelease' => $joinRelease,
+            'container' => $this->application,
         ]);
         $memoryReplayCoordinator = $this->application->make(MemoryReplayCoordinator::class);
         $hierarchical = $this->application->makeWith(DurableHierarchicalCoordinator::class, [

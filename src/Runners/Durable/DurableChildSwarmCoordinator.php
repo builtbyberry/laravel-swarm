@@ -280,7 +280,12 @@ class DurableChildSwarmCoordinator
         }
 
         if ($outcome['context'] !== null) {
-            $this->dispatchClaimedChild([...$child, 'context_payload' => $outcome['context']], $dispatchedAt);
+            // The parent comes from the lineage: the start checks the child only when its
+            // context names one, and kept evidence may not.
+            $context = $outcome['context'];
+            $context['metadata'] = [...(is_array($context['metadata'] ?? null) ? $context['metadata'] : []), 'parent_run_id' => (string) $child['parent_run_id']];
+
+            $this->dispatchClaimedChild([...$child, 'context_payload' => $context], $dispatchedAt);
 
             return true;
         }
@@ -290,6 +295,53 @@ class DurableChildSwarmCoordinator
             'child_run_id' => $childRunId,
             'child_swarm_class' => $child['child_swarm_class'],
             'reason' => $outcome['reason'],
+        ]);
+
+        $parent = $store->find((string) $child['parent_run_id']);
+
+        if ($parent !== null) {
+            $this->reconcileTerminalChildrenForParent($parent);
+        }
+
+        return true;
+    }
+
+    /**
+     * Fail a child whose worker claimed it and died before its run existed, and continue
+     * its parent. It is never started here: that worker may be slow rather than dead, so
+     * the child's start and this failure are decided under the same row lock.
+     *
+     * The claim is kept, so a repeated dispatch under the same run id cannot reopen the
+     * child to that worker. Returns whether the child was failed.
+     *
+     * @param  array{child_run_id: string, parent_run_id: string}  $candidate
+     */
+    public function failStrandedChild(DatabaseDurableRunStore $store, array $candidate, int $graceSeconds): bool
+    {
+        $childRunId = $candidate['child_run_id'];
+
+        // A finished run can have been pruned before its outcome reached the child, so this
+        // does not say that the child never ran.
+        $exception = new UnrecoverableChildIntentException("The worker starting durable child swarm run [{$childRunId}] did not report back, and no run exists for it.");
+
+        $child = $this->connection->transaction(function () use ($store, $childRunId, $graceSeconds, $exception): ?array {
+            $child = $store->lockStrandedChildRun($childRunId, $graceSeconds);
+
+            if ($child === null || $store->find($childRunId) !== null) {
+                return null;
+            }
+
+            return $store->updateChildRun($childRunId, 'failed', null, $this->failurePayload($exception), ['pending', 'running']) ? $child : null;
+        }, 3);
+
+        if ($child === null) {
+            return false;
+        }
+
+        $this->safeLog($this->logger, 'error', 'laravel-swarm: failed a durable child swarm whose worker claimed it and left no run. Dispatch the work again under a new run id if it is still needed.', [
+            'parent_run_id' => $child['parent_run_id'],
+            'child_run_id' => $childRunId,
+            'child_swarm_class' => $child['child_swarm_class'],
         ]);
 
         $parent = $store->find((string) $child['parent_run_id']);
@@ -459,6 +511,20 @@ class DurableChildSwarmCoordinator
             ]);
         }
 
+        // Recovery failed the child while this worker was starting it: its claim stays, so
+        // that a repeated dispatch cannot undo a failure the parent may have been told.
+        if (! $failed && $this->durableRuns instanceof DatabaseDurableRunStore) {
+            $store = $this->durableRuns;
+
+            $this->connection->transaction(function () use ($store, $childRunId, $dispatchedAt, $child): void {
+                if ($store->lockChildRunStatus($childRunId) !== 'failed') {
+                    $this->releaseClaim($childRunId, $dispatchedAt, $child);
+                }
+            });
+
+            return;
+        }
+
         $this->releaseClaim($childRunId, $dispatchedAt, $child);
 
         if (! $failed) {
@@ -475,9 +541,9 @@ class DurableChildSwarmCoordinator
     /**
      * Hand this worker's dispatch claim back.
      *
-     * A claim held by a worker that dispatched nothing keeps the child out of every
-     * recovery sweep. Claims are not reclaimed by age, so a failed release needs an
-     * actionable operator signal rather than a false promise of automatic recovery.
+     * A claim that cannot be handed back keeps the child from being dispatched again under
+     * its run id, and no sweep clears it, so a failed release needs an actionable operator
+     * signal.
      *
      * @param  array<string, mixed>  $child
      */
@@ -509,7 +575,14 @@ class DurableChildSwarmCoordinator
             return;
         }
 
-        $this->durableRuns->updateChildRun($childRunId, $status, $output, $failure);
+        // The first outcome recorded stands: recovery may have failed the child since the
+        // read above.
+        $from = $this->durableRuns instanceof DatabaseDurableRunStore ? ['pending', 'running'] : [];
+
+        if (! $this->durableRuns->updateChildRun($childRunId, $status, $output, $failure, $from) && $from !== []) {
+            return;
+        }
+
         $parent = $this->durableRuns->find((string) $child['parent_run_id']);
 
         if ($parent !== null) {

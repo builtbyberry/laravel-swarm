@@ -418,7 +418,7 @@ for what a reader of the table sees, and when.
 
 | Key | Type | Default | Env Var | Description |
 |-----|------|---------|---------|-------------|
-| `swarm.durable.recovery.grace_seconds` | int | `300` | `SWARM_DURABLE_RECOVERY_GRACE_SECONDS` | How many seconds a durable run must be stalled before `swarm:recover` considers it eligible for recovery. Prevents re-dispatching runs that are still actively processing. |
+| `swarm.durable.recovery.grace_seconds` | int | `300` | `SWARM_DURABLE_RECOVERY_GRACE_SECONDS` | How many seconds a durable run must be stalled before `swarm:recover` considers it eligible for recovery. Prevents re-dispatching runs that are still actively processing. Also how long a worker that claimed a child swarm has to create its run before `swarm:recover` fails the child. |
 
 ### Durable Relay
 

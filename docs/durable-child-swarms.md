@@ -134,8 +134,8 @@ history. They are not copied wholesale into the parent runtime context.
 ### A worker that dies before starting the child
 
 The child's intent and the parent's wait commit together, and the child is started
-right after. If the worker dies in between, `swarm:recover` starts the child on its
-next sweep. What it starts the child with depends on what was kept when the child was
+right after. If the worker dies before it has claimed the child, `swarm:recover` starts
+the child on its next sweep. What it starts the child with depends on what was kept when the child was
 dispatched:
 
 | When the child was dispatched | What recovery does |
@@ -168,31 +168,34 @@ recovered child.
 
 ### Uncatchable death before child start
 
-A child dispatch claim is handed back after ordinary exceptions, validation
-failures, and PHP-level timeouts. It is not reclaimed by age. If a worker is
-killed uncatchably after claiming the child but before its durable run commits,
-the parent can therefore remain waiting on a `pending` child that has a claim but
-no corresponding run.
+A worker claims a child before starting it, and hands the claim back after ordinary
+exceptions, validation failures, and PHP-level timeouts. A worker killed uncatchably
+(SIGKILL, out of memory) after claiming the child and before its durable run commits
+leaves a `pending` child that is claimed and has no run.
 
-Use this manual runbook:
+With the bundled database store, `swarm:recover` fails such a child once its claim is
+older than `swarm.durable.recovery.grace_seconds`, and continues the parent. It never
+starts the child: the worker could be slow rather than dead, and the child would run
+twice. The failure is recorded and announced as described above, with
+`UnrecoverableChildIntentException` as its class.
 
-1. Inspect the parent with
-   `php artisan swarm:inspect <parent-run-id> --json`. In its `children` array,
-   identify a `pending` child with a claim timestamp and copy its child run id.
-2. Run `php artisan swarm:inspect <child-run-id> --json` and confirm it reports
-   that the durable run was not found. A live child run means the claim is valid
-   and must not be replaced.
-3. Cancel the waiting parent with
-   `php artisan swarm:cancel <parent-run-id>`.
-4. Start a replacement through your application's normal dispatch code using
-   the original operational input. There is no generic Artisan redispatch
-   command.
+To run the work, dispatch it again from your application **under a new run id**. The
+failed child keeps its claim, so a dispatch that repeats its run id does not start it.
 
-`swarm:recover` cannot clear or retry this stamped claim. If the application did
-not retain the original operational input, it cannot safely create a replacement;
-leave the parent cancelled and investigate from application-owned records.
-The input kept for recovery does not change this: recovery starts only children that
-no worker has claimed.
+A child is started or failed, never both. If the worker was only slow and recovery has
+failed the child, the worker's start is refused and leaves no run. Keep the grace period
+longer than starting a child takes, including resolving the swarm from the container and
+its input guardrails; with a grace period of 0, a sweep can fail a child whose worker is
+just starting it.
+
+In one other case a child has a claim and no run: its run finished, the worker died
+before recording the outcome on the child, and `swarm:prune` has deleted the run since.
+That child is failed too, although its work was done.
+
+A custom `DurableRunStore` that does not extend the bundled one does not get this
+recovery. There, cancel the waiting parent with
+`php artisan swarm:cancel <parent-run-id>` and dispatch a replacement from your
+application.
 
 ## Inspecting Parent And Child Runs
 

@@ -12,6 +12,8 @@ Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps 
 
 - **Dispatching a child swarm again under the run ID of a completed child no longer leaves its parent waiting forever (#713).** The repeated dispatch reset the child to pending while keeping its claim, so nothing started it and nothing delivered its outcome. A completed child is now left as it is, and the next `swarm:recover` delivers its outcome. A child that another worker has claimed is also left as it is, instead of having its class and input replaced. An unclaimed child that has not completed is still replaced by the repeated dispatch. Custom `DurableRunStore` implementations should do the same in `createChildRun()`.
 
+- **A parent no longer waits forever on a child whose worker was killed while starting it.** A worker killed uncatchably (SIGKILL, out of memory) after claiming a child swarm and before creating its run left the child claimed, and no sweep touched it. `swarm:recover` now fails such a child with `UnrecoverableChildIntentException` once the claim is older than `swarm.durable.recovery.grace_seconds`, and continues the parent. It does not start the child, which could run the work twice: dispatch it again under a new run ID if it is still needed. Children already stranded before upgrading are failed by the first sweep. Applies to the bundled database store and its subclasses.
+
 ### Added
 
 - **`swarm.durable.child_swarms.retain_input` (`SWARM_DURABLE_RETAIN_CHILD_INPUT`, default `true`) (#455).** Controls whether a child swarm's input is kept for recovery, separately from `swarm.capture.inputs`. Turn it off to store no copy; see [Upgrading to v0.30.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-v0300).

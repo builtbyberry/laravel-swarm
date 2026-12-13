@@ -33,6 +33,12 @@ child with `UnrecoverableChildIntentException` after
 text `[redacted]`. See
 [Durable child swarms](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-child-swarms.md#a-worker-that-dies-before-starting-the-child).
 
+**Children whose worker was killed while starting them.** `swarm:recover` now also fails a
+child that a worker claimed more than `swarm.durable.recovery.grace_seconds` ago and that
+has no run, and continues its parent. Before, the parent waited forever. The first sweep
+after upgrading does this for children already in that state. If you run with a grace
+period of 0, raise it above the time your application needs to start a child.
+
 **Custom stores.** The `DurableRunStore` contract is unchanged. A subclass of the
 bundled database store that overrides `createChildRun()` should call the parent.
 A subclass that overrides `undispatchedChildRuns()`, `childRuns()` or
@@ -2662,6 +2668,9 @@ short-circuits before any stream is read), and anything already passing explicit
 flags.
 
 ### Known limitation: a child stranded by an uncatchable worker death
+
+*Fixed in v0.30.0 for the bundled database store: `swarm:recover` fails such a child and
+continues its parent. The text below describes earlier versions.*
 
 Dispatching a child stamps a claim on its intent row so exactly one worker
 dispatches it. Every exit that does not leave a run dispatched hands that claim
