@@ -147,7 +147,7 @@ interface DurableRunStore
     public function markCompleted(string $runId, string $executionToken): void;
 
     /**
-     * @param  array{message?: string, class: class-string<\Throwable>, timed_out?: bool}|null  $failure  `message` is omitted when the capture policy Skips failures.
+     * @param  array{message?: string, class: class-string<\Throwable>, timed_out?: bool, child_run_id?: string, child_swarm_class?: string}|null  $failure  `message` is omitted when the capture policy Skips failures.
      */
     public function markFailed(string $runId, string $executionToken, ?array $failure = null): void;
 

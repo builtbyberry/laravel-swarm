@@ -397,6 +397,16 @@ See [A worker that dies before starting the child](durable-child-swarms.md#a-wor
 
 ---
 
+### `RequiredChildSwarmFailedException`
+
+**Full class:** `BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException`
+
+**When used:** a child swarm the parent marked as required failed or was cancelled. You cannot catch it: the durable worker records it as the parent's failure and dispatches `SwarmFailed`. The failure record holds `child_run_id` and `child_swarm_class` next to `class`, also when `swarm.capture.failures` is off. With that setting on, the exception on the event also has `$childRunId`, `$childSwarmClass` and `$childStatus` (`failed` or `cancelled`). Look at the child's own run for the cause.
+
+See [Requiring a child swarm](durable-child-swarms.md#requiring-a-child-swarm).
+
+---
+
 ### `SwarmException` (base class)
 
 **Full class:** `BuiltByBerry\LaravelSwarm\Exceptions\SwarmException`

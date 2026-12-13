@@ -9,6 +9,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
+use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Runners\DurableHierarchicalStepResult;
 use BuiltByBerry\LaravelSwarm\Runners\NativeOutcomeValidator;
@@ -124,6 +125,11 @@ class DurableStepAdvancer
         $attemptStartedAt = Carbon::now('UTC');
         $token = $this->durableRuns->acquireLease($runId, $expectedStepIndex, $stepLeaseSeconds);
 
+        // A required child has failed while the run still waits on something else.
+        if ($token === null && $this->durableRuns instanceof DatabaseDurableRunStore) {
+            $token = $this->durableRuns->acquireLeaseForFailedRequiredChild($runId, $expectedStepIndex, $stepLeaseSeconds);
+        }
+
         if ($token === null) {
             // A job pushed directly on commit for a retry this worker's clock does not
             // yet see as due is pushed again for when it falls due (#677), instead of
@@ -144,6 +150,12 @@ class DurableStepAdvancer
         $run = $this->runs->requireRun($runId);
         $context = $this->runs->loadContext($runId);
         $stepLeaseSeconds = $this->runs->validateStepTimeoutSeconds((int) $run['step_timeout_seconds']);
+
+        // Before the deadline: a child recovery had to fail is often told after it, and the
+        // failure is to name that child. A requested cancellation still comes first.
+        if (($run['cancel_requested_at'] ?? null) === null && $this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds)) {
+            return;
+        }
 
         if ($this->runs->hasTimedOut($run)) {
             try {
@@ -237,6 +249,11 @@ class DurableStepAdvancer
             return;
         }
 
+        // A required child may have failed while this step ran: the step is not the last word.
+        if ($this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds)) {
+            return;
+        }
+
         if (($run['pause_requested_at'] ?? null) !== null) {
             try {
                 $this->terminal->pauseRun($run, $token, $context);
@@ -280,6 +297,31 @@ class DurableStepAdvancer
         } catch (LostDurableLeaseException|LostSwarmLeaseException) {
             return;
         }
+    }
+
+    /**
+     * Fail the run if a required child of it failed or was cancelled. It is never retried:
+     * the child has ended, and no agent of this run failed. Returns whether the job is done.
+     *
+     * @param  array<string, mixed>  $run
+     */
+    protected function failForRequiredChild(array $run, string $token, RunContext $context, int $stepLeaseSeconds): bool
+    {
+        $child = $this->durableRuns instanceof DatabaseDurableRunStore
+            ? $this->durableRuns->failedRequiredChild((string) $run['run_id'])
+            : null;
+
+        if ($child === null) {
+            return false;
+        }
+
+        try {
+            $this->terminal->failRun($run, $token, new RequiredChildSwarmFailedException($child['child_run_id'], $child['child_swarm_class'], $child['status']), $context, $stepLeaseSeconds);
+        } catch (LostDurableLeaseException|LostSwarmLeaseException) {
+            // Another worker holds the run, or recovery will queue its step again.
+        }
+
+        return true;
     }
 
     /**

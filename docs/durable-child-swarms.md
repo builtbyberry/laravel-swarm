@@ -113,6 +113,63 @@ The declared child intent is committed with the step checkpoint, so the parent
 can recover a committed intent without replaying the provider call that created
 it. Child dispatch runs after commit.
 
+## Requiring A Child Swarm
+
+By default a parent continues when its child fails or is cancelled, and its next agent
+is **not** told: nothing about the failure is added to the agent's prompt. Mark the
+child as required when the parent's remaining work makes no sense without it:
+
+```php
+return [
+    [
+        'swarm' => ReviewSwarm::class,
+        'task' => ['document_id' => $documentId],
+        'required' => true,
+    ],
+];
+```
+
+or, when you dispatch it yourself:
+
+```php
+app(DurableSwarmManager::class)->dispatchChildSwarm(
+    parentRunId: $parentRunId,
+    childSwarmClass: ReviewSwarm::class,
+    task: ['document_id' => $documentId],
+    required: true,
+);
+```
+
+If a required child fails or is cancelled, for any reason, the parent fails with
+`RequiredChildSwarmFailedException` and runs no later step. Its failure record holds
+`child_run_id` and `child_swarm_class`, also when `swarm.capture.failures` is off. The
+failure is recorded and announced (`SwarmFailed`) like any other, and is never retried.
+A required child that completes changes nothing.
+
+| The parent, when its required child ends badly | What happens |
+|---|---|
+| Waits on this child, alone or with other waits | Fails without waiting for the others. |
+| Waits at a parallel join | Fails, and its unfinished branches are cancelled. |
+| Is paused | Stays paused, and fails when it is resumed. |
+| Waits to retry a step | Fails when the retry is due, before an agent runs. |
+| Is running a step | That step may finish. Nothing after it runs. |
+| Is past its deadline | Fails naming the child, not as timed out. |
+| Has been asked to cancel | Is cancelled. |
+| Is itself a required child | Its own parent fails too. |
+
+The parent's other children keep running when it fails. Cancel them yourself if they are
+no longer needed.
+
+A child dispatched more than once under one run ID is required if any of those dispatches
+said so. Sending the signal `child:<child-run-id>` to the parent by hand closes the wait
+before the child ends: the parent then continues whatever becomes of the child. Use it
+only to override the requirement on purpose.
+
+A required child is refused with a `SwarmException`, before anything is written for it,
+when the durable store is not the bundled database store (or a subclass of it), and when
+the parent is a queued hierarchical run. Declared in `durableChildSwarms()`, that refusal
+fails the step that declares it.
+
 ## What Happens At Runtime
 
 Dispatching a child checkpoints the parent into a durable child wait. The child
@@ -137,7 +194,7 @@ child's run until its parent has been told or has ended.
 
 The parent's deadline (`swarm.timeout` or `#[Timeout]`) counts from its start, time spent
 waiting on a child included. A parent told after its deadline fails as timed out at its
-next step instead of running it, so set the timeout above the longest child plus, if a
+next step instead of running it (or names the child, if a [required](#requiring-a-child-swarm) one failed), so set the timeout above the longest child plus, if a
 parent should survive a lost worker, the grace period and one recovery interval.
 
 Child output and failure details stay on the child lineage row and child run
@@ -235,8 +292,9 @@ run has already ended keeps its own outcome. Cancelling a child that is not runn
 and the parent continues. Child failures are recorded on the child run and
 lineage row; the parent observes the terminal child state through reconciliation.
 
-Use application code or a later agent step to decide how the parent should
-interpret failed child work.
+A parent continues after a failed child unless that child was
+[required](#requiring-a-child-swarm). Use application code or a later agent step to
+decide how it should interpret failed child work: the agent is not told by itself.
 
 ## Capture And Privacy
 

@@ -9,6 +9,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableNativeStepResults;
+use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmResponse;
@@ -41,7 +42,7 @@ class DurableRunRecorder
     {
         $this->connection->transaction(function () use ($runId, $token, $exception, $context, $stepLeaseSeconds): void {
             $this->durableRuns->markFailed($runId, $token, $this->capture->failureArray($exception, [
-                'timed_out' => str_contains(strtolower($exception->getMessage()), 'timeout'),
+                'timed_out' => $this->isTimeout($exception),
             ], $context));
             // A wait closer may have committed since this context was loaded; merged in
             // under the run row markFailed() holds, so the terminal context keeps it (#652).
@@ -59,9 +60,16 @@ class DurableRunRecorder
             'execution_mode' => 'durable',
             'status' => 'failed',
             'exception_class' => $exception::class,
-            'timed_out' => str_contains(strtolower($exception->getMessage()), 'timeout'),
+            'timed_out' => $this->isTimeout($exception),
             'duration_ms' => $this->runs->durationMillisecondsFor($runId),
         ]);
+    }
+
+    protected function isTimeout(Throwable $exception): bool
+    {
+        // Its message carries a class name and a run id, either of which may say "timeout".
+        return ! $exception instanceof RequiredChildSwarmFailedException
+            && str_contains(strtolower($exception->getMessage()), 'timeout');
     }
 
     public function cancel(string $runId, string $token, RunContext $context, ?SwarmStep $step = null): void

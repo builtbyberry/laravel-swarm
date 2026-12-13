@@ -58,6 +58,9 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
     private const CHILD_INPUT_RETAINED = 'v1:retained:';
 
+    /** What a child's wait reads once that child failed or was cancelled. */
+    private const CHILD_ENDED_BADLY = ['child_failed', 'child_cancelled'];
+
     private const CHILD_LINEAGE_COLUMNS = [
         'parent_run_id', 'child_run_id', 'child_swarm_class', 'wait_name', 'status', 'failure',
         'dispatched_at', 'terminal_event_dispatched_at', 'created_at', 'updated_at',
@@ -371,6 +374,29 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
     public function acquireLease(string $runId, int $expectedStepIndex, int $stepTimeoutSeconds): ?string
     {
+        return $this->acquireLeaseFrom(['pending', 'running'], $runId, $expectedStepIndex, $stepTimeoutSeconds);
+    }
+
+    /**
+     * The lease a step job takes to fail a run whose required child failed while the run is
+     * still waiting on something else. `pending` is accepted too: the run's last open wait
+     * can close between acquireLease() refusing the waiting run and this update. No wait row
+     * is locked once the run row is: a wait closer holds its wait while it waits for the run.
+     *
+     * @internal
+     */
+    public function acquireLeaseForFailedRequiredChild(string $runId, int $expectedStepIndex, int $stepTimeoutSeconds): ?string
+    {
+        return $this->failedRequiredChild($runId) !== null
+            ? $this->acquireLeaseFrom(['waiting', 'pending'], $runId, $expectedStepIndex, $stepTimeoutSeconds)
+            : null;
+    }
+
+    /**
+     * @param  array<int, string>  $statuses
+     */
+    private function acquireLeaseFrom(array $statuses, string $runId, int $expectedStepIndex, int $stepTimeoutSeconds): ?string
+    {
         $token = RunContext::newRunId();
         $now = Carbon::now('UTC');
 
@@ -385,7 +411,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 $query->whereNull('next_retry_at')
                     ->orWhere('next_retry_at', '<=', $now);
             })
-            ->whereIn('status', ['pending', 'running'])
+            ->whereIn('status', $statuses)
             ->update([
                 'leased_until' => $now->copy()->addSeconds($stepTimeoutSeconds),
                 'lease_acquired_at' => $now,
@@ -2491,6 +2517,93 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         });
     }
 
+    /**
+     * The first required child of this run that failed or was cancelled, or null: its wait is
+     * closed with that outcome and still carries the mark it was opened with. Nothing is
+     * written for it when the wait closes, because moving a closed wait to another status
+     * deadlocks on MySQL with a closer of another wait of the run (see acceptSignal()). Read
+     * from the writer: a replica that lags would let the run take another step.
+     *
+     * @return array{child_run_id: string, child_swarm_class: string, status: 'failed'|'cancelled'}|null
+     *
+     * @internal
+     */
+    public function failedRequiredChild(string $runId, ?string $waitName = null): ?array
+    {
+        /** @var object|null $wait */
+        $wait = $this->waitTable()
+            ->useWritePdo()
+            ->where('run_id', $runId)
+            ->whereIn('status', self::CHILD_ENDED_BADLY)
+            ->where('metadata->required', true)
+            ->when($waitName !== null, fn (Builder $query) => $query->where('name', $waitName))
+            ->orderBy('id')
+            ->first(['status', 'outcome']);
+
+        if ($wait === null) {
+            return null;
+        }
+
+        $childRunId = (string) ($this->decodeJson($wait->outcome ?? null, [])['child_run_id'] ?? '');
+
+        return [
+            'child_run_id' => $childRunId,
+            'child_swarm_class' => (string) $this->childRunTable()->useWritePdo()->where('child_run_id', $childRunId)->value('child_swarm_class'),
+            'status' => $wait->status === 'child_cancelled' ? 'cancelled' : 'failed',
+        ];
+    }
+
+    /**
+     * Runs still waiting on something else after a required child failed, that no step job
+     * has failed: the job was lost, or its worker died. Counted from when the child's wait
+     * closed, since other waits keep changing the run's own timestamp. A run that is not
+     * waiting any more is found by recoverable() or dueRetries().
+     *
+     * @return array<int, array<string, mixed>>
+     *
+     * @internal
+     */
+    public function waitingOnFailedRequiredChild(?string $runId = null, ?string $swarmClass = null, int $limit = 50, int $graceSeconds = 300): array
+    {
+        $now = Carbon::now('UTC');
+        $threshold = $now->copy()->subSeconds($graceSeconds);
+        $runTable = (string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs');
+        $waitTable = (string) $this->config->get('swarm.tables.durable_waits', 'swarm_durable_waits');
+
+        return $this->hydrateSweepRecords($this->table()
+            ->where('status', 'waiting')
+            ->whereNull('finished_at')
+            ->where(fn (Builder $query) => $query->whereNull('leased_until')->orWhere('leased_until', '<', $now))
+            ->where(fn (Builder $query) => $query->whereNull('next_retry_at')->orWhere('next_retry_at', '<=', $now))
+            ->where(fn (Builder $query) => $query->whereNull('last_recovered_at')->orWhere('last_recovered_at', '<=', $threshold))
+            ->whereExists(fn (Builder $waits) => $waits
+                ->select($this->connection->raw('1'))
+                ->from($waitTable)
+                ->whereColumn($waitTable.'.run_id', $runTable.'.run_id')
+                ->whereIn($waitTable.'.status', self::CHILD_ENDED_BADLY)
+                ->where($waitTable.'.metadata->required', true)
+                ->where($waitTable.'.finished_at', '<=', $threshold))
+            ->when($runId !== null, fn (Builder $query) => $query->where('run_id', $runId))
+            ->when($swarmClass !== null, fn (Builder $query) => $query->where('swarm_class', $swarmClass))
+            ->orderBy('id')
+            ->limit($limit)
+            ->get());
+    }
+
+    /**
+     * markRecoveryDispatched() for a run that is still waiting: a sweep within the grace
+     * period does not queue its step again.
+     *
+     * @internal
+     */
+    public function markWaitingRecoveryDispatched(string $runId): void
+    {
+        $this->table()->where('run_id', $runId)->where('status', 'waiting')->update([
+            'recovery_count' => $this->connection->raw('recovery_count + 1'),
+            'last_recovered_at' => Carbon::now('UTC'),
+        ]);
+    }
+
     public function recoverableWaitTimeouts(?string $runId = null, ?string $swarmClass = null, int $limit = 50): array
     {
         $query = $this->table()
@@ -3843,7 +3956,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     }
 
     /**
-     * @param  array{message?: string, class: class-string<\Throwable>, timed_out?: bool}|null  $failure  `message` is omitted when the capture policy Skips failures.
+     * @param  array{message?: string, class: class-string<\Throwable>, timed_out?: bool, child_run_id?: string, child_swarm_class?: string}|null  $failure  `message` is omitted when the capture policy Skips failures.
      */
     protected function markTerminal(string $runId, string $executionToken, string $status, ?array $failure = null): void
     {

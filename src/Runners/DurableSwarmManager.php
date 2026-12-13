@@ -205,10 +205,11 @@ class DurableSwarmManager
 
     /**
      * @param  string|array<string, mixed>|RunContext  $task
+     * @param  bool  $required  Fail the parent if this child fails or is cancelled, instead of continuing it.
      */
-    public function dispatchChildSwarm(string $parentRunId, string $childSwarmClass, string|array|RunContext $task, ?string $dedupeKey = null): DurableChildRun
+    public function dispatchChildSwarm(string $parentRunId, string $childSwarmClass, string|array|RunContext $task, ?string $dedupeKey = null, bool $required = false): DurableChildRun
     {
-        return $this->children->dispatchChildSwarm($parentRunId, $childSwarmClass, $task, $dedupeKey);
+        return $this->children->dispatchChildSwarm($parentRunId, $childSwarmClass, $task, $dedupeKey, required: $required);
     }
 
     public function pause(string $runId): DurablePauseResult

@@ -1149,20 +1149,11 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
      * Build the persisted `error` payload. CaptureDecision::Skip omits the
      * `message` key entirely (keeping `class`); Full/Redact keep a `message`.
      *
-     * @return array{message?: string, class: class-string<Throwable>}
+     * @return array{message?: string, class: class-string<Throwable>, child_run_id?: string, child_swarm_class?: string}
      */
     protected function failurePayload(Throwable $exception): array
     {
-        $message = $this->capture->applyFailureMessage($exception);
-
-        if ($message === null) {
-            return ['class' => $exception::class];
-        }
-
-        return [
-            'message' => $message,
-            'class' => $exception::class,
-        ];
+        return $this->capture->failureArray($exception);
     }
 
     /**
