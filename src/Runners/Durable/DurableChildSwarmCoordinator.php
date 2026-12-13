@@ -513,9 +513,15 @@ class DurableChildSwarmCoordinator
 
         // Recovery failed the child while this worker was starting it: its claim stays, so
         // that a repeated dispatch cannot undo a failure the parent may have been told.
-        if (! $failed
-            && $this->durableRuns instanceof DatabaseDurableRunStore
-            && ($this->durableRuns->childRunLineageForChild($childRunId)['status'] ?? null) === 'failed') {
+        if (! $failed && $this->durableRuns instanceof DatabaseDurableRunStore) {
+            $store = $this->durableRuns;
+
+            $this->connection->transaction(function () use ($store, $childRunId, $dispatchedAt, $child): void {
+                if ($store->lockChildRunStatus($childRunId) !== 'failed') {
+                    $this->releaseClaim($childRunId, $dispatchedAt, $child);
+                }
+            });
+
             return;
         }
 

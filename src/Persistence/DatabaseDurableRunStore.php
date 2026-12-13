@@ -2936,6 +2936,19 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         return true;
     }
 
+    /**
+     * Lock a child and return its status, never from a read replica: a lagging one would
+     * still show a child recovery has failed as pending. Call it in a transaction.
+     *
+     * @internal
+     */
+    public function lockChildRunStatus(string $childRunId): ?string
+    {
+        $status = $this->childRunTable()->where('child_run_id', $childRunId)->lockForUpdate()->value('status');
+
+        return $status !== null ? (string) $status : null;
+    }
+
     public function releaseChildRunDispatch(string $childRunId, DateTimeInterface $dispatchedAt): bool
     {
         $released = $this->childRunTable()

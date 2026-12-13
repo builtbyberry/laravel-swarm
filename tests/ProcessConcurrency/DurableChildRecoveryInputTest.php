@@ -49,15 +49,20 @@ afterEach(function (): void {
  *
  * @return Closure(): array{started: int, failed: int}
  */
-function childRecoveryInputSweep(string $parentRunId, string $key, float $startAt): Closure
+function childRecoveryInputSweep(string $parentRunId, string $key, float $startAt, int $graceSeconds = 0, bool $repeatableRead = false): Closure
 {
-    return static function () use ($parentRunId, $key, $startAt): array {
+    return static function () use ($parentRunId, $key, $startAt, $graceSeconds, $repeatableRead): array {
+        // Before any other query, so that every transaction of the sweep runs at this level.
+        if ($repeatableRead && DB::connection()->getDriverName() === 'pgsql') {
+            DB::statement('set session characteristics as transaction isolation level repeatable read');
+        }
+
         config()->set('app.key', $key);
         config()->set('swarm.persistence.driver', 'database');
         config()->set('swarm.persistence.encrypt_at_rest', true);
         config()->set('swarm.capture.inputs', false);
         config()->set('swarm.capture.active_context', true);
-        config()->set('swarm.durable.recovery.grace_seconds', 0);
+        config()->set('swarm.durable.recovery.grace_seconds', $graceSeconds);
         config()->set('queue.connections.durable-test', ['driver' => 'null']);
         config()->set('swarm.durable.queue.connection', 'durable-test');
 
@@ -121,7 +126,9 @@ function childRecoveryInputRace(bool $retain): array
 {
     [$parentRunId, $childRunId] = childRecoveryInputStrand($retain);
     $startAt = microtime(true) + 3;
-    $sweeps = array_fill(0, 4, childRecoveryInputSweep($parentRunId, (string) config('app.key'), $startAt));
+    // Without its input the child is failed once idle for the grace period. With it, the child
+    // is started at once, and the grace period keeps the other sweeps off that claim.
+    $sweeps = array_fill(0, 4, childRecoveryInputSweep($parentRunId, (string) config('app.key'), $startAt, $retain ? 300 : 0));
     $results = app(ConcurrencyManager::class)->driver('process')->run($sweeps);
 
     return [$parentRunId, $childRunId, [
@@ -169,21 +176,20 @@ test('racing sweeps fail a child whose worker died holding its claim once', func
 });
 
 /**
- * The worker that claimed the child holds still for a while, either before it creates the
- * run or with the run written and not committed, and a sweep runs in the meantime.
+ * Dispatch a child in its own process and hold still for a while: after claiming it, or with
+ * its run written and not committed. Declared here, not in the test, so that the process does
+ * not need the test's class.
+ *
+ * @return Closure(): array{held: bool, failed: int}
  */
-test('a child is started by its worker or failed by a sweep, never both', function (bool $runWritten): void {
-    $parentRunId = FakeSequentialSwarm::make()->dispatchDurable('parent')->runId;
-    $childRunId = RunContext::newRunId();
-    $this->childRecoveryRunIds = [$childRunId, $parentRunId];
-    $key = (string) config('app.key');
-    $startAt = microtime(true) + 3;
-
-    $starter = static function () use ($parentRunId, $childRunId, $key, $startAt, $runWritten): array {
+function childRecoveryInputStarter(string $parentRunId, string $childRunId, string $key, float $startAt, bool $runWritten): Closure
+{
+    return static function () use ($parentRunId, $childRunId, $key, $startAt, $runWritten): array {
         config()->set('app.key', $key);
         config()->set('swarm.persistence.driver', 'database');
         config()->set('swarm.persistence.encrypt_at_rest', true);
         config()->set('swarm.capture.inputs', false);
+        config()->set('swarm.capture.active_context', true);
         config()->set('queue.connections.durable-test', ['driver' => 'null']);
         config()->set('swarm.durable.queue.connection', 'durable-test');
 
@@ -212,20 +218,22 @@ test('a child is started by its worker or failed by a sweep, never both', functi
 
         return ['held' => $held, 'failed' => 0];
     };
+}
 
-    $sweep = static function () use ($parentRunId, $key, $startAt): array {
-        // Before any other query, so that the sweep's transactions run at this level too.
-        if (DB::connection()->getDriverName() === 'pgsql') {
-            DB::statement('set session characteristics as transaction isolation level repeatable read');
-        }
+test('a child is started by its worker or failed by a sweep, never both', function (bool $runWritten): void {
+    $parentRunId = FakeSequentialSwarm::make()->dispatchDurable('parent')->runId;
+    $childRunId = RunContext::newRunId();
+    $this->childRecoveryRunIds = [$childRunId, $parentRunId];
+    $key = (string) config('app.key');
+    $startAt = microtime(true) + 3;
 
-        return ['held' => true, ...childRecoveryInputSweep($parentRunId, $key, $startAt + 1.5)()];
-    };
+    $starter = childRecoveryInputStarter($parentRunId, $childRunId, $key, $startAt, $runWritten);
+    $sweep = childRecoveryInputSweep($parentRunId, $key, $startAt + 1.5, repeatableRead: true);
 
     $results = app(ConcurrencyManager::class)->driver('process')->run([$starter, $sweep]);
     $store = app(DurableRunStore::class);
 
-    expect(array_column($results, 'held'))->toBe([true, true])
+    expect($results[0]['held'])->toBeTrue()
         ->and(array_sum(array_column($results, 'failed')))->toBe($runWritten ? 0 : 1)
         ->and($store->find($childRunId) !== null)->toBe($runWritten)
         ->and($store->childRunLineageForChild($childRunId)['status'])->toBe($runWritten ? 'pending' : 'failed')
