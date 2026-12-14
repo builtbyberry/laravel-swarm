@@ -89,14 +89,17 @@ test('a required child opened from outside as the last step ends is not missed (
     $runId = LastStepRequiredChildScenarios::runThroughLastStep('sequential', function () use ($childStatus, $runStatus, &$child): void {
         // One look is behind us (before this step); the next is the one after it.
         lastStepHook(1, function (string $runId) use ($childStatus, $runStatus, &$child): void {
+            // First: once the child has ended the run is no longer running, and a cancel
+            // would end it on the spot instead of asking its job to.
+            if ($runStatus === 'cancelled') {
+                app(DurableSwarmManager::class)->cancel($runId);
+                expect(InStepWaitRetryScenarios::run($runId)['status'])->toBe('running');
+            }
+
             $child = LastStepRequiredChildScenarios::openChild($runId);
 
             if ($childStatus !== 'running') {
                 LastStepRequiredChildScenarios::endChild($child, $childStatus);
-            }
-
-            if ($runStatus === 'cancelled') {
-                app(DurableSwarmManager::class)->cancel($runId);
             }
         });
     });
