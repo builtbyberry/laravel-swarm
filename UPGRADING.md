@@ -189,12 +189,12 @@ complete before an approval, open the wait in an earlier step. For a child, disp
 with `required: true` (#716): the run then waits for it.
 
 Only the bundled database store and its subclasses hold the run. Nothing changes with a
-custom or decorating `DurableRunStore`, or for a run whose `open_wait_count` is `NULL`,
-which the package no longer counts. There a checkpoint still queues the next step while an
+custom or decorating `DurableRunStore`: a checkpoint still queues the next step while an
 earlier wait is open, and a step that opens a wait while it runs is still repeated after
-it. There are two exceptions. A `NULL` run that finishes its last step while a required
-child opened before that step is still running waits for the child. And a run whose count
-becomes `NULL` after its running step opened a wait is held at its next step like any other.
+it. A run whose `open_wait_count` is `NULL`, which the package no longer counts, is held for
+a wait opened by `wait()` or `dispatchChildSwarm()` while its step runs. A wait opened
+before the step does not hold it by itself: the checkpoint still queues the next step,
+except after the last step, when the run waits for a required child.
 
 To find these runs after upgrading, list the unfinished runs that have an open wait with
 no timeout (adjust the table names to your configuration). One that is `pending` or

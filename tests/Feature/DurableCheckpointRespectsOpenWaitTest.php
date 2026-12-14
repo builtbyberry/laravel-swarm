@@ -39,13 +39,13 @@ test('a checkpoint with no counted open wait dispatches the next step as before 
     CheckpointOpenWaitScenarios::notHeld($case);
 })->with(['no wait', 'count drifted high', 'waits not counted']);
 
-test('a run whose waits are not counted does not go past a wait its step opened (#638)', function (string $opens): void {
-    CheckpointOpenWaitScenarios::uncountedRunStopsAtItsWait($opens);
-})->with(['wait', 'child']);
+test('a run that does not count its waits is held for one its step opened (#638)', function (string $topology, string $closer, bool $fromTheStart): void {
+    CheckpointOpenWaitScenarios::uncountedRunIsHeld($topology, $closer, $fromTheStart);
+})->with(array_keys(InStepWaitRetryScenarios::topologies()))->with(CheckpointOpenWaitScenarios::closers())->with(['not counted from the start' => true, 'stops counting while the step runs' => false]);
 
-test('a run that stops counting its waits while its step runs is held at its next step (#638)', function (string $topology, string $closer): void {
-    CheckpointOpenWaitScenarios::stopsCountingWhileItsStepRuns($topology, $closer);
-})->with(array_keys(InStepWaitRetryScenarios::topologies()))->with(CheckpointOpenWaitScenarios::closers());
+test('a wait of a run that does not count them closes before the checkpoint, and the step keeps its result (#638)', function (bool $afterTheStepIsRecorded, bool $anotherStaysOpen): void {
+    CheckpointOpenWaitScenarios::uncountedWaitClosesBeforeCheckpoint($afterTheStepIsRecorded, $anotherStaysOpen);
+})->with(['while the step runs' => false, 'after the step is recorded' => true])->with(['no other wait' => false, 'another wait open' => true]);
 
 test('only a run that its store can hold keeps the history lease when a wait is published (#638)', function (): void {
     $runId = InStepWaitRetrySequentialSwarm::make()->dispatchDurable('publish-lease-638')->runId;

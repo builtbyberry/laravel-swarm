@@ -170,8 +170,7 @@ is still running is different: the step's result is dropped, with or without a w
 the step runs again after the run is resumed. The time a run is held counts against its
 deadline (`swarm.timeout`, 300 seconds by default, or `#[Timeout]`).
 
-Holding a run needs the bundled database store. With another store, for a run whose
-`open_wait_count` is already `NULL` when the step opens the wait, or for a queued
+Holding a run needs the bundled database store. With another store, or for a queued
 `multi_worker` hierarchical run, a step that opens a wait while it runs can lose its
 result and be repeated after the wait.
 

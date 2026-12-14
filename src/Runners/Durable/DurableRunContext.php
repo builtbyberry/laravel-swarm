@@ -144,17 +144,16 @@ class DurableRunContext
      * may be running, and its own history writes need the lease it holds (#638).
      *
      * Null releases the history lease, as before, where keeping it would do harm. A
-     * queued-hierarchical run's lease is its coordination lease. A run whose checkpoint
-     * cannot hold it (another store, or a run that does not count its waits) would go past
-     * the open wait once its checkpoint commits; it repeats the step after the wait instead.
+     * queued-hierarchical run's lease is its coordination lease. Another store cannot hold
+     * the run at its checkpoint, so the run would go past the open wait once that commits;
+     * it repeats the step after the wait instead.
      *
      * @param  array<string, mixed>  $run
      */
     public function waitPublishLease(array $run): ?int
     {
         $keeps = ! $this->isQueueHierarchicalParallel($run)
-            && $this->durableRuns instanceof DatabaseDurableRunStore
-            && $this->durableRuns->countsOpenWaits((string) $run['run_id']);
+            && $this->durableRuns instanceof DatabaseDurableRunStore;
 
         return $keeps ? DatabaseRunHistoryStore::KEEP_STEP_LEASE : null;
     }

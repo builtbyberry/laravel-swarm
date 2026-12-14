@@ -546,20 +546,6 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     }
 
     /**
-     * Whether the run counts its open waits, so holdNextStepForOpenWait() can hold it (#638).
-     *
-     * @internal
-     */
-    public function countsOpenWaits(string $runId): bool
-    {
-        return $this->table()
-            ->useWritePdo()
-            ->where('run_id', $runId)
-            ->whereNotNull('open_wait_count')
-            ->exists();
-    }
-
-    /**
      * Whether the run is waiting and does not count its waits (#638). The caller holds the
      * run row.
      *
@@ -576,8 +562,8 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     }
 
     /**
-     * holdNextStepForOpenWait() for a run that stopped counting its waits while its step ran
-     * (#638). Decided by the wait rows alone, as the close that releases it is.
+     * holdNextStepForOpenWait() for a run that does not count its waits (#638). Decided by
+     * the wait rows alone, as the close that releases it is.
      *
      * @internal
      */

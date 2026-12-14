@@ -190,7 +190,7 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $result, $step, $withTransaction, $durableStreaming): void {
             // The run row first, then context and history (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
-            $stoppedCounting = $this->stoppedCountingOpenWait($runId);
+            $waitsUncounted = $this->waitsUncounted($runId);
             // A wait may have closed since the step wrote its context (#638).
             $this->runs->mergeCloserOutcomes($context);
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
@@ -230,7 +230,7 @@ class DurableRunRecorder
             // would prematurely seal a concurrent sibling's in-flight window.
             $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
             if ($withTransaction !== null) {
-                ($withTransaction)($stoppedCounting);
+                ($withTransaction)($waitsUncounted);
             }
         }, attempts: 3);
         $this->audit->emit('durable.checkpointed_hierarchical', [
@@ -249,7 +249,7 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $durableStreaming, $withTransaction): void {
             // The run row before the history row (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
-            $stoppedCounting = $this->stoppedCountingOpenWait($runId);
+            $waitsUncounted = $this->waitsUncounted($runId);
             // A wait may have closed since the step wrote its context (#638).
             $this->runs->mergeCloserOutcomes($context);
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
@@ -263,7 +263,7 @@ class DurableRunRecorder
             // not re-hydrate the run just to read one bool. No-op unless it pinned on.
             $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
             if ($withTransaction !== null) {
-                ($withTransaction)($stoppedCounting);
+                ($withTransaction)($waitsUncounted);
             }
         }, attempts: 3);
         $this->audit->emit('durable.checkpointed', [
@@ -298,7 +298,7 @@ class DurableRunRecorder
     }
 
     /**
-     * holdForOpenWait() for a run that stopped counting its waits while its step ran (#638).
+     * holdForOpenWait() for a run that does not count its waits (#638).
      */
     public function holdUncountedRun(string $runId, RunContext $context): bool
     {
@@ -343,12 +343,12 @@ class DurableRunRecorder
     }
 
     /**
-     * Whether the step being checkpointed opened a wait that is still open, on a run that has
-     * since stopped counting its waits: holdForOpenWait() would not hold it (#638). Read
-     * before the checkpoint writes the run and its history. A wait opened before the step, or
-     * through the store alone, is not published as waiting, and such a run is not held.
+     * Whether the run was published as waiting while its step ran, and does not count its
+     * waits, so that holdForOpenWait() would not hold it (#638). Read before the checkpoint
+     * writes the run and its history. A wait opened before the step, or through the store
+     * alone, publishes nothing, and does not hold such a run.
      */
-    private function stoppedCountingOpenWait(string $runId): bool
+    private function waitsUncounted(string $runId): bool
     {
         return $this->durableRuns instanceof DatabaseDurableRunStore
             && $this->durableRuns->waitsUncounted($runId)

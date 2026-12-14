@@ -107,7 +107,7 @@ class DurableStepCheckpointCoordinator
         // join still sees every branch row, so the parent waits for all of them.
         $cap = $isBranchWait ? $this->admission->capForFanOut() : null;
 
-        $withTransaction = function (bool $stoppedCounting = false) use ($run, $runId, $nextStepIndex, $hierarchicalResult, $context, $nativeSettingsAttempt, $cap, $swarm, $enterDurableBoundary, &$stepEntries, &$branchEntries, &$boundaryEffects, &$enteredBoundary): void {
+        $withTransaction = function (bool $waitsUncounted = false) use ($run, $runId, $nextStepIndex, $hierarchicalResult, $context, $nativeSettingsAttempt, $cap, $swarm, $enterDurableBoundary, &$stepEntries, &$branchEntries, &$boundaryEffects, &$enteredBoundary): void {
             // Reset in case the surrounding transaction is retried.
             $stepEntries = [];
             $branchEntries = [];
@@ -157,7 +157,7 @@ class DurableStepCheckpointCoordinator
 
             // Every exit from an entered boundary dispatches its own continuation, and the
             // last close of a wait the step opened dispatches the next step.
-            if ($enteredBoundary || (! $mustFail && ($stoppedCounting
+            if ($enteredBoundary || (! $mustFail && ($waitsUncounted
                 ? $this->recorder->holdUncountedRun($runId, $context)
                 : $this->recorder->holdForOpenWait($runId, $context)))) {
                 return;

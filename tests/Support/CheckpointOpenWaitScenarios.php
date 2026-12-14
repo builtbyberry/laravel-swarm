@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace BuiltByBerry\LaravelSwarm\Tests\Support;
 
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
+use BuiltByBerry\LaravelSwarm\Events\SwarmStepCompleted;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableBranch;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableChildSwarmCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
@@ -19,8 +20,8 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeStaticHierarchicalParallelInLoopSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetrySequentialSwarm;
 use Closure;
-use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Str;
 
 /**
@@ -237,50 +238,26 @@ final class CheckpointOpenWaitScenarios
     }
 
     /**
-     * A run whose waits are not counted when its step opens one does not go past it: the run
-     * repeats the step once the wait closes and the step's lease has expired, as before.
+     * A run that does not count its waits is held for one its step opened, like any other,
+     * and the step runs once: whether the count was already gone when the step opened the
+     * wait, or went while it ran.
      */
-    public static function uncountedRunStopsAtItsWait(string $opens): void
-    {
-        config()->set('swarm.timeout', 86400);
-        $runId = self::sequentialAfterCheckpoint(static function (string $runId) use ($opens): void {
-            DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['open_wait_count' => null]);
-            $opens === 'child' ? self::openChild($runId, 'uncounted-child-'.$runId) : self::openWait($runId);
-        });
-
-        expect(InStepWaitRetryScenarios::run($runId)['status'])->toBe('waiting')
-            ->and((int) InStepWaitRetryScenarios::run($runId)['next_step_index'])->toBe(1)
-            ->and(InStepWaitRetryScenarios::stepEntries($runId, 2))->toBe(0)
-            ->and(self::$calls[FakeEditor::class] ?? 0)->toBe(0);
-
-        self::close($opens === 'child' ? 'child' : 'signal', $runId, 'uncounted-child-'.$runId);
-        Carbon::setTestNow(Carbon::now()->addHours(2));
-        InStepWaitRetryScenarios::finish($runId, 1);
-        Carbon::setTestNow();
-
-        expect(InStepWaitRetryScenarios::run($runId)['status'])->toBe('completed')
-            ->and(self::$calls[FakeWriter::class])->toBe(2, 'the step is repeated')
-            ->and(self::$calls[FakeEditor::class])->toBe(1, 'next agent calls');
-    }
-
-    /**
-     * A run that stops counting its waits after its step opened one is held at its next step
-     * like any other, and the step runs once. An application closing another wait with a
-     * status of its own stops the count (UPGRADING).
-     */
-    public static function stopsCountingWhileItsStepRuns(string $topology, string $closer): void
+    public static function uncountedRunIsHeld(string $topology, string $closer, bool $fromTheStart): void
     {
         [$dispatch, $step, $stepAgent, $nextAgent] = InStepWaitRetryScenarios::topologies()[$topology];
         $childRunId = (string) Str::ulid();
-        self::fakeAgents($stepAgent, static function (string $runId) use ($closer, $childRunId): void {
+        self::fakeAgents($stepAgent, static function (string $runId) use ($closer, $childRunId, $fromTheStart): void {
+            if ($fromTheStart) {
+                self::stopCounting($runId);
+            }
             match ($closer) {
                 'signal' => self::openWait($runId),
                 'timeout' => self::openWait($runId, timeoutSeconds: 3600),
                 default => self::openChild($runId, $childRunId),
             };
-            self::openWait($runId, 'other');
-            app(DurableRunStore::class)->releaseWaitWithOutcome($runId, 'other', 'done_by_hand', []);
-            expect(InStepWaitRetryScenarios::run($runId)['open_wait_count'])->toBeNull();
+            if (! $fromTheStart) {
+                self::stopCounting($runId);
+            }
         });
         $runId = $dispatch();
         InStepWaitRetryScenarios::advanceTo($runId, $step);
@@ -289,6 +266,49 @@ final class CheckpointOpenWaitScenarios
 
         self::close($closer, $runId, $childRunId);
         self::expectDispatchedOnceThenCompletes($runId, $step + 1, $stepAgent, $nextAgent);
+    }
+
+    /**
+     * A wait of such a run closes before the step's checkpoint: the step keeps its result.
+     */
+    public static function uncountedWaitClosesBeforeCheckpoint(bool $afterTheStepIsRecorded, bool $anotherStaysOpen): void
+    {
+        if ($afterTheStepIsRecorded) {
+            Event::listen(SwarmStepCompleted::class, static function (SwarmStepCompleted $event): void {
+                if ($event->agentClass === FakeWriter::class) {
+                    self::signal($event->runId, self::WAIT);
+                }
+            });
+        }
+
+        $runId = self::sequentialAfterCheckpoint(static function (string $runId) use ($afterTheStepIsRecorded, $anotherStaysOpen): void {
+            self::openWait($runId);
+            if ($anotherStaysOpen) {
+                self::openWait($runId, 'second');
+            }
+            self::stopCounting($runId);
+            if (! $afterTheStepIsRecorded) {
+                self::signal($runId, self::WAIT);
+            }
+        });
+
+        if ($anotherStaysOpen) {
+            self::expectHeld($runId, 2);
+            self::signal($runId, 'second');
+        }
+
+        self::expectDispatchedOnceThenCompletes($runId, 2);
+    }
+
+    /**
+     * An application closing a wait with a status of its own stops the count (UPGRADING).
+     */
+    private static function stopCounting(string $runId): void
+    {
+        self::openWait($runId, 'closed by hand');
+        app(DurableRunStore::class)->releaseWaitWithOutcome($runId, 'closed by hand', 'done_by_hand', []);
+
+        expect(InStepWaitRetryScenarios::run($runId)['open_wait_count'])->toBeNull();
     }
 
     /**
