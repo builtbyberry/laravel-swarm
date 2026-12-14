@@ -278,8 +278,8 @@ class DurableRunRecorder
     /**
      * Keep a run that has just checkpointed waiting while one of its waits is open, and
      * publish that to its history. Returns whether the run is held; a held run's next step
-     * is dispatched by the close of its last open wait, not by this checkpoint (#658),
-     * unless a required child has already failed (#638).
+     * is dispatched by the close of its last open wait, not by this checkpoint (#658). Not
+     * called once a required child has failed (#638).
      *
      * Called inside the checkpoint transaction, after the cursor is written. A run on any
      * store but the bundled one is never held.

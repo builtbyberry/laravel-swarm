@@ -515,9 +515,9 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     /**
      * Leave the run waiting, with the cursor its checkpoint just wrote, when one of its
      * waits is still open (#658). Returns whether it did. The caller holds the run row
-     * (lockOwnedRun()) and then dispatches nothing, unless a required child has already
-     * failed (#638): the close of the last open wait releases the run and dispatches its
-     * next step.
+     * (lockOwnedRun()) and then dispatches nothing: the close of the last open wait
+     * releases the run and dispatches its next step. Not called once a required child has
+     * failed (#638).
      *
      * The count is read from the locked row, where createWait() and every closer move it.
      * It is trusted only as far as the wait rows confirm it, as in scheduleRetry(): a

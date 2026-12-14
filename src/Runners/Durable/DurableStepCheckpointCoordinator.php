@@ -93,9 +93,9 @@ class DurableStepCheckpointCoordinator
         // native messages, then enters the durable boundary if one applies, then writes
         // the branch outbox entries (or holds) of a fan-out; with no fan-out and no
         // boundary entered, it writes the step outbox entry, or leaves the run waiting
-        // when a wait is still open (#658); with a required child that has already failed it
-        // enters no boundary and always writes the step entry (#638). Those writes roll back with a failed
-        // persistence attempt.
+        // when a wait is still open (#658). With a required child that has already failed it
+        // enters no boundary and does not hold the run (#638). Those writes roll back with
+        // a failed persistence attempt.
         $stepEntries = [];
         $branchEntries = [];
         $boundaryEffects = [];
@@ -123,9 +123,10 @@ class DurableStepCheckpointCoordinator
                 $boundaryEffects[] = $effect;
             };
             // A required child that failed while the step ran has already been told to the run,
-            // so nothing else would fail it: that is the job this checkpoint dispatches (#638).
-            // The run enters no boundary and starts no further child on the way. A child
-            // failing from here on waits for the run row, then dispatches that job itself.
+            // so nothing else would fail it: the step this checkpoint dispatches does, or the
+            // join of the branches it dispatches (#638). The run enters no boundary and starts
+            // no further child on the way. A child failing from here on waits for the run row,
+            // then dispatches that job itself.
             $mustFail = $this->recorder->failedRequiredChild($runId) !== null;
             $enteredBoundary = ! $mustFail && $enterDurableBoundary($run, $swarm, $context, $nextStepIndex, $deferEffects) === true;
 

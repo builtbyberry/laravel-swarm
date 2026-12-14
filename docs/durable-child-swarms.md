@@ -166,8 +166,9 @@ parent, with the result it already had: no agent runs again. A top-level paralle
 waits the same way. While it waits for the child, the parent also waits for any other wait
 still open on it, and the time counts against its deadline (`swarm.timeout`, 300 seconds by
 default, or `#[Timeout]`): set a deadline long enough for the child.
-The job that completes the parent shows as one more `step:<n>` entry in its
-`completed_node_ids` and node states; no agent ran for it.
+In a sequential or hierarchical parent, the job that then completes it adds its own
+`step:<n>` entry to `completed_node_ids` and the node states, and a hierarchical parent's
+finish node is listed there too; no agent ran for either.
 A child that is not required does not hold a parent that has no step left.
 
 A child dispatched more than once under one run ID is required if any of those dispatches

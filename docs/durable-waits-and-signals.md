@@ -153,8 +153,8 @@ its boundary. An entered declared boundary writes no continuation step outbox
 entry; the boundary release dispatches its continuation. An already-present
 outcome retains the ordinary enqueue path. The exception, here and in the next
 paragraph, is a [required child swarm](durable-child-swarms.md#requiring-a-child-swarm)
-that has already failed: the checkpoint then enters no boundary and queues the job that
-fails the run.
+that has already failed: the checkpoint then enters no boundary, and the run fails without
+running another agent.
 
 When an ordinary step checkpoint commits while one of the run's waits is still
 open, the run stays `waiting` at its next step and the checkpoint dispatches
@@ -167,11 +167,8 @@ This includes a wait opened by `wait()` or `dispatchChildSwarm()` while the step
 running: the step finishes, its result is saved, and the run waits before its next step
 (#638). The step does not run again when the wait closes. Pausing the run while the step
 is still running is different: the step's result is dropped, with or without a wait, and
-the step runs again after the run is resumed. If the next node is a parallel
-group, its branches start at once and the run waits at their join instead; see
-[Durable hierarchical parallel flow](durable-execution.md#durable-hierarchical-parallel-flow).
-The time a run is held counts against its deadline (`swarm.timeout`, 300 seconds by
-default, or `#[Timeout]`).
+the step runs again after the run is resumed. The time a run is held counts against its
+deadline (`swarm.timeout`, 300 seconds by default, or `#[Timeout]`).
 
 Holding a run needs the bundled database store. With another store, for a run whose
 `open_wait_count` is `NULL`, or for a queued `multi_worker` hierarchical run, a step that

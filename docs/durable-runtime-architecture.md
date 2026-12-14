@@ -126,7 +126,7 @@ The checkpoint coordinator holds eager step pushes until after it has entered an
 declared wait or child-swarm boundary: a step job pushed at commit could otherwise
 lease the still-pending run and run past the boundary. If a boundary was entered,
 it writes no step row, since every way out of the boundary queues the continuation
-itself; the exception is a required child swarm that has already failed.
+itself. With a required child swarm that has already failed it enters no boundary.
 
 The released migration that creates `swarm_durable_outbox` describes only the
 relay path in its docblock; this section is the description of both.
