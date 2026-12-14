@@ -346,7 +346,7 @@ class DurableRunRecorder
      * Whether the run was published as waiting while its step ran, and does not count its
      * waits, so that holdForOpenWait() would not hold it (#638). Read before the checkpoint
      * writes the run and its history. A wait opened before the step, or through the store
-     * alone, publishes nothing, and does not hold such a run.
+     * alone, publishes nothing, and does not by itself hold such a run.
      */
     private function waitsUncounted(string $runId): bool
     {

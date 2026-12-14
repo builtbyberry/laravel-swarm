@@ -15,6 +15,7 @@ use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableSignalResult;
 use BuiltByBerry\LaravelSwarm\Support\ApplicationTransactionBoundary;
+use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Closure;
@@ -268,10 +269,18 @@ class DurableSignalHandler
     {
         $run = $this->runs->requireRun($runId);
         $metadata = $this->payloads->payload($metadata);
-        $this->durableRuns->createWait($runId, $name, $reason, $timeoutSeconds, $metadata);
 
-        $context = $this->runs->loadContext($runId);
-        $this->historyStore->syncDurableState($runId, 'waiting', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($run));
+        // One transaction, under the run lock createWait() takes first: a step checkpointing
+        // meanwhile finds the wait created and published, or neither. Between the two it
+        // could go past the wait of a run that does not count its waits (#638).
+        $context = $this->connection->transaction(function () use ($runId, $run, $name, $reason, $timeoutSeconds, $metadata): RunContext {
+            $this->durableRuns->createWait($runId, $name, $reason, $timeoutSeconds, $metadata);
+
+            $context = $this->runs->loadContextForUpdate($runId);
+            $this->historyStore->syncDurableState($runId, 'waiting', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($run));
+
+            return $context;
+        }, 3);
 
         $eventMetadata = $this->payloads->eventMetadata($context);
         $notify = function () use ($runId, $run, $name, $reason, $timeoutSeconds, $eventMetadata): void {

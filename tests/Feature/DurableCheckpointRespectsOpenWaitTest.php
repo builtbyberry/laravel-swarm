@@ -5,11 +5,14 @@ declare(strict_types=1);
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRunContext;
+use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\DecoratingDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetrySequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Support\CheckpointOpenWaitScenarios;
 use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
 
 /**
  * #658: the cases are shared with the real-DB suite (ProcessConcurrency) in
@@ -46,6 +49,22 @@ test('a run that does not count its waits is held for one its step opened (#638)
 test('a wait of a run that does not count them closes before the checkpoint, and the step keeps its result (#638)', function (bool $afterTheStepIsRecorded, bool $anotherStaysOpen): void {
     CheckpointOpenWaitScenarios::uncountedWaitClosesBeforeCheckpoint($afterTheStepIsRecorded, $anotherStaysOpen);
 })->with(['while the step runs' => false, 'after the step is recorded' => true])->with(['no other wait' => false, 'another wait open' => true]);
+
+test('a wait that cannot be published is not left open (#638)', function (): void {
+    $runId = InStepWaitRetrySequentialSwarm::make()->dispatchDurable('unpublished-wait-638')->runId;
+    $fail = true;
+    DB::listen(static function (QueryExecuted $query) use (&$fail): void {
+        if ($fail && str_starts_with($query->sql, 'update') && str_contains($query->sql, 'swarm_run_histories')) {
+            $fail = false;
+            throw new RuntimeException('history unavailable');
+        }
+    });
+
+    expect(fn () => app(DurableSwarmManager::class)->wait($runId, 'approval'))->toThrow(RuntimeException::class, 'history unavailable');
+
+    expect(DB::table('swarm_durable_waits')->where('run_id', $runId)->count())->toBe(0)
+        ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('status'))->toBe('pending');
+});
 
 test('only a run that its store can hold keeps the history lease when a wait is published (#638)', function (): void {
     $runId = InStepWaitRetrySequentialSwarm::make()->dispatchDurable('publish-lease-638')->runId;

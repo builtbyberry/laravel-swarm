@@ -16,6 +16,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\LockBarrier;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\ResumeOpenWaitWorker;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\Events\TransactionBeginning;
 use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Database\Events\TransactionRolledBack;
@@ -198,6 +199,69 @@ final class CheckpointCloserWorker
 
             return ['before' => $before, 'after' => $after, 'accepted' => app(DurableSwarmManager::class)->signal($runId, self::WAIT, self::PAYLOAD)->accepted];
         });
+    }
+
+    /**
+     * Run step $step of the run through the real step job while openDuringCheckpoint() has
+     * created its wait and not yet published it (#638). If the checkpoint gets as far as
+     * reading the history, it lets the opener publish there, before its own history write.
+     *
+     * @return array<string, mixed>
+     */
+    public static function checkpointDuringOpen(string $runId, int $step, string $dir): array
+    {
+        self::bootHooked();
+        self::fakeAgents();
+        $manager = app(DurableSwarmManager::class);
+        $armed = false;
+        $manager->beforeStepCheckpointForTesting(static function () use ($dir, &$armed): void {
+            LockBarrier::signal($dir, 'checkpoint-starts', (string) LockBarrier::connectionId());
+            LockBarrier::await($dir, 'wait-created', 30.0);
+            $armed = true;
+        });
+        DB::listen(static function (QueryExecuted $query) use ($dir, &$armed): void {
+            if ($armed && str_starts_with($query->sql, 'select') && str_contains($query->sql, 'swarm_run_histories')) {
+                $armed = false;
+                LockBarrier::signal($dir, 'history-read');
+                LockBarrier::await($dir, 'published', 30.0);
+            }
+        });
+
+        (new AdvanceDurableSwarm($runId, $step))->handle($manager);
+
+        return (array) DB::table('swarm_durable_runs')->where('run_id', $runId)->first(['status', 'next_step_index']);
+    }
+
+    /**
+     * wait() from another process, paused after it has created the wait and before it
+     * publishes it, until the checkpoint is blocked on this connection or has read the
+     * history without blocking.
+     */
+    public static function openDuringCheckpoint(string $runId, string $dir): bool
+    {
+        self::bootHooked();
+        $checkpointId = (int) LockBarrier::await($dir, 'checkpoint-starts', 30.0);
+        $me = LockBarrier::connectionId();
+        $created = false;
+        $blocked = null;
+        DB::listen(static function (QueryExecuted $query) use ($dir, $checkpointId, $me, &$created, &$blocked): void {
+            if (str_starts_with($query->sql, 'insert') && str_contains($query->sql, 'swarm_durable_waits')) {
+                $created = true;
+            } elseif ($created && $blocked === null && str_contains($query->sql, 'swarm_contexts')) {
+                $blocked = false;
+                LockBarrier::signal($dir, 'wait-created');
+                $deadline = microtime(true) + 15.0;
+                while (! $blocked && ! is_file($dir.'/history-read') && microtime(true) < $deadline) {
+                    $blocked = LockBarrier::isBlockedBy($checkpointId, $me);
+                    usleep(10_000);
+                }
+            }
+        });
+
+        app(DurableSwarmManager::class)->wait($runId, self::WAIT);
+        LockBarrier::signal($dir, 'published');
+
+        return (bool) $blocked;
     }
 
     /**
