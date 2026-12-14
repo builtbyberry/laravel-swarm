@@ -151,12 +151,22 @@ persists its declared wait or child intent in the checkpoint transaction. A
 concurrent pause, resume or relay cannot observe a committed checkpoint without
 its boundary. An entered declared boundary writes no continuation step outbox
 entry; the boundary release dispatches its continuation. An already-present
-outcome retains the ordinary enqueue path. A known issue (#658): an ordinary
-continuation checkpoint, taken while one of the step's waits is still open, can
-queue its next step anyway. A
-signal that then reads the run is recorded but not accepted, and a close of that
-wait can queue a second job for the step, which can run it again if the first
-worker stalls past its lease.
+outcome retains the ordinary enqueue path.
+
+When an ordinary step checkpoint commits while one of the run's waits is still
+open, the run stays `waiting` at its next step and the checkpoint dispatches
+nothing. The signal, timeout or child outcome that closes the last open wait
+dispatches that step once (#658). A wait with no timeout that nothing closes
+therefore holds the run, so give such a wait a timeout. `current_node_id` is empty
+while the run is held, and is set again when its next step starts.
+
+This applies only when the checkpoint commits. If `wait()` or `dispatchChildSwarm()`
+is called on a run while one of its steps is running, that step's checkpoint is not
+saved and the run waits at the same step (#638). After the wait closes, that step can
+run again only once its lease (`swarm.durable.step_timeout`) has expired. If the run's
+deadline (`swarm.timeout` or `#[Timeout]`) has passed by then, as it has with the
+default settings, the run fails as timed out instead.
+
 A boundary persistence failure rolls
 back the checkpoint, so retry/recovery can re-run the agent step and spend its
 provider tokens again. `swarm.durable.job.tries` limits the attempts of one queued

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
-use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
@@ -13,6 +12,7 @@ use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableSignalHandler;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
+use BuiltByBerry\LaravelSwarm\Support\ActiveRunContext;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
@@ -369,50 +369,32 @@ test('the migration counts the open waits of existing runs, and a retry recounts
 });
 
 /*
- * Characterization of release finding CHECKPOINT-PAST-OPEN-WAIT, fixed by #658
- * (checkpoint-respects-open-wait), not by #656: a step checkpoint can move a run to
- * pending past one of its open waits. These record what the store does today so #658's
- * change is visible; they are not this part's guarantee.
+ * #658: the checkpoint's own cases are in DurableCheckpointRespectsOpenWaitTest. This one
+ * needs the signal handler stopped between its two halves.
  */
-test('characterization (#658): a signal for a wait a checkpoint moved past is recorded, not accepted', function (): void {
-    $runId = FakeSequentialSwarm::make()->dispatchDurable('checkpoint-past-wait-task')->runId;
-    $store = openWaitCountStore();
-    $token = (string) $store->acquireLease($runId, 0, 300);
-    $store->createWait($runId, 'gate');
-    DB::transaction(function () use ($store, $runId, $token): void {
-        $store->releaseForNextStep($runId, $token, 1);
-        app(DurableOutbox::class)->enqueueStep($runId, 1, null, null);
+test('a checkpoint landing between a signal\'s status read and its acceptance leaves one queued step (#658)', function (): void {
+    $read = null;
+    FakeResearcher::fake(static function () use (&$read): string {
+        $runId = ActiveRunContext::current()->runId;
+        openWaitCountStore()->createWait($runId, 'gate');
+        // The row the signal handler reads before the checkpoint commits.
+        $read = openWaitCountStore()->find($runId);
+
+        return 'research-out';
     });
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('checkpoint-open-wait-task')->runId;
     $before = openWaitCountIntents($runId);
-
-    $result = app(DurableSwarmManager::class)->signal($runId, 'gate', ['ok' => true]);
-
-    expect($result->accepted)->toBeFalse()
-        ->and(DB::table('swarm_durable_signals')->where('run_id', $runId)->count())->toBe(1)
-        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->value('status'))->toBe('waiting')
+    (new AdvanceDurableSwarm($runId, 0))->handle(app(DurableSwarmManager::class));
+    expect($read['status'])->toBe('waiting')
         ->and(openWaitCountIntents($runId))->toBe($before);
-});
-
-test('characterization (#658): a checkpoint landing between the signal\'s status read and its acceptance queues its step a second time', function (): void {
-    $runId = FakeSequentialSwarm::make()->dispatchDurable('checkpoint-past-wait-task')->runId;
-    $store = openWaitCountStore();
-    $token = (string) $store->acquireLease($runId, 0, 300);
-    $store->createWait($runId, 'gate');
-    // The row the signal handler read before the checkpoint committed.
-    $read = $store->find($runId);
-    expect($read['status'])->toBe('waiting');
-    DB::transaction(function () use ($store, $runId, $token): void {
-        $store->releaseForNextStep($runId, $token, 1);
-        app(DurableOutbox::class)->enqueueStep($runId, 1, null, null);
-    });
-    $before = count(openWaitCountIntents($runId));
 
     $handler = app(DurableSignalHandler::class);
-    (new ReflectionMethod($handler, 'acceptAtomically'))->invoke($handler, $store, $read, $runId, 'gate', ['ok' => true], null);
+    (new ReflectionMethod($handler, 'acceptAtomically'))->invoke($handler, openWaitCountStore(), $read, $runId, 'gate', ['ok' => true], null);
 
     expect(DB::table('swarm_durable_signals')->where('run_id', $runId)->value('status'))->toBe('consumed')
         ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->value('status'))->toBe('signalled')
-        ->and(array_slice(openWaitCountIntents($runId), $before - 1))->toBe([1, 1]);
+        ->and(openWaitCountIntents($runId))->toBe([...$before, 1])
+        ->and(openWaitCountStatus($runId))->toBe('pending');
 });
 
 test('a wait created on a run that is not counted leaves it not counted', function (): void {

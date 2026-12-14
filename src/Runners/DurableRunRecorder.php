@@ -256,6 +256,25 @@ class DurableRunRecorder
     }
 
     /**
+     * Keep a run that has just checkpointed waiting while one of its waits is open, and
+     * publish that to its history. Returns whether the run is held; a held run's next step
+     * is dispatched by the close of its last open wait, not by this checkpoint (#658).
+     *
+     * Called inside the checkpoint transaction, after the cursor is written. A run on any
+     * store but the bundled one is never held.
+     */
+    public function holdForOpenWait(string $runId, RunContext $context): bool
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || ! $this->durableRuns->holdNextStepForOpenWait($runId)) {
+            return false;
+        }
+
+        $this->historyStore->syncDurableState($runId, 'waiting', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false);
+
+        return true;
+    }
+
+    /**
      * Take the run row under the step's lease, as the first write of a checkpoint
      * transaction, so this checkpoint holds the run row before it writes the context
      * and history rows. Written history-first, the checkpoint deadlocked with a wait

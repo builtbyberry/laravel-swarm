@@ -12,6 +12,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeHierarchicalFullSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeStaticHierarchicalChainSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\CheckpointCloser\CheckpointCloserWorker;
+use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
 use BuiltByBerry\LaravelSwarm\Tests\Support\StepCloserOutcomes;
 use Illuminate\Concurrency\ConcurrencyManager;
 use Illuminate\Filesystem\Filesystem;
@@ -202,4 +203,10 @@ test('a wait closer arriving while a step checkpoints waits on the run row: no d
 
     checkpointCloserAssertNoVictim($runId, $closer, $checkpoint, $closerReport);
     checkpointCloserAssertPublished($runId, $closer, $childRunId);
+
+    // The checkpoint left the run waiting on the open wait, so the closer dispatches the
+    // next step and the checkpoint does not (#658). A timeout's closer is the sweep, which
+    // pushes the step directly and writes no entry.
+    expect(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('status'))->toBe('pending')
+        ->and(InStepWaitRetryScenarios::stepEntries($runId, 1))->toBe($closer === 'timeout' ? 0 : 1);
 })->with('checkpoint-closer-topologies')->with(StepCloserOutcomes::closers());

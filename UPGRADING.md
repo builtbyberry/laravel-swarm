@@ -155,6 +155,42 @@ erases the kept inputs, and an earlier version recovers any child still pending 
 its capture view. An earlier version also ignores `required` (#716): let parents with a
 required child end first.
 
+### A run waits at its checkpoint while a wait is open (#658)
+
+A step checkpoint that commits while one of the run's waits is open now leaves the run
+`waiting`. Earlier versions queued the next step anyway. There is no migration and no
+setting.
+
+**A wait with no timeout that nothing closes now holds the run**, where the run used to
+go on. Give such a wait a timeout, or make sure something closes it.
+
+This can hold a run that was already in flight. If an earlier version moved it past an
+open wait, it stops at its next checkpoint until that wait closes. A timeout or a child
+outcome closes it as usual. A signal sent before the upgrade was recorded but not
+accepted. Once the run is `waiting`, send it again, with a **new idempotency key** if you
+use one: the old key is answered as a duplicate. If the wait no longer matters, cancel
+the run with `php artisan swarm:cancel <run-id>`.
+
+The run's deadline (`swarm.timeout`, 300 seconds by default, or `#[Timeout]`) counts from
+its start, time held included. A run released after its deadline fails as timed out at its
+next step.
+
+Only the bundled database store and its subclasses hold the run. With a custom or
+decorating `DurableRunStore`, the checkpoint queues the next step as before. So does a run
+whose `open_wait_count` is `NULL`, which the package no longer counts.
+
+To find these runs after upgrading, list the unfinished runs that have an open wait with
+no timeout (adjust the table names to your configuration). One that is `pending` or
+`running` has not reached its next checkpoint yet. Runs that are waiting as intended are
+listed too, and a wait named `child:...` closes when that child ends.
+
+```sql
+SELECT r.run_id, r.status, w.name, w.created_at
+FROM swarm_durable_runs r
+JOIN swarm_durable_waits w ON w.run_id = r.run_id AND w.status = 'waiting'
+WHERE r.finished_at IS NULL AND w.timeout_at IS NULL;
+```
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0
