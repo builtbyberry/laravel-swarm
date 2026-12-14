@@ -644,7 +644,7 @@ class SwarmServiceProvider extends ServiceProvider
      * behaviour, so this rethrows the handler's own exception from inside
      * laravel/ai's `catch (Throwable)` in `InvokesTools::executeTool()`, where
      * `ToolFailed` is dispatched before the wrap -- the same program point
-     * where 1.0-1.3 failed. No version check is needed, and nothing here
+     * where 1.3 failed. No version check is needed, and nothing here
      * references a symbol that is absent before 1.4.
      *
      * Scoped to the agent Swarm is itself invoking, which

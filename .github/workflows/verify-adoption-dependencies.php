@@ -7,8 +7,10 @@ function adoptionDependencyErrors(array $manifest, array $lock, array $installed
 {
     $errors = [];
     $require = $manifest['require'] ?? [];
-    if (($require['php'] ?? null) !== '^8.4' || ($require['laravel/ai'] ?? null) !== '^1.0') {
-        $errors[] = 'Production requires PHP ^8.4 and official Laravel AI ^1.0.';
+    // laravel/ai 1.3.0 is the first 1.x release outside both published advisories
+    // (PKSA-vfs7-5xz6-7srf, PKSA-q4kk-fdbg-szk2), so Composer's default policy installs it. See UPGRADING.md.
+    if (($require['php'] ?? null) !== '^8.4' || ($require['laravel/ai'] ?? null) !== '^1.3.0') {
+        $errors[] = 'Production requires PHP ^8.4 and official Laravel AI ^1.3.0.';
     }
     foreach (['bus', 'cache', 'concurrency', 'console', 'container', 'contracts', 'database', 'events', 'filesystem', 'json-schema', 'queue', 'support', 'view'] as $package) {
         // The six framework advisories reported on 2026-12-09 affect every Laravel 13
@@ -63,11 +65,11 @@ function adoptionDependencyErrors(array $manifest, array $lock, array $installed
                 $errors[] = $name.' did not resolve the exact compatible moving development branch.';
             }
         } elseif ($name === 'laravel/ai') {
-            if (! preg_match('/^v?1\.\d+\.\d+$/D', $version) || version_compare(ltrim($version, 'v'), '1.0.0', '<')) {
-                $errors[] = 'Stable AI must be >=1.0.0 and <2.0.0.';
+            if (! preg_match('/^v?1\.\d+\.\d+$/D', $version) || version_compare(ltrim($version, 'v'), '1.3.0', '<')) {
+                $errors[] = 'Stable AI must be >=1.3.0 and <2.0.0.';
             }
-            if ($lane === 'minimum' && ($version !== 'v1.0.0' || $ref !== '101c7ea33cd8569d82570f753fbf38e48b7d3d95')) {
-                $errors[] = 'Minimum lane must execute the exact official AI v1.0.0 release.';
+            if ($lane === 'minimum' && ($version !== 'v1.3.0' || $ref !== '6837b4c557f67e04e8a13d882fe7724032278c27')) {
+                $errors[] = 'Minimum lane must execute the exact official AI v1.3.0 release.';
             }
         } elseif (! preg_match('/^v?13\.\d+\.\d+$/D', $version)) {
             $errors[] = 'Stable framework must be Laravel 13.';
