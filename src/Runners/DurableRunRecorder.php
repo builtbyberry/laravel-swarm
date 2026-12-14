@@ -9,6 +9,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableNativeStepResults;
+use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException;
 use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmOpenException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
@@ -190,6 +191,7 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $result, $step, $withTransaction, $durableStreaming): void {
             // The run row first, then context and history (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
+            $this->assertNotPastUncountedWait($runId);
             // A wait may have closed since the step wrote its context (#638).
             $this->runs->mergeCloserOutcomes($context);
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
@@ -248,6 +250,7 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $durableStreaming, $withTransaction): void {
             // The run row before the history row (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
+            $this->assertNotPastUncountedWait($runId);
             // A wait may have closed since the step wrote its context (#638).
             $this->runs->mergeCloserOutcomes($context);
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
@@ -324,6 +327,22 @@ class DurableRunRecorder
     public function failedRequiredChild(string $runId): ?array
     {
         return $this->durableRuns instanceof DatabaseDurableRunStore ? $this->durableRuns->failedRequiredChild($runId) : null;
+    }
+
+    /**
+     * Drop the checkpoint of a run that stopped counting its waits after its step opened one
+     * that is still open: the checkpoint could not hold the run, and would take it past the
+     * wait. The step is repeated after the wait, as it is when the run was not counted to
+     * begin with (DurableRunContext::waitPublishLease()) (#638). A wait opened before the
+     * step, or through the store alone, is not published as waiting and changes nothing.
+     */
+    private function assertNotPastUncountedWait(string $runId): void
+    {
+        if ($this->durableRuns instanceof DatabaseDurableRunStore
+            && $this->durableRuns->waitsUncounted($runId)
+            && $this->historyStore->isPublishedAsWaiting($runId)) {
+            throw new LostSwarmLeaseException("Durable swarm run [{$runId}] does not count its open waits, so the step that opened one cannot be checkpointed.");
+        }
     }
 
     private function assertNoRequiredChildOutstanding(string $runId): void

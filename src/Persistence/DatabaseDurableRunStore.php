@@ -560,6 +560,22 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     }
 
     /**
+     * Whether the run is waiting and no longer counts its waits, so holdNextStepForOpenWait()
+     * would not hold it (#638). The caller holds the run row.
+     *
+     * @internal
+     */
+    public function waitsUncounted(string $runId): bool
+    {
+        return $this->table()
+            ->useWritePdo()
+            ->where('run_id', $runId)
+            ->where('status', 'waiting')
+            ->whereNull('open_wait_count')
+            ->exists();
+    }
+
+    /**
      * holdNextStepForOpenWait() for a run whose last step is saved and that still waits for
      * a required child (#638). Decided by the wait rows alone, as awaitsRequiredChild() is:
      * completion is refused on that answer, so a run it did not hold would be dispatched

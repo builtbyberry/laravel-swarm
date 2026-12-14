@@ -55,6 +55,10 @@ test('real engine: a checkpoint with no counted open wait dispatches the next st
     CheckpointOpenWaitScenarios::notHeld($case);
 })->with(['no wait', 'count drifted high', 'waits not counted']);
 
+test('real engine: a run that stops counting its waits does not go past a wait its step opened (#638)', function (string $topology): void {
+    CheckpointOpenWaitScenarios::uncountedRunStopsAtItsWait('wait', fromTheStart: false, topology: $topology);
+})->with(array_keys(InStepWaitRetryScenarios::topologies()));
+
 test('real engine: a held run that is paused goes on once its wait is closed and it is resumed (#658)', function (bool $closedWhilePaused): void {
     CheckpointOpenWaitScenarios::pausedWhileHeld($closedWhilePaused);
 })->with(['closed while paused' => true, 'closed after resume' => false]);

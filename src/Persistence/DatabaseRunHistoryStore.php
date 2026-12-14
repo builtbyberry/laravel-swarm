@@ -537,6 +537,16 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
     }
 
     /**
+     * Whether the run's history says it is waiting.
+     *
+     * @internal
+     */
+    public function isPublishedAsWaiting(string $runId): bool
+    {
+        return $this->table()->useWritePdo()->where('run_id', $runId)->where('status', 'waiting')->exists();
+    }
+
+    /**
      * With an execution token, the write is guarded by the step's lease. Without one it is
      * not, and it ends that lease: the row is owned by nobody afterwards. Pass
      * KEEP_STEP_LEASE as $leaseSeconds to publish a wait that opened or closed while a step

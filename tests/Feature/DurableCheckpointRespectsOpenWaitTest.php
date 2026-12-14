@@ -39,9 +39,13 @@ test('a checkpoint with no counted open wait dispatches the next step as before 
     CheckpointOpenWaitScenarios::notHeld($case);
 })->with(['no wait', 'count drifted high', 'waits not counted']);
 
-test('a run whose waits are not counted does not go past a wait its step opened (#638)', function (string $opens): void {
-    CheckpointOpenWaitScenarios::uncountedRunStopsAtItsWait($opens);
-})->with(['wait', 'child']);
+test('a run whose waits are not counted does not go past a wait its step opened (#638)', function (string $opens, bool $fromTheStart): void {
+    CheckpointOpenWaitScenarios::uncountedRunStopsAtItsWait($opens, $fromTheStart);
+})->with(['wait', 'child'])->with(['not counted from the start' => [true], 'no longer counted once the wait is open' => [false]]);
+
+test('a hierarchical run that stops counting its waits does not go past a wait its step opened (#638)', function (string $topology): void {
+    CheckpointOpenWaitScenarios::uncountedRunStopsAtItsWait('wait', fromTheStart: false, topology: $topology);
+})->with(['dynamic hierarchical worker node', 'static hierarchical worker node']);
 
 test('only a run that its store can hold keeps the history lease when a wait is published (#638)', function (): void {
     $runId = InStepWaitRetrySequentialSwarm::make()->dispatchDurable('publish-lease-638')->runId;

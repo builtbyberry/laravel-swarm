@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BuiltByBerry\LaravelSwarm\Tests\Support;
 
+use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableBranch;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableChildSwarmCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
@@ -224,7 +225,8 @@ final class CheckpointOpenWaitScenarios
             }
 
             if ($case === 'waits not counted') {
-                self::openWait($runId);
+                // Through the store alone, so the wait is not published to the history.
+                app(DurableRunStore::class)->createWait($runId, self::WAIT);
                 DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['open_wait_count' => null]);
             }
         });
@@ -237,29 +239,44 @@ final class CheckpointOpenWaitScenarios
     /**
      * A run whose checkpoint cannot hold it, because its waits are not counted, does not go
      * past a wait its step opened: it repeats the step once the wait closes and the step's
-     * lease has expired, as before.
+     * lease has expired, as before. The run is not counted from the start, or stops being
+     * counted after the wait opened: an application closing another wait with a status of
+     * its own does that (UPGRADING).
      */
-    public static function uncountedRunStopsAtItsWait(string $opens): void
+    public static function uncountedRunStopsAtItsWait(string $opens, bool $fromTheStart, string $topology = 'sequential'): void
     {
         config()->set('swarm.timeout', 86400);
-        $runId = self::sequentialAfterCheckpoint(static function (string $runId) use ($opens): void {
-            DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['open_wait_count' => null]);
+        [$dispatch, $step, $stepAgent, $nextAgent] = InStepWaitRetryScenarios::topologies()[$topology];
+        self::fakeAgents($stepAgent, static function (string $runId) use ($opens, $fromTheStart): void {
+            if ($fromTheStart) {
+                DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['open_wait_count' => null]);
+            }
+
             $opens === 'child' ? self::openChild($runId, 'uncounted-child-'.$runId) : self::openWait($runId);
+
+            if (! $fromTheStart) {
+                self::openWait($runId, 'other');
+                app(DurableRunStore::class)->releaseWaitWithOutcome($runId, 'other', 'done_by_hand', []);
+                expect(InStepWaitRetryScenarios::run($runId)['open_wait_count'])->toBeNull();
+            }
         });
+        $runId = $dispatch();
+        InStepWaitRetryScenarios::advanceTo($runId, $step);
+        InStepWaitRetryScenarios::advance($runId, $step);
 
         expect(InStepWaitRetryScenarios::run($runId)['status'])->toBe('waiting')
-            ->and((int) InStepWaitRetryScenarios::run($runId)['next_step_index'])->toBe(1)
-            ->and(InStepWaitRetryScenarios::stepEntries($runId, 2))->toBe(0)
-            ->and(self::$calls[FakeEditor::class] ?? 0)->toBe(0);
+            ->and((int) InStepWaitRetryScenarios::run($runId)['next_step_index'])->toBe($step)
+            ->and(InStepWaitRetryScenarios::stepEntries($runId, $step + 1))->toBe(0)
+            ->and(self::$calls[$nextAgent] ?? 0)->toBe(0);
 
         self::close($opens === 'child' ? 'child' : 'signal', $runId, 'uncounted-child-'.$runId);
         Carbon::setTestNow(Carbon::now()->addHours(2));
-        InStepWaitRetryScenarios::finish($runId, 1);
+        InStepWaitRetryScenarios::finish($runId, $step);
         Carbon::setTestNow();
 
         expect(InStepWaitRetryScenarios::run($runId)['status'])->toBe('completed')
-            ->and(self::$calls[FakeWriter::class])->toBe(2, 'the step is repeated')
-            ->and(self::$calls[FakeEditor::class])->toBe(1, 'next agent calls');
+            ->and(self::$calls[$stepAgent])->toBe(2, 'the step is repeated')
+            ->and(self::$calls[$nextAgent])->toBe(1, 'next agent calls');
     }
 
     /**
