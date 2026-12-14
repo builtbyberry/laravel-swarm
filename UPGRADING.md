@@ -192,8 +192,9 @@ Only the bundled database store and its subclasses hold the run. Nothing changes
 custom or decorating `DurableRunStore`, or for a run whose `open_wait_count` is `NULL`,
 which the package no longer counts. There a checkpoint still queues the next step while an
 earlier wait is open, and a step that opens a wait while it runs is still repeated after
-it. The one exception is a `NULL` run that finishes its last step while a required child
-opened before that step is still running: it waits for the child.
+it. There are two exceptions. A `NULL` run that finishes its last step while a required
+child opened before that step is still running waits for the child. And a run whose count
+becomes `NULL` after its running step opened a wait is held at its next step like any other.
 
 To find these runs after upgrading, list the unfinished runs that have an open wait with
 no timeout (adjust the table names to your configuration). One that is `pending` or

@@ -560,8 +560,8 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     }
 
     /**
-     * Whether the run is waiting and no longer counts its waits, so holdNextStepForOpenWait()
-     * would not hold it (#638). The caller holds the run row.
+     * Whether the run is waiting and does not count its waits (#638). The caller holds the
+     * run row.
      *
      * @internal
      */
@@ -573,6 +573,22 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             ->where('status', 'waiting')
             ->whereNull('open_wait_count')
             ->exists();
+    }
+
+    /**
+     * holdNextStepForOpenWait() for a run that stopped counting its waits while its step ran
+     * (#638). Decided by the wait rows alone, as the close that releases it is.
+     *
+     * @internal
+     */
+    public function holdUncountedRun(string $runId): bool
+    {
+        $run = $this->lockRunRow($runId);
+
+        return $run !== null
+            && $run->status === 'pending'
+            && $this->latestOpenWait($runId) !== null
+            && $this->holdPendingRun($runId);
     }
 
     /**

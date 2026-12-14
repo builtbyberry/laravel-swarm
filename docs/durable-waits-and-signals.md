@@ -171,8 +171,9 @@ the step runs again after the run is resumed. The time a run is held counts agai
 deadline (`swarm.timeout`, 300 seconds by default, or `#[Timeout]`).
 
 Holding a run needs the bundled database store. With another store, for a run whose
-`open_wait_count` is `NULL`, or for a queued `multi_worker` hierarchical run, a step that
-opens a wait while it runs can lose its result and be repeated after the wait.
+`open_wait_count` is already `NULL` when the step opens the wait, or for a queued
+`multi_worker` hierarchical run, a step that opens a wait while it runs can lose its
+result and be repeated after the wait.
 
 A wait opened by the run's **last** step has no next step to hold. The run completes at
 once, and closing the wait later changes nothing. The exception is a

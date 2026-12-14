@@ -9,7 +9,6 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableNativeStepResults;
-use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException;
 use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmOpenException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
@@ -191,7 +190,7 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $result, $step, $withTransaction, $durableStreaming): void {
             // The run row first, then context and history (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
-            $this->assertNotPastUncountedWait($runId);
+            $stoppedCounting = $this->stoppedCountingOpenWait($runId);
             // A wait may have closed since the step wrote its context (#638).
             $this->runs->mergeCloserOutcomes($context);
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
@@ -231,7 +230,7 @@ class DurableRunRecorder
             // would prematurely seal a concurrent sibling's in-flight window.
             $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
             if ($withTransaction !== null) {
-                ($withTransaction)();
+                ($withTransaction)($stoppedCounting);
             }
         }, attempts: 3);
         $this->audit->emit('durable.checkpointed_hierarchical', [
@@ -250,7 +249,7 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $durableStreaming, $withTransaction): void {
             // The run row before the history row (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
-            $this->assertNotPastUncountedWait($runId);
+            $stoppedCounting = $this->stoppedCountingOpenWait($runId);
             // A wait may have closed since the step wrote its context (#638).
             $this->runs->mergeCloserOutcomes($context);
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
@@ -264,7 +263,7 @@ class DurableRunRecorder
             // not re-hydrate the run just to read one bool. No-op unless it pinned on.
             $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
             if ($withTransaction !== null) {
-                ($withTransaction)();
+                ($withTransaction)($stoppedCounting);
             }
         }, attempts: 3);
         $this->audit->emit('durable.checkpointed', [
@@ -290,6 +289,20 @@ class DurableRunRecorder
     public function holdForOpenWait(string $runId, RunContext $context): bool
     {
         if (! $this->durableRuns instanceof DatabaseDurableRunStore || ! $this->durableRuns->holdNextStepForOpenWait($runId)) {
+            return false;
+        }
+
+        $this->publishHeld($runId, $context);
+
+        return true;
+    }
+
+    /**
+     * holdForOpenWait() for a run that stopped counting its waits while its step ran (#638).
+     */
+    public function holdUncountedRun(string $runId, RunContext $context): bool
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || ! $this->durableRuns->holdUncountedRun($runId)) {
             return false;
         }
 
@@ -330,19 +343,16 @@ class DurableRunRecorder
     }
 
     /**
-     * Drop the checkpoint of a run that stopped counting its waits after its step opened one
-     * that is still open: the checkpoint could not hold the run, and would take it past the
-     * wait. The step is repeated after the wait, as it is when the run was not counted to
-     * begin with (DurableRunContext::waitPublishLease()) (#638). A wait opened before the
-     * step, or through the store alone, is not published as waiting and changes nothing.
+     * Whether the step being checkpointed opened a wait that is still open, on a run that has
+     * since stopped counting its waits: holdForOpenWait() would not hold it (#638). Read
+     * before the checkpoint writes the run and its history. A wait opened before the step, or
+     * through the store alone, is not published as waiting, and such a run is not held.
      */
-    private function assertNotPastUncountedWait(string $runId): void
+    private function stoppedCountingOpenWait(string $runId): bool
     {
-        if ($this->durableRuns instanceof DatabaseDurableRunStore
+        return $this->durableRuns instanceof DatabaseDurableRunStore
             && $this->durableRuns->waitsUncounted($runId)
-            && $this->historyStore->isPublishedAsWaiting($runId)) {
-            throw new LostSwarmLeaseException("Durable swarm run [{$runId}] does not count its open waits, so the step that opened one cannot be checkpointed.");
-        }
+            && $this->historyStore->isPublishedAsWaiting($runId);
     }
 
     private function assertNoRequiredChildOutstanding(string $runId): void
