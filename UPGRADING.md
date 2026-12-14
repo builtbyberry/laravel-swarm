@@ -228,10 +228,11 @@ use BuiltByBerry\LaravelSwarm\Enums\MemoryScope;
 $output = app(SwarmMemory::class)->get(MemoryScope::Run, $event->runId, 'last_output');
 ```
 
-**A synchronous `SwarmStepCompleted` listener that writes `ContextStore`** no longer
-changes the run. The step's checkpoint saves the step's own context over what the listener
-wrote, with no error, so an edited `last_output` does not reach the next agent and added
-data or metadata is lost. Hierarchical runs already worked this way.
+**A synchronous `SwarmStepCompleted` listener that writes `ContextStore`** during a
+sequential run no longer changes what the next agent receives. When the step's checkpoint
+commits, it saves the step's own context over what the listener wrote, with no error, so an
+edited `last_output` and any added data or metadata are lost. If the checkpoint does not
+commit, the listener's change stays, and the repeated step can see it.
 
 **A run that ends before the step runs again**, because it was cancelled or timed out,
 no longer has the discarded attempt's output in its final `ContextStore` row. The attempt
@@ -248,6 +249,8 @@ run that was paused while a step ran, is waiting to retry a step that was record
 its worker at that point. Let running steps finish before you stop the old workers. Then,
 before you start the new ones or resume anything, list the runs in this state (adjust the
 table names to your configuration). If a run's result matters, cancel it and start it again.
+A run whose worker died stays `running` until a new worker picks it up; it is then
+cancelled without calling an agent.
 
 ```sql
 SELECT r.run_id, r.status
