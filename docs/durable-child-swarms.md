@@ -168,7 +168,7 @@ still open on it, and the time counts against its deadline (`swarm.timeout`, 300
 default, or `#[Timeout]`): set a deadline long enough for the child.
 In a sequential or hierarchical parent, the job that then completes it adds its own
 `step:<n>` entry to `completed_node_ids` and the node states, and a hierarchical parent's
-finish node is listed there too; no agent ran for either.
+finish node is listed in `completed_node_ids` too; no agent ran for either.
 A child that is not required does not hold a parent that has no step left.
 
 A child dispatched more than once under one run ID is required if any of those dispatches
