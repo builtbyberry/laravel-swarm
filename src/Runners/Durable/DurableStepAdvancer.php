@@ -344,7 +344,7 @@ class DurableStepAdvancer
             return $this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds);
         }
 
-        if ($this->recorder->failedRequiredChild($runId) === null) {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || $this->durableRuns->failedRequiredChild($runId) === null) {
             return false;
         }
 
@@ -365,7 +365,9 @@ class DurableStepAdvancer
      */
     protected function failForRequiredChild(array $run, string $token, RunContext $context, int $stepLeaseSeconds): bool
     {
-        $child = $this->recorder->failedRequiredChild((string) $run['run_id']);
+        $child = $this->durableRuns instanceof DatabaseDurableRunStore
+            ? $this->durableRuns->failedRequiredChild((string) $run['run_id'])
+            : null;
 
         if ($child === null) {
             return false;
