@@ -513,6 +513,41 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     }
 
     /**
+     * Leave the run waiting, with the cursor its checkpoint just wrote, when one of its
+     * waits is still open (#658). Returns whether it did. The caller holds the run row
+     * (lockOwnedRun()) and then dispatches nothing: the close of the last open wait
+     * releases the run and dispatches its next step.
+     *
+     * The count is read from the locked row, where createWait() and every closer move it.
+     * It is trusted only as far as the wait rows confirm it, as in scheduleRetry(): a
+     * count drifted high would leave the run waiting with nothing to close. A run whose
+     * waits are not counted (NULL) is not held.
+     *
+     * A held run has no current node. It is between steps, not at a branch join, and the
+     * last close must not take it for one (lockedRunIsAtBranchBoundary()): a close in an
+     * application transaction on MySQL can still see branch rows that a loop's back-edge
+     * has since cleared. The next lease writes the node again, from the route cursor.
+     *
+     * @internal
+     */
+    public function holdNextStepForOpenWait(string $runId): bool
+    {
+        $run = $this->lockRunRow($runId);
+
+        if ($run === null
+            || $run->status !== 'pending'
+            || (int) ($run->open_wait_count ?? 0) < 1
+            || $this->latestOpenWait($runId) === null) {
+            return false;
+        }
+
+        return $this->table()
+            ->where('run_id', $runId)
+            ->where('status', 'pending')
+            ->update(['status' => 'waiting', 'current_node_id' => null]) === 1;
+    }
+
+    /**
      * Also merges what wait closers committed into `$payload->context` before writing it,
      * and callers read the merged keys back from it (#652): see
      * DurableRunStore::waitForBranches(). An override must keep that merge, or call this.

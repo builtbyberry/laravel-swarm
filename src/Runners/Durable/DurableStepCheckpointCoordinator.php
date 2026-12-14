@@ -92,8 +92,9 @@ class DurableStepCheckpointCoordinator
         // DurableHierarchicalCoordinator::checkpointBranchWait(). The callback consumes
         // native messages, then enters the durable boundary if one applies, then writes
         // the branch outbox entries (or holds) of a fan-out; with no fan-out and no
-        // boundary entered, it writes the step outbox entry. Those writes roll back with
-        // a failed persistence attempt.
+        // boundary entered, it writes the step outbox entry, or leaves the run waiting
+        // when a wait is still open (#658). Those writes roll back with a failed
+        // persistence attempt.
         $stepEntries = [];
         $branchEntries = [];
         $boundaryEffects = [];
@@ -149,6 +150,11 @@ class DurableStepCheckpointCoordinator
 
             if ($enteredBoundary) {
                 // Every exit from this boundary dispatches its own continuation.
+                return;
+            }
+
+            // A wait the step opened is still open: its last close dispatches the next step.
+            if ($this->recorder->holdForOpenWait($runId, $context)) {
                 return;
             }
 

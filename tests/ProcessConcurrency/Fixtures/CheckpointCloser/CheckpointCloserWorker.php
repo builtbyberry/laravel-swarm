@@ -146,6 +146,61 @@ final class CheckpointCloserWorker
     }
 
     /**
+     * Run step $step of the run through the real step job: its wait is open before
+     * signalInOlderSnapshot() takes its snapshot, and its checkpoint commits after (#658).
+     *
+     * @return array<string, mixed>
+     */
+    public static function checkpointAfterSnapshot(string $runId, int $step, string $dir): array
+    {
+        self::bootHooked();
+        self::fakeAgents();
+        $manager = app(DurableSwarmManager::class);
+        $manager->beforeStepCheckpointForTesting(static function () use ($runId, $dir): void {
+            self::openWaitKeepingHistoryLease($runId, 'signal', null);
+            LockBarrier::signal($dir, 'wait-open');
+            LockBarrier::await($dir, 'snapshot-taken', 30.0);
+        });
+
+        (new AdvanceDurableSwarm($runId, $step))->handle($manager);
+        LockBarrier::signal($dir, 'checkpointed');
+
+        return (array) DB::table('swarm_durable_runs')->where('run_id', $runId)->first(['status', 'next_step_index']);
+    }
+
+    /**
+     * Signal the wait inside an application transaction that read the run before its
+     * checkpoint committed. Reports the cursor it sees after that commit: the old one under
+     * MySQL's REPEATABLE READ, the new one under Postgres' READ COMMITTED.
+     *
+     * @return array<string, mixed>
+     */
+    public static function signalInOlderSnapshot(string $runId, string $dir): array
+    {
+        self::bootHooked();
+        LockBarrier::await($dir, 'wait-open', 30.0);
+        $mysql = DB::connection()->getDriverName() === 'mysql';
+
+        if ($mysql) {
+            DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        }
+
+        return DB::transaction(static function () use ($runId, $dir, $mysql): array {
+            if (! $mysql) {
+                DB::statement('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+            }
+
+            $cursor = static fn (): int => (int) DB::table('swarm_durable_runs')->where('run_id', $runId)->value('next_step_index');
+            $before = $cursor();
+            LockBarrier::signal($dir, 'snapshot-taken');
+            LockBarrier::await($dir, 'checkpointed', 30.0);
+            $after = $cursor();
+
+            return ['before' => $before, 'after' => $after, 'accepted' => app(DurableSwarmManager::class)->signal($runId, self::WAIT, self::PAYLOAD)->accepted];
+        });
+    }
+
+    /**
      * Open the closer's wait on the running step's run through the store, not through
      * DurableSwarmManager::wait() or dispatchChildSwarm(): those clear the history lease
      * right after the wait commits, and a checkpoint that has lost it is dropped at its

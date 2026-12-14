@@ -1,0 +1,51 @@
+<?php
+
+declare(strict_types=1);
+
+use BuiltByBerry\LaravelSwarm\Tests\Support\CheckpointOpenWaitScenarios;
+use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
+use Illuminate\Support\Facades\Artisan;
+
+/**
+ * #658: the cases are shared with the real-DB suite (ProcessConcurrency) in
+ * CheckpointOpenWaitScenarios.
+ */
+beforeEach(function (): void {
+    CheckpointOpenWaitScenarios::setUp();
+
+    Artisan::call('migrate:fresh', ['--database' => 'testing']);
+});
+
+test('a step that checkpoints with a wait open stays waiting, and closing the wait dispatches the next step once (#658)', function (string $topology, string $closer): void {
+    CheckpointOpenWaitScenarios::heldUntilClosed($topology, $closer);
+})->with(array_keys(InStepWaitRetryScenarios::topologies()))->with(CheckpointOpenWaitScenarios::closers());
+
+test('with eager dispatch on, nothing is pushed until the wait closes, then the next step is pushed once (#658)', function (string $closer): void {
+    CheckpointOpenWaitScenarios::setUp(eager: true);
+
+    CheckpointOpenWaitScenarios::heldUntilClosed('sequential', $closer);
+})->with(CheckpointOpenWaitScenarios::closers());
+
+test('a run held by two waits is released by the last close, not the first (#658)', function (): void {
+    CheckpointOpenWaitScenarios::twoOpenWaits();
+});
+
+test('a checkpoint with no counted open wait dispatches the next step as before (#658)', function (string $case): void {
+    CheckpointOpenWaitScenarios::notHeld($case);
+})->with(['no wait', 'count drifted high', 'waits not counted']);
+
+test('a held run that is paused goes on once its wait is closed and it is resumed (#658)', function (bool $closedWhilePaused): void {
+    CheckpointOpenWaitScenarios::pausedWhileHeld($closedWhilePaused);
+})->with(['closed while paused' => true, 'closed after resume' => false]);
+
+test('a required child that fails fails a parent held by another wait (#658)', function (): void {
+    CheckpointOpenWaitScenarios::requiredChildFails();
+});
+
+test('a run already moved past an open wait is held at its next checkpoint, and a signal with a new key releases it (#658)', function (): void {
+    CheckpointOpenWaitScenarios::waitLeftOpenBeforeUpgrade();
+});
+
+test('a run held at a loop back-edge starts its next pass once the wait closes (#658)', function (): void {
+    CheckpointOpenWaitScenarios::heldAtLoopBackEdge();
+});
