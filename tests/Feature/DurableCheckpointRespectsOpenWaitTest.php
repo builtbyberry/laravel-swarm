@@ -2,6 +2,11 @@
 
 declare(strict_types=1);
 
+use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
+use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRunContext;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\DecoratingDurableRunStore;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetrySequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Support\CheckpointOpenWaitScenarios;
 use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
 use Illuminate\Support\Facades\Artisan;
@@ -33,6 +38,20 @@ test('a run held by two waits is released by the last close, not the first (#658
 test('a checkpoint with no counted open wait dispatches the next step as before (#658)', function (string $case): void {
     CheckpointOpenWaitScenarios::notHeld($case);
 })->with(['no wait', 'count drifted high', 'waits not counted']);
+
+test('a run whose waits are not counted does not go past a wait its step opened (#638)', function (string $opens): void {
+    CheckpointOpenWaitScenarios::uncountedRunStopsAtItsWait($opens);
+})->with(['wait', 'child']);
+
+test('only a run that its store can hold keeps the history lease when a wait is published (#638)', function (): void {
+    $runId = InStepWaitRetrySequentialSwarm::make()->dispatchDurable('publish-lease-638')->runId;
+    $store = app(DurableRunStore::class);
+    $run = $store->find($runId);
+    $lease = fn (DurableRunStore $durableRuns): ?int => app()->makeWith(DurableRunContext::class, ['durableRuns' => $durableRuns])->waitPublishLease($run);
+
+    expect($lease($store))->toBe(DatabaseRunHistoryStore::KEEP_STEP_LEASE)
+        ->and($lease(new DecoratingDurableRunStore($store)))->toBeNull();
+});
 
 test('a held run that is paused goes on once its wait is closed and it is resumed (#658)', function (bool $closedWhilePaused): void {
     CheckpointOpenWaitScenarios::pausedWhileHeld($closedWhilePaused);

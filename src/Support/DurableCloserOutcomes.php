@@ -29,7 +29,7 @@ final class DurableCloserOutcomes
     public const KEYS = ['durable_signals', 'durable_wait_outcomes', 'durable_child_runs', 'durable_dispatched_child_swarms'];
 
     /**
-     * Merge the closer-owned keys of the persisted metadata into the context, in place.
+     * Merge the KEYS entries of the persisted metadata into the context, in place.
      * Returns whether anything changed.
      *
      * @param  array<string, mixed>  $persistedMetadata
@@ -63,7 +63,7 @@ final class DurableCloserOutcomes
     }
 
     /**
-     * The response with the context's closer-owned keys, for a response built before they
+     * The response with the context's KEYS entries, for a response built before they
      * were merged into the context. Nothing else in it changes.
      */
     public static function inResponse(SwarmResponse $response, RunContext $context): SwarmResponse

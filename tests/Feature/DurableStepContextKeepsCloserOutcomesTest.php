@@ -2,7 +2,6 @@
 
 declare(strict_types=1);
 
-use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Events\SwarmCompleted;
@@ -12,10 +11,8 @@ use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
 use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
-use BuiltByBerry\LaravelSwarm\Support\ActiveRunContext;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
-use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\ArmedFindContextStore;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\HookedBranchesForDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\HookedOwnershipDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeParallelSwarm;
@@ -347,29 +344,34 @@ test('a wait closed after the step wrote its context is kept by the checkpoint o
     'completion (G11)' => ['sequential', 2],
 ])->with(StepCloserOutcomes::closers());
 
-test('a wait closed while a step runs is kept in history when the step then pauses or is retried (#638)', function (string $then, string $closer): void {
+test('a wait closed while a step fails is kept in history when the step is retried (#638)', function (string $closer): void {
     InStepWaitRetryScenarios::setUp();
-    app()->instance(ContextStore::class, app(ArmedFindContextStore::class));
     $closed = null;
     InStepWaitRetryScenarios::fakeAgents(FakeWriter::class, function (string $runId) use ($closer, &$closed): void {
         $closed = StepCloserOutcomes::close($runId, $closer);
     });
-
-    if ($then === 'pause') {
-        FakeWriter::fake(function () use ($closer, &$closed): string {
-            $runId = ActiveRunContext::current()->runId;
-            app(DurableSwarmManager::class)->pause($runId);
-            $closed = StepCloserOutcomes::close($runId, $closer);
-
-            return 'writer-out';
-        });
-    }
-
     $runId = InStepWaitRetrySequentialSwarm::make()->dispatchDurable(StepCloserOutcomes::TASK)->runId;
     StepCloserOutcomes::advance($runId, 0);
     StepCloserOutcomes::advance($runId, 1);
 
-    expect(app(DurableSwarmManager::class)->find($runId)['status'])->toBe($then === 'pause' ? 'paused' : 'pending')
-        ->and(app(RunHistoryStore::class)->find($runId)['status'])->toBe($then === 'pause' ? 'paused' : 'pending');
+    expect(app(DurableSwarmManager::class)->find($runId)['status'])->toBe('pending')
+        ->and(app(RunHistoryStore::class)->find($runId)['status'])->toBe('pending');
     StepCloserOutcomes::expectOutcome(StepCloserOutcomes::historyMetadata($runId), $closed, 'history');
-})->with(['pause', 'retry'])->with(StepCloserOutcomes::waitClosers());
+})->with(StepCloserOutcomes::waitClosers());
+
+test('a wait closed after the step wrote its context is kept in history when the run then pauses (#638)', function (string $closer): void {
+    StepCloserOutcomes::fakeAgents();
+    $runId = FakeSequentialSwarm::make()->dispatchDurable(StepCloserOutcomes::TASK)->runId;
+    $closed = null;
+    Event::listen(SwarmStepCompleted::class, function (SwarmStepCompleted $event) use ($runId, $closer, &$closed): void {
+        if ($event->runId === $runId && $closed === null) {
+            app(DurableSwarmManager::class)->pause($runId);
+            $closed = StepCloserOutcomes::close($runId, $closer);
+        }
+    });
+    StepCloserOutcomes::advance($runId, 0);
+
+    expect(app(DurableSwarmManager::class)->find($runId)['status'])->toBe('paused')
+        ->and(app(RunHistoryStore::class)->find($runId)['status'])->toBe('paused');
+    StepCloserOutcomes::expectOutcome(StepCloserOutcomes::historyMetadata($runId), $closed, 'history');
+})->with(StepCloserOutcomes::closers());

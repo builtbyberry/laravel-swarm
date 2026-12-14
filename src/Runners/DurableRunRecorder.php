@@ -278,7 +278,8 @@ class DurableRunRecorder
     /**
      * Keep a run that has just checkpointed waiting while one of its waits is open, and
      * publish that to its history. Returns whether the run is held; a held run's next step
-     * is dispatched by the close of its last open wait, not by this checkpoint (#658).
+     * is dispatched by the close of its last open wait, not by this checkpoint (#658),
+     * unless a required child has already failed (#638).
      *
      * Called inside the checkpoint transaction, after the cursor is written. A run on any
      * store but the bundled one is never held.
@@ -295,7 +296,8 @@ class DurableRunRecorder
     }
 
     /**
-     * holdForOpenWait() for a run that has only a required child left to wait for (#638).
+     * holdForOpenWait() for a run whose last step is saved and that still waits for a
+     * required child (#638).
      */
     public function holdForRequiredChild(string $runId, RunContext $context): bool
     {

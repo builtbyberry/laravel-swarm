@@ -316,7 +316,7 @@ a sequential or hierarchical run is sealed the same way when the run completes. 
 `multi_worker` hierarchical run has no step checkpoints between joins, so all of its
 fan-out generations are sealed together when the run completes. A
 **top-level `Topology::Parallel`** run instead converges by completing the run with no
-post-join checkpoint and no completion seal, so its streamed branch events are **never sealed** — they are
+seal after the join or at completion, so its streamed branch events are **never sealed** — they are
 retained-but-uncompacted in `swarm_stream_events` and expire with the rest of the run
 at its data TTL (`swarm.context.ttl`) rather than graduating to cold storage. This is
 deliberate: a top-level parallel run has no subsequent node to fence, so there is no

@@ -965,8 +965,8 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
     }
 
     /**
-     * The citations of the run's last recorded step. Reads only that step's citations, so
-     * an earlier step that cannot be decrypted does not matter.
+     * The citations of the run's last recorded step. With the steps table it reads only that
+     * step's citations, so an earlier step that cannot be decrypted does not matter.
      */
     public function lastStepCitations(string $runId): CitationEvidence
     {

@@ -131,7 +131,9 @@ test('a cancellation requested while the job that ends a held run works cancels 
     LastStepRequiredChildScenarios::expectEnds($runId, $next, 'cancelled');
 });
 
-test('a top-level parallel run waits for a required child opened as its branches join (#638)', function (string $ending): void {
+/** A top-level parallel run whose branches have ended and whose join has not run. */
+function lastStepParallelRun(): string
+{
     CitingAgent::$calls = [];
     $runId = CitationParallelSwarm::make()->dispatchDurable('parallel-638')->runId;
     InStepWaitRetryScenarios::advance($runId, 0);
@@ -140,10 +142,16 @@ test('a top-level parallel run waits for a required child opened as its branches
         (new AdvanceDurableBranch($runId, $branchId))->handle(app(DurableSwarmManager::class));
     }
 
-    $calls = CitingAgent::$calls;
     DB::table('swarm_durable_outbox')->where('run_id', $runId)->delete();
     // Branch events of a top-level parallel run stay unsealed, held or not (#678).
     DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['durable_streaming' => true]);
+
+    return $runId;
+}
+
+test('a top-level parallel run waits for a required child opened as its branches join (#638)', function (string $ending): void {
+    $runId = lastStepParallelRun();
+    $calls = CitingAgent::$calls;
     $child = '';
     lastStepWhenRunning($runId, function (string $runId) use (&$child): void {
         $child = LastStepRequiredChildScenarios::openChild($runId);
@@ -172,6 +180,19 @@ test('a top-level parallel run waits for a required child opened as its branches
         expect($history['citations'])->toHaveCount(2);
     }
 })->with(['completed', 'failed']);
+
+test('a top-level parallel run whose required child fails as its branches join fails without its job throwing (#638)', function (): void {
+    $runId = lastStepParallelRun();
+    lastStepWhenRunning($runId, function (string $runId): void {
+        LastStepRequiredChildScenarios::endChild(LastStepRequiredChildScenarios::openChild($runId), 'failed');
+    });
+
+    InStepWaitRetryScenarios::advance($runId, (int) InStepWaitRetryScenarios::run($runId)['next_step_index']);
+
+    expect(InStepWaitRetryScenarios::run($runId)['status'])->toBe('failed')
+        ->and(InStepWaitRetryScenarios::history($runId)['status'])->toBe('failed')
+        ->and(LastStepRequiredChildScenarios::terminalEvents($runId))->toHaveCount(1);
+});
 
 test('a run that waited for its required child keeps the citations it would have completed with (#638)', function (string $swarm): void {
     $finish = function (bool $required) use ($swarm): array {

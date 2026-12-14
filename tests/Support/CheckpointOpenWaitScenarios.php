@@ -18,6 +18,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeStaticHierarchicalParallelInLoopSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetrySequentialSwarm;
 use Closure;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -231,6 +232,34 @@ final class CheckpointOpenWaitScenarios
         expect(InStepWaitRetryScenarios::run($runId)['current_node_id'])->not->toBeNull()
             ->and(InStepWaitRetryScenarios::stepEntries($runId, 2))->toBe(1);
         self::expectDispatchedOnceThenCompletes($runId, 2);
+    }
+
+    /**
+     * A run whose checkpoint cannot hold it, because its waits are not counted, does not go
+     * past a wait its step opened: it repeats the step once the wait closes and the step's
+     * lease has expired, as before.
+     */
+    public static function uncountedRunStopsAtItsWait(string $opens): void
+    {
+        config()->set('swarm.timeout', 86400);
+        $runId = self::sequentialAfterCheckpoint(static function (string $runId) use ($opens): void {
+            DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['open_wait_count' => null]);
+            $opens === 'child' ? self::openChild($runId, 'uncounted-child-'.$runId) : self::openWait($runId);
+        });
+
+        expect(InStepWaitRetryScenarios::run($runId)['status'])->toBe('waiting')
+            ->and((int) InStepWaitRetryScenarios::run($runId)['next_step_index'])->toBe(1)
+            ->and(InStepWaitRetryScenarios::stepEntries($runId, 2))->toBe(0)
+            ->and(self::$calls[FakeEditor::class] ?? 0)->toBe(0);
+
+        self::close($opens === 'child' ? 'child' : 'signal', $runId, 'uncounted-child-'.$runId);
+        Carbon::setTestNow(Carbon::now()->addHours(2));
+        InStepWaitRetryScenarios::finish($runId, 1);
+        Carbon::setTestNow();
+
+        expect(InStepWaitRetryScenarios::run($runId)['status'])->toBe('completed')
+            ->and(self::$calls[FakeWriter::class])->toBe(2, 'the step is repeated')
+            ->and(self::$calls[FakeEditor::class])->toBe(1, 'next agent calls');
     }
 
     /**

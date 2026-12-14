@@ -93,7 +93,8 @@ class DurableStepCheckpointCoordinator
         // native messages, then enters the durable boundary if one applies, then writes
         // the branch outbox entries (or holds) of a fan-out; with no fan-out and no
         // boundary entered, it writes the step outbox entry, or leaves the run waiting
-        // when a wait is still open (#658). Those writes roll back with a failed
+        // when a wait is still open (#658); a required child that has already failed gets a
+        // step entry in either case (#638). Those writes roll back with a failed
         // persistence attempt.
         $stepEntries = [];
         $branchEntries = [];

@@ -10,6 +10,7 @@ use BuiltByBerry\LaravelSwarm\Enums\CoordinationProfile;
 use BuiltByBerry\LaravelSwarm\Enums\ExecutionMode;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseContextStore;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\CitationEvidence;
 use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
@@ -140,14 +141,22 @@ class DurableRunContext
 
     /**
      * What a wait opener or closer passes syncDurableState() as its lease. A step of the run
-     * may be running, and its own history writes need the lease it holds (#638). A
-     * queued-hierarchical run's lease is its coordination lease, released here as before.
+     * may be running, and its own history writes need the lease it holds (#638).
+     *
+     * Null releases the history lease, as before, where keeping it would do harm. A
+     * queued-hierarchical run's lease is its coordination lease. A run whose checkpoint
+     * cannot hold it (another store, or a run that does not count its waits) would go past
+     * the open wait once its checkpoint commits; it repeats the step after the wait instead.
      *
      * @param  array<string, mixed>  $run
      */
     public function waitPublishLease(array $run): ?int
     {
-        return $this->isQueueHierarchicalParallel($run) ? null : DatabaseRunHistoryStore::KEEP_STEP_LEASE;
+        $keeps = ! $this->isQueueHierarchicalParallel($run)
+            && $this->durableRuns instanceof DatabaseDurableRunStore
+            && $this->durableRuns->countsOpenWaits((string) $run['run_id']);
+
+        return $keeps ? DatabaseRunHistoryStore::KEEP_STEP_LEASE : null;
     }
 
     public function lastStepCitations(string $runId): CitationEvidence
