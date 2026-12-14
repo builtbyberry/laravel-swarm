@@ -17,6 +17,7 @@ use BuiltByBerry\LaravelSwarm\Responses\SwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmStep;
 use BuiltByBerry\LaravelSwarm\Runners\DurableHierarchicalStepResult;
 use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
+use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\NativeAgentSettingsAttempt;
 use BuiltByBerry\LaravelSwarm\Support\NativeInputManager;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
@@ -123,7 +124,9 @@ class DurableRunTerminalHandler
             }
         }
         $response = new SwarmResponse(
-            citationEvidence: $citationEvidence ?? $step->citationEvidence ?? new CitationEvidence,
+            // With neither, the last step was checkpointed and the run waited for a required
+            // child before completing (#638): its citations are on its recorded step.
+            citationEvidence: $citationEvidence ?? $step->citationEvidence ?? $this->runs->lastStepCitations($runId),
             output: (string) ($context->data['last_output'] ?? $context->input),
             steps: $step !== null ? [$step] : [],
             usage: is_array($context->metadata['usage'] ?? null) ? $context->metadata['usage'] : [],
@@ -149,6 +152,8 @@ class DurableRunTerminalHandler
             // The pinned opt-in from the loaded run row (#310), as the checkpoints use.
             $sealFinalNode && (bool) ($run['durable_streaming'] ?? false),
         );
+        // complete() merged what wait closers committed into the context; the event says the same.
+        $capturedResponse = DurableCloserOutcomes::inResponse($capturedResponse, $context);
         $this->children->markChildTerminalIfNeeded($runId, 'completed', $capturedResponse->output, null);
 
         $this->events->dispatch(new SwarmCompleted(

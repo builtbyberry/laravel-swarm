@@ -10,12 +10,14 @@ use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableNativeStepResults;
 use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException;
+use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmOpenException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmStep;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableNodeStreamRecorder;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRunContext;
+use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Illuminate\Database\Connection;
@@ -101,6 +103,7 @@ class DurableRunRecorder
     {
         $this->connection->transaction(function () use ($runId, $token, $context): void {
             $this->durableRuns->markPaused($runId, $token);
+            $this->runs->mergeCloserOutcomes($context);
             $this->historyStore->syncDurableState($runId, 'paused', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false);
         });
         $this->audit->emit('durable.paused', [
@@ -113,9 +116,22 @@ class DurableRunRecorder
         ]);
     }
 
+    /**
+     * Complete the run, unless a child it requires decides otherwise. That is settled here,
+     * with the run row held and before anything is written, so a child that is opened or
+     * ends while the last step finishes is never missed (#638).
+     *
+     * @throws RequiredChildSwarmFailedException a required child failed or was cancelled
+     * @throws RequiredChildSwarmOpenException a required child has not ended
+     */
     public function complete(string $runId, string $token, RunContext $context, SwarmResponse $capturedResponse, int $stepLeaseSeconds, ?SwarmStep $step = null, ?callable $withTransaction = null, bool $durableStreaming = false): void
     {
         $this->connection->transaction(function () use ($runId, $token, $context, $capturedResponse, $stepLeaseSeconds, $step, $withTransaction, $durableStreaming): void {
+            $this->lockOwnedRun($runId, $token);
+            $this->assertNoRequiredChildOutstanding($runId);
+            // A wait may have closed since the step wrote its context (#638).
+            $this->runs->mergeCloserOutcomes($context);
+            $capturedResponse = DurableCloserOutcomes::inResponse($capturedResponse, $context);
             $this->persistStepArtifacts($runId, $step);
             $this->durableRuns->markCompleted($runId, $token);
             $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
@@ -174,6 +190,9 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $result, $step, $withTransaction, $durableStreaming): void {
             // The run row first, then context and history (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
+            $waitsUncounted = $this->waitsUncounted($runId);
+            // A wait may have closed since the step wrote its context (#638).
+            $this->runs->mergeCloserOutcomes($context);
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
                 ? 'checkpointHierarchicalStepWithNativeResult'
                 : 'checkpointHierarchicalStep';
@@ -211,7 +230,7 @@ class DurableRunRecorder
             // would prematurely seal a concurrent sibling's in-flight window.
             $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
             if ($withTransaction !== null) {
-                ($withTransaction)();
+                ($withTransaction)($waitsUncounted);
             }
         }, attempts: 3);
         $this->audit->emit('durable.checkpointed_hierarchical', [
@@ -230,6 +249,9 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $durableStreaming, $withTransaction): void {
             // The run row before the history row (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
+            $waitsUncounted = $this->waitsUncounted($runId);
+            // A wait may have closed since the step wrote its context (#638).
+            $this->runs->mergeCloserOutcomes($context);
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
             $this->durableRuns->releaseForNextStep($runId, $token, $nextStepIndex);
             // Seal the just-committed node's streamed events in the SAME lease-fenced
@@ -241,7 +263,7 @@ class DurableRunRecorder
             // not re-hydrate the run just to read one bool. No-op unless it pinned on.
             $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
             if ($withTransaction !== null) {
-                ($withTransaction)();
+                ($withTransaction)($waitsUncounted);
             }
         }, attempts: 3);
         $this->audit->emit('durable.checkpointed', [
@@ -258,7 +280,8 @@ class DurableRunRecorder
     /**
      * Keep a run that has just checkpointed waiting while one of its waits is open, and
      * publish that to its history. Returns whether the run is held; a held run's next step
-     * is dispatched by the close of its last open wait, not by this checkpoint (#658).
+     * is dispatched by the close of its last open wait, not by this checkpoint (#658). Not
+     * called once a required child has failed (#638).
      *
      * Called inside the checkpoint transaction, after the cursor is written. A run on any
      * store but the bundled one is never held.
@@ -269,9 +292,84 @@ class DurableRunRecorder
             return false;
         }
 
-        $this->historyStore->syncDurableState($runId, 'waiting', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false);
+        $this->publishHeld($runId, $context);
 
         return true;
+    }
+
+    /**
+     * holdForOpenWait() for a run that does not count its waits (#638).
+     */
+    public function holdUncountedRun(string $runId, RunContext $context): bool
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || ! $this->durableRuns->holdUncountedRun($runId)) {
+            return false;
+        }
+
+        $this->publishHeld($runId, $context);
+
+        return true;
+    }
+
+    /**
+     * holdForOpenWait() for a run whose last step is saved and that still waits for a
+     * required child (#638).
+     */
+    public function holdForRequiredChild(string $runId, RunContext $context): bool
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || ! $this->durableRuns->holdForRequiredChild($runId)) {
+            return false;
+        }
+
+        $this->publishHeld($runId, $context);
+
+        return true;
+    }
+
+    private function publishHeld(string $runId, RunContext $context): void
+    {
+        $this->historyStore->syncDurableState($runId, 'waiting', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false);
+    }
+
+    /**
+     * The first required child of the run that failed or was cancelled. Only the bundled
+     * store can require a child.
+     *
+     * @return array{child_run_id: string, child_swarm_class: string, status: 'failed'|'cancelled'}|null
+     */
+    public function failedRequiredChild(string $runId): ?array
+    {
+        return $this->durableRuns instanceof DatabaseDurableRunStore ? $this->durableRuns->failedRequiredChild($runId) : null;
+    }
+
+    /**
+     * Whether the run was published as waiting while its step ran, and does not count its
+     * waits, so that holdForOpenWait() would not hold it (#638). Read before the checkpoint
+     * writes the run and its history. A wait opened before the step, or through the store
+     * alone, publishes nothing, and does not by itself hold such a run.
+     */
+    private function waitsUncounted(string $runId): bool
+    {
+        return $this->durableRuns instanceof DatabaseDurableRunStore
+            && $this->durableRuns->waitsUncounted($runId)
+            && $this->historyStore->isPublishedAsWaiting($runId);
+    }
+
+    private function assertNoRequiredChildOutstanding(string $runId): void
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore) {
+            return;
+        }
+
+        $child = $this->durableRuns->failedRequiredChild($runId);
+
+        if ($child !== null) {
+            throw new RequiredChildSwarmFailedException($child['child_run_id'], $child['child_swarm_class'], $child['status']);
+        }
+
+        if ($this->durableRuns->awaitsRequiredChild($runId)) {
+            throw new RequiredChildSwarmOpenException($runId);
+        }
     }
 
     /**

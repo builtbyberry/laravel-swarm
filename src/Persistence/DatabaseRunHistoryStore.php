@@ -45,6 +45,13 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
     use ConfirmsHeldLease;
     use InteractsWithJsonColumns;
 
+    /**
+     * The $leaseSeconds of a syncDurableState() write that leaves the step's lease alone.
+     *
+     * @internal
+     */
+    public const KEEP_STEP_LEASE = -1;
+
     protected CitationEvidenceCodec $citations;
 
     protected NativeStepResultCodec $nativeResults;
@@ -530,6 +537,21 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
     }
 
     /**
+     * Whether the run's history says it is waiting.
+     *
+     * @internal
+     */
+    public function isPublishedAsWaiting(string $runId): bool
+    {
+        return $this->table()->useWritePdo()->where('run_id', $runId)->where('status', 'waiting')->exists();
+    }
+
+    /**
+     * With an execution token, the write is guarded by the step's lease. Without one it is
+     * not, and it ends that lease: the row is owned by nobody afterwards. Pass
+     * KEEP_STEP_LEASE as $leaseSeconds to publish a wait that opened or closed while a step
+     * may be running, and leave the lease to that step (#638).
+     *
      * @param  array<string, mixed>  $metadata
      */
     public function syncDurableState(string $runId, string $status, RunContext $context, array $metadata, int $ttlSeconds, bool $finished, ?string $executionToken = null, ?int $leaseSeconds = null): void
@@ -547,8 +569,10 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
         }
 
         if ($executionToken === null) {
-            $values['execution_token'] = null;
-            $values['leased_until'] = null;
+            if ($leaseSeconds !== self::KEEP_STEP_LEASE) {
+                $values['execution_token'] = null;
+                $values['leased_until'] = null;
+            }
 
             if ($status === 'cancelled') {
                 // A cancelled run settles as neither completion nor failure: drop its
@@ -948,6 +972,25 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
         if (! $this->connection->getSchemaBuilder()->hasColumns($table, ['execution_token', 'leased_until'])) {
             throw new MissingQueueLeaseSchemaException('Database-backed queued swarms require [execution_token] and [leased_until] columns on the history table.');
         }
+    }
+
+    /**
+     * The citations of the run's last recorded step. With the steps table it reads only that
+     * step's citations, so an earlier step that cannot be decrypted does not matter.
+     */
+    public function lastStepCitations(string $runId): CitationEvidence
+    {
+        if (! $this->hasNormalizedStepTable()) {
+            $steps = $this->find($runId)['steps'] ?? [];
+
+            return CitationEvidence::fromArray($steps === [] ? [] : $steps[array_key_last($steps)]);
+        }
+
+        return $this->citations->decode($this->stepTable()
+            ->useWritePdo()
+            ->where('run_id', $runId)
+            ->orderByDesc('step_index')
+            ->value('citation_evidence'));
     }
 
     public function assertCitationStorageReady(): void

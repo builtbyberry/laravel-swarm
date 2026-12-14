@@ -264,9 +264,9 @@ test('cross-process: a signal committed inside the builder\'s snapshot reaches t
 
 /*
  * R4 fail / cancel: the recorder settles the run from a context read before the wait
- * closed, under the durable lease the closer does not touch. The wait is open before the
- * terminal transaction's first read, so the history is already tokenless while the
- * durable lease is valid; the terminal transaction then reads the context row before the
+ * closed, under the durable lease the closer does not touch. The test takes only the
+ * durable lease and no step has marked the history running, so the history has no token;
+ * the terminal transaction then reads the context row before the
  * closer commits (on MySQL that fixes its snapshot), then markFailed() / markCancelled()
  * and the merge run.
  */

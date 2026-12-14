@@ -237,15 +237,19 @@ final class PausedWaitWorker
         return ['outcome' => 'created-closed'];
     }
 
-    public static function checkpoint(string $runId, string $dir): array
+    public static function checkpoint(string $runId, string $dir, bool $waitInStep = false): array
     {
         self::boot();
         if (DB::connection()->transactionLevel() !== 0) {
             throw new RuntimeException('G3 checkpoint must have no application transaction.');
         }
         // Avoid the existing MySQL same-second history lease issue.
-        FakeResearcher::fake(static function (): string {
+        FakeResearcher::fake(static function () use ($runId, $waitInStep): string {
             usleep(1_100_000);
+
+            if ($waitInStep) {
+                app(DurableSwarmManager::class)->wait($runId, 'approval_received');
+            }
 
             return 'research';
         });
@@ -297,11 +301,8 @@ final class PausedWaitWorker
         });
         $manager = app(DurableSwarmManager::class);
         $blocked = false;
-        $manager->beforeStepCheckpointForTesting(static function () use ($store, $runId, $dir, &$blocked): void {
-            // Open the closer's wait through the store, not DurableSwarmManager::wait():
-            // the manager also syncs history without the step's token, which drops the
-            // step's own checkpoint (release finding WAIT-IN-STEP-DROPS-CHECKPOINT).
-            $store->createWait($runId, 'legacy');
+        $manager->beforeStepCheckpointForTesting(static function () use ($manager, $store, $runId, $dir, &$blocked): void {
+            $manager->wait($runId, 'legacy');
             $store->beforeSync = static function () use ($dir, &$blocked): void {
                 LockBarrier::signal($dir, 'boundary-inserted');
                 $blocked = LockBarrier::awaitBlockedBy((int) LockBarrier::await($dir, 'closer-id'), LockBarrier::connectionId());

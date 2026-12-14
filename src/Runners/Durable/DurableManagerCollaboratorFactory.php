@@ -303,6 +303,7 @@ class DurableManagerCollaboratorFactory
             'checkpoints' => $checkpointCoordinator,
             'outbox' => $outbox,
             'eager' => $eager,
+            'recorder' => $recorder,
         ]);
         $branchAdvancer = $this->application->makeWith(DurableBranchAdvancer::class, [
             'durableRuns' => $durableRuns,

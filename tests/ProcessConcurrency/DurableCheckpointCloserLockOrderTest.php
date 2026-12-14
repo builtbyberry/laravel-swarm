@@ -27,10 +27,8 @@ use Illuminate\Support\Str;
  * context and history rows it publishes to.
  *
  * Two workers run through the process concurrency driver. The checkpoint worker runs the
- * real step job; before its checkpoint transaction begins, a wait is opened on the run
- * through the store, so the step still holds its history lease
- * (CheckpointCloserWorker::openWaitKeepingHistoryLease() says when that is the case), and
- * the checkpoint then pauses inside its transaction at the entry of its cursor write until
+ * real step job; before its checkpoint transaction begins, a wait is opened on the run,
+ * and the checkpoint then pauses inside its transaction at the entry of its cursor write until
  * LockBarrier reads, from the engine's own lock-wait view, that the closer is blocked on a
  * lock the checkpoint holds. Both workers count their outermost transactions and keep
  * their logged warnings, so a deadlock victim is seen even when the checkpoint's
@@ -93,6 +91,16 @@ function checkpointCloserRace(string $runId, string $closer, ?string $childRunId
         checkpointCloserCheckpoint($runId, $closer, $childRunId, $dir),
         checkpointCloserCloser($runId, $closer, $childRunId, $dir),
     ]);
+}
+
+function checkpointDuringOpen(string $runId, string $dir): Closure
+{
+    return static fn (): array => CheckpointCloserWorker::checkpointDuringOpen($runId, 0, $dir);
+}
+
+function openDuringCheckpoint(string $runId, string $dir): Closure
+{
+    return static fn (): bool => CheckpointCloserWorker::openDuringCheckpoint($runId, $dir);
 }
 
 /**
@@ -210,3 +218,20 @@ test('a wait closer arriving while a step checkpoints waits on the run row: no d
     expect(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('status'))->toBe('pending')
         ->and(InStepWaitRetryScenarios::stepEntries($runId, 1))->toBe($closer === 'timeout' ? 0 : 1);
 })->with('checkpoint-closer-topologies')->with(StepCloserOutcomes::closers());
+
+test('a step checkpointing while another process opens a wait does not go past it (#638)', function (Closure $dispatch, bool $counted): void {
+    $runId = $dispatch();
+    if (! $counted) {
+        DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['open_wait_count' => null]);
+    }
+    $dir = checkpointCloserDir();
+
+    [$run, $checkpointBlocked] = app(ConcurrencyManager::class)->driver('process')->run([
+        checkpointDuringOpen($runId, $dir),
+        openDuringCheckpoint($runId, $dir),
+    ]);
+
+    expect($run)->toBe(['status' => 'waiting', 'next_step_index' => 1])
+        ->and($checkpointBlocked)->toBeTrue('the checkpoint waits for the opener to publish')
+        ->and(InStepWaitRetryScenarios::stepEntries($runId, 1))->toBe(0);
+})->with('checkpoint-closer-topologies')->with(['waits counted' => true, 'waits not counted' => false]);

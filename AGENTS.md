@@ -163,6 +163,25 @@ When making an intentional tradeoff (for example replay provenance or redaction
 shape), record the chosen option, rejected option, rationale, and test/doc
 updates in the PR notes or changelog entry.
 
+### Keeping Fix Rounds Short
+
+#638 passed its first independent check, then needed four more versions of one small
+rule, for runs that do not count their waits. Each version patched the last one. These
+rules come from that:
+
+- **Question a special case before building around it.** List every kind of run the rule
+  touches and every place that reads or writes the state, and say why this kind differs.
+  If the reason is an earlier limit and not a requirement, remove the special case. In
+  #638 that removal was the fix, and it left less code.
+- **An existing test that has to change is a warning.** Run the original on the old code
+  first. Changing how a test sets up its case, so that it passes, hid this regression.
+- **After a fix, run the area's tests before committing**, not only the closest file. For
+  durable changes: `vendor/bin/pest tests/Feature/Durable*Test.php`.
+- **Order the expensive checks.** Area tests first, then the independent check, then the
+  full suites once, on the version that passed it.
+- **Stop at the second rejection.** Do not patch again. Find what the rejections have in
+  common, then simplify or take the decision to the maintainer.
+
 ## Release Workflow
 
 Releases are session-shaped: a thematic group of work ships as one tagged release, not one issue per patch. The branching and PR layout below reflects what the v0.5.x and v0.6.x lines actually used; follow it for every release unless the maintainer says otherwise.
@@ -229,6 +248,11 @@ For parallel or hierarchical **concurrency** changes, also run
 real `process` driver cannot run). Continuous integration uses
 `composer test:process-concurrency:ci`, which fails the build if any test in
 that lane is skipped.
+
+Give each concurrent `composer test:process-concurrency:real-db` run its own database
+server; a separate database on one server is not enough. The MySQL lock tests read a
+server-wide list of transactions, and another client polling it makes them fail as if
+nothing were blocked.
 
 The package `TestCase` sets `swarm.capture.*` to **true** and `swarm.persistence.encrypt_at_rest` to **false** so the suite exercises full persisted payloads without coupling every test to the conservative production defaults.
 

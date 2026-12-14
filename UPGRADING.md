@@ -139,7 +139,9 @@ grace period have passed, so expect `SwarmFailed`, and any registered `catch` ca
 old runs after upgrading. A parent waiting on one as a child swarm is told and continues, or
 fails if it is past its own deadline.
 
-**Custom stores.** The `DurableRunStore` contract is unchanged. A subclass of the
+**Custom stores.** The `DurableRunStore` methods are unchanged. A `waitForBranches()` that
+merges the metadata written by wait closers itself must now also keep
+`durable_dispatched_child_swarms` (#638). A subclass of the
 bundled database store that overrides `createChildRun()` should call the parent.
 A subclass that overrides `undispatchedChildRuns()`, `childRuns()`,
 `childRunForChild()` or `parentsWaitingOnTerminalChildren()` should know that recovery,
@@ -175,9 +177,24 @@ The run's deadline (`swarm.timeout`, 300 seconds by default, or `#[Timeout]`) co
 its start, time held included. A run released after its deadline fails as timed out at its
 next step.
 
-Only the bundled database store and its subclasses hold the run. With a custom or
-decorating `DurableRunStore`, the checkpoint queues the next step as before. So does a run
-whose `open_wait_count` is `NULL`, which the package no longer counts.
+A wait opened by `wait()` or `dispatchChildSwarm()` while a step is running now holds the
+run the same way, after the step's result is saved (#638). Earlier versions dropped that
+result and ran the step again. If a step opened a wait only because it would be run again
+afterwards, move the work that follows the wait into the next step.
+
+**A wait or an ordinary child opened by the run's last step does not hold it.** The run
+completes at once, and `SwarmCompleted` is dispatched before the wait closes. Earlier
+versions left such a run `waiting` and repeated the step later. If the run must not
+complete before an approval, open the wait in an earlier step. For a child, dispatch it
+with `required: true` (#716): the run then waits for it.
+
+Only the bundled database store and its subclasses hold the run. Nothing changes with a
+custom or decorating `DurableRunStore`: a checkpoint still queues the next step while an
+earlier wait is open, and a step that opens a wait while it runs is still repeated after
+it. A run whose `open_wait_count` is `NULL`, which the package no longer counts, is held for
+a wait opened by `wait()` or `dispatchChildSwarm()` while its step runs. A wait opened
+before the step does not hold it by itself: the checkpoint still queues the next step,
+except after the last step, when the run waits for a required child.
 
 To find these runs after upgrading, list the unfinished runs that have an open wait with
 no timeout (adjust the table names to your configuration). One that is `pending` or

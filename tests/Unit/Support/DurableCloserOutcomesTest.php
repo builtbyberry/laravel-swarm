@@ -60,6 +60,15 @@ test('the row wins for the same wait, an entry only the step holds is kept, and 
         ]);
 });
 
+test('a child dispatched while the step ran stays recorded as dispatched (#638)', function (): void {
+    $context = closerOutcomesContext();
+    $context->mergeMetadata(['durable_dispatched_child_swarms' => ['before' => true]]);
+
+    DurableCloserOutcomes::mergeInto($context, ['durable_dispatched_child_swarms' => ['before' => true, 'in-step' => true]]);
+
+    expect($context->metadata['durable_dispatched_child_swarms'])->toBe(['before' => true, 'in-step' => true]);
+});
+
 test('nothing outside the closer keys is taken from the row', function (): void {
     $context = closerOutcomesContext();
 
@@ -67,14 +76,12 @@ test('nothing outside the closer keys is taken from the row', function (): void 
         'completed_steps' => 1,
         'step_marker' => 'from-the-row',
         'row_marker' => 'only-in-the-row',
-        'durable_dispatched_child_swarms' => ['0' => true],
         'durable_child_runs' => ['child-1' => ['status' => 'completed', 'child_swarm_class' => 'ChildSwarm']],
     ]);
 
     expect($context->metadata['completed_steps'])->toBe(2)
         ->and($context->metadata['step_marker'])->toBe('kept-by-the-step')
         ->and($context->metadata)->not->toHaveKey('row_marker')
-        ->and($context->metadata)->not->toHaveKey('durable_dispatched_child_swarms')
         ->and($context->data)->toBe(['last_output' => 'step-output', 'steps' => 2])
         ->and($context->input)->toBe('closer-outcomes-task')
         ->and(array_map(fn (SwarmArtifact $artifact): string => $artifact->name, $context->artifacts))->toBe(['step-artifact']);

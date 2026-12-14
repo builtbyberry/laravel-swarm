@@ -10,8 +10,10 @@ use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException;
+use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmOpenException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Runners\DurableHierarchicalStepResult;
+use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
 use BuiltByBerry\LaravelSwarm\Runners\NativeOutcomeValidator;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
@@ -42,6 +44,7 @@ class DurableStepAdvancer
         protected DurableOutbox $outbox,
         protected LoggerInterface $logger,
         protected DurableEagerDispatcher $eager,
+        protected DurableRunRecorder $recorder,
     ) {}
 
     /**
@@ -179,10 +182,25 @@ class DurableStepAdvancer
 
         [$swarm, $state] = $this->executionBuilder->build($run, $token, $context, $expectedStepIndex, $stepLeaseSeconds);
         $hierarchicalResult = null;
+        $step = null;
+
+        // The last step is already checkpointed, and the run has only waited for a required
+        // child since: this job completes it and runs no agent (#638). A hierarchical
+        // plan's route cursor says the same for its run.
+        $isFinishing = $run['topology'] === Topology::Sequential->value && $expectedStepIndex >= (int) $run['total_steps'];
+        $holdForRequiredChild = fn (): bool => $this->recorder->holdForRequiredChild($runId, $context);
 
         try {
             if ($run['topology'] === Topology::Parallel->value) {
-                $this->parallel->advance($state, $run, $token, $stepLeaseSeconds, $expectedStepIndex);
+                try {
+                    $this->parallel->advance($state, $run, $token, $stepLeaseSeconds, $expectedStepIndex);
+                } catch (RequiredChildSwarmFailedException) {
+                    $this->endForRequiredChild($run, $token, $context, $stepLeaseSeconds);
+                } catch (RequiredChildSwarmOpenException) {
+                    // The cursor stays at the join, which runs no agent when it runs again.
+                    // Top-level parallel branch events stay unsealed, as documented.
+                    $this->checkpoints->checkpointAndDispatch([...$run, 'durable_streaming' => false], $swarm, $token, $context, $stepLeaseSeconds, $expectedStepIndex, null, null, $holdForRequiredChild, $state->nativeSettingsAttempt);
+                }
 
                 return;
             }
@@ -203,7 +221,7 @@ class DurableStepAdvancer
                 }
 
                 $step = $hierarchicalResult->step;
-            } else {
+            } elseif (! $isFinishing) {
                 // The attempt epoch is the run's recovery count, bumped before any
                 // recovery/retry re-dispatch — so a re-executed node streams under a
                 // strictly higher epoch than its crashed attempt (#298 F2). The
@@ -272,19 +290,27 @@ class DurableStepAdvancer
 
         $nextStepIndex = $hierarchicalResult !== null && $hierarchicalResult->nextStepIndex !== null
             ? $hierarchicalResult->nextStepIndex
-            : $expectedStepIndex + 1;
+            : ($isFinishing ? $expectedStepIndex : $expectedStepIndex + 1);
         $isComplete = in_array($run['topology'], [Topology::Hierarchical->value, Topology::StaticHierarchical->value], true)
             ? $hierarchicalResult?->complete === true
             : $nextStepIndex >= (int) $run['total_steps'];
 
         if ($isComplete) {
             try {
-                $this->terminal->completeRun($run, $token, $context, $stepLeaseSeconds, $step ?? null, $hierarchicalResult, nativeSettingsAttempt: $state->nativeSettingsAttempt, sealFinalNode: true);
+                $this->terminal->completeRun($run, $token, $context, $stepLeaseSeconds, $step, $hierarchicalResult, nativeSettingsAttempt: $state->nativeSettingsAttempt, sealFinalNode: true);
+
+                return;
             } catch (LostDurableLeaseException|LostSwarmLeaseException) {
                 return;
-            }
+            } catch (RequiredChildSwarmFailedException) {
+                $this->endForRequiredChild($run, $token, $context, $stepLeaseSeconds);
 
-            return;
+                return;
+            } catch (RequiredChildSwarmOpenException) {
+                // Save the last step below and wait for the child. Declared waits and
+                // children are still not entered after a last step.
+                $enterDurableBoundary = $holdForRequiredChild;
+            }
         }
 
         try {
@@ -296,7 +322,7 @@ class DurableStepAdvancer
                 $stepLeaseSeconds,
                 $nextStepIndex,
                 $hierarchicalResult,
-                $step ?? null,
+                $step,
                 $enterDurableBoundary,
                 $state->nativeSettingsAttempt,
             );

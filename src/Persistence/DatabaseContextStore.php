@@ -103,8 +103,8 @@ class DatabaseContextStore implements ContextStore
     /**
      * Read only the context row's metadata, with the same locking read as
      * findForUpdate(), and decode it exactly as hydrateContextRow() decodes it. A durable
-     * step merges what wait closers committed (signal payloads, wait outcomes, child
-     * statuses) from it before writing its own context back (#652). It reads nothing
+     * step merges what others committed meanwhile (DurableCloserOutcomes::KEYS) from it
+     * before writing its own context back (#652). It reads nothing
      * else: no input decrypt, no data or artifacts decode, so a row whose input cannot
      * be decrypted does not stop a terminal write that only needs the metadata.
      *
