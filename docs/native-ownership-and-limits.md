@@ -137,7 +137,7 @@ returned to the model as a failed tool result instead of ending the run. Below
   `laravel/ai`'s `@internal` wrapper, which does not exist before 1.4. Proven by
   `tests/Feature/Adoption/NativeToolFailurePropagationTest.php`.
 - **The limit.** Setting `swarm.native_tool_failure_policy` to `recover` opts into
-  the native behavior, and on `laravel/ai` >= 1.4 it does exactly that. On 1.0–1.3
+  the native behavior, and on `laravel/ai` >= 1.4 it does exactly that. On 1.3
   there is nothing to defer to, so `recover` is indistinguishable from
   `propagate`. Swarm does **not** synthesise recovery below 1.4: doing so would
   reimplement a native capability behind the package's own API, which is the

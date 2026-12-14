@@ -38,7 +38,12 @@ declared minimum is the oldest release Composer will install. See the
 
 - **Default models are newer (1.1.0 and 1.2.0).** An agent that names no model now uses
   its provider's new default, which can change its output and cost. To keep a model,
-  name it on the agent or under that provider's `models` in `config/ai.php`.
+  name it on the agent, or set that provider's `models.text.default` in `config/ai.php`
+  (for Azure, `deployment`).
+- **A provider tool the provider does not support is skipped (1.1.0).** Most providers
+  used to throw before sending the request; now the request goes out without that tool.
+  If you need it refused, check it in your own code; see
+  [native capabilities](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/native-capabilities.md).
 - **A file attached by URL is refused if it is on a private or internal address
   (1.0.1).** This applies when your application downloads the file. List hosts you trust
   in `ai.remote_files.allowed_hosts`.

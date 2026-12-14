@@ -86,7 +86,9 @@ new floor, not to add an advisory ignore. The floors live in the
 `illuminate/concurrency` and `laravel/ai` constraints in `composer.json`, the
 `laravel/ai` version in the lowest install step of `tests.yml`, the expected
 constraints and the exact versions and commits in `verify-adoption-dependencies.php`,
-the fixtures in `tests/Unit/Adoption/DependencyProofTest.php`, the requirements
+the fixtures in `tests/Unit/Adoption/DependencyProofTest.php`, the `laravel/ai`
+version and commit in `tests/Feature/Adoption/NativeApprovalRecoveryProofTest.php`
+and `docs/native-approval-recovery-proof.md`, the requirements
 lines in `README.md` and `docs/getting-started.md`, and a new `UPGRADING.md`
 section; move them together.
 

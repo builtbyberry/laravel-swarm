@@ -145,7 +145,7 @@ alive at the first level on 1.4.1+: set `recover`, or hold `laravel/ai` at 1.4.0
 ### When `propagate` does not apply
 
 `propagate` is implemented by a wildcard `ToolFailed` listener that rethrows from
-inside `laravel/ai`'s own catch block, which is the program point where 1.0–1.3
+inside `laravel/ai`'s own catch block, which is the program point where 1.3
 failed. It therefore holds **only while that event dispatch reaches Swarm's
 listener.** On `laravel/ai` >= 1.4, two things leave `laravel/ai`'s recovery in
 place regardless of the configured policy:
