@@ -162,8 +162,10 @@ while the run is held, and is set again when its next step starts.
 
 This applies only when the checkpoint commits. If `wait()` or `dispatchChildSwarm()`
 is called on a run while one of its steps is running, that step's checkpoint is not
-saved: the run waits at the same step, and the step runs again after the wait closes
-(#638).
+saved and the run waits at the same step (#638). After the wait closes, that step can
+run again only once its lease (`swarm.durable.step_timeout`) has expired. If the run's
+deadline (`swarm.timeout` or `#[Timeout]`) has passed by then, as it has with the
+default settings, the run fails as timed out instead.
 
 A boundary persistence failure rolls
 back the checkpoint, so retry/recovery can re-run the agent step and spend its
