@@ -175,9 +175,15 @@ The run's deadline (`swarm.timeout`, 300 seconds by default, or `#[Timeout]`) co
 its start, time held included. A run released after its deadline fails as timed out at its
 next step.
 
+A wait opened by `wait()` or `dispatchChildSwarm()` while a step is running now holds the
+run the same way, after the step's result is saved (#638). Earlier versions dropped that
+result and ran the step again. If a step opened a wait only because it would be run again
+afterwards, move the work that follows the wait into the next step.
+
 Only the bundled database store and its subclasses hold the run. With a custom or
 decorating `DurableRunStore`, the checkpoint queues the next step as before. So does a run
-whose `open_wait_count` is `NULL`, which the package no longer counts.
+whose `open_wait_count` is `NULL`, which the package no longer counts, unless it has
+finished its last step and waits only for a required child.
 
 To find these runs after upgrading, list the unfinished runs that have an open wait with
 no timeout (adjust the table names to your configuration). One that is `pending` or

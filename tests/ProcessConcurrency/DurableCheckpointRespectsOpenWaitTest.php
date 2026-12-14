@@ -63,6 +63,10 @@ test('real engine: a required child that fails fails a parent held by another wa
     CheckpointOpenWaitScenarios::requiredChildFails();
 });
 
+test('real engine: a required child that fails before its parent checkpoints fails a parent left waiting (#638)', function (bool $declaredWait): void {
+    CheckpointOpenWaitScenarios::requiredChildFailsBeforeCheckpoint($declaredWait);
+})->with(['another wait the step opened' => false, 'a wait the swarm declares' => true]);
+
 test('real engine: a run already moved past an open wait is held at its next checkpoint, and a signal with a new key releases it (#658)', function (): void {
     CheckpointOpenWaitScenarios::waitLeftOpenBeforeUpgrade();
 });

@@ -160,6 +160,14 @@ A required child that completes changes nothing.
 The parent's other children keep running when it fails. Cancel them yourself if they are
 no longer needed.
 
+If the parent's **last** step dispatches a required child, that step's result is saved and
+the parent waits for the child before it completes. When the child completes, so does the
+parent, with the result it already had: no agent runs again. A top-level parallel parent
+waits the same way. While it waits for the child, the parent also waits for any other wait
+still open on it, and the time counts against its deadline (`swarm.timeout`, 300 seconds by
+default, or `#[Timeout]`): set a deadline long enough for the child.
+A child that is not required does not hold a parent that has no step left.
+
 A child dispatched more than once under one run ID is required if any of those dispatches
 said so. A required child that could not be started has failed: dispatching it again does
 not save the parent. Sending the signal `child:<child-run-id>` to the parent by hand closes the wait

@@ -602,7 +602,7 @@ class DurableRecoveryCoordinator
                 $outcomes[$waitName] = ['status' => 'timed_out', 'payload' => null, 'timed_out' => true];
                 $context->mergeMetadata(['durable_wait_outcomes' => $outcomes]);
                 $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
-                $this->historyStore->syncDurableState($wait['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
+                $this->historyStore->syncDurableState($wait['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($updated));
 
                 return $updated;
             }),

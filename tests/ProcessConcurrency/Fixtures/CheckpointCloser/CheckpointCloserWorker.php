@@ -8,6 +8,7 @@ use ArrayObject;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
+use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeHierarchicalCoordinator;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
@@ -52,8 +53,7 @@ final class CheckpointCloserWorker
 
     /**
      * Run step $step of the run through the real step job. Once the step has run and
-     * before its checkpoint transaction begins, a wait is opened on the run through the
-     * store, so the step keeps its history lease (see openWaitKeepingHistoryLease()). The
+     * before its checkpoint transaction begins, a wait is opened on the run. The
      * checkpoint then pauses at the entry of its cursor write, inside its transaction,
      * until the closer is observed blocked on a lock it holds.
      *
@@ -71,7 +71,7 @@ final class CheckpointCloserWorker
         $locks = null;
 
         $manager->beforeStepCheckpointForTesting(static function () use ($runId, $closer, $childRunId, $transactions): void {
-            self::openWaitKeepingHistoryLease($runId, $closer, $childRunId);
+            self::openWait($runId, $closer, $childRunId);
             $transactions['armed'] = true;
         });
         $manager->afterStepCheckpointForTesting(static function () use ($transactions): void {
@@ -157,7 +157,7 @@ final class CheckpointCloserWorker
         self::fakeAgents();
         $manager = app(DurableSwarmManager::class);
         $manager->beforeStepCheckpointForTesting(static function () use ($runId, $dir): void {
-            self::openWaitKeepingHistoryLease($runId, 'signal', null);
+            self::openWait($runId, 'signal', null);
             LockBarrier::signal($dir, 'wait-open');
             LockBarrier::await($dir, 'snapshot-taken', 30.0);
         });
@@ -201,25 +201,21 @@ final class CheckpointCloserWorker
     }
 
     /**
-     * Open the closer's wait on the running step's run through the store, not through
-     * DurableSwarmManager::wait() or dispatchChildSwarm(): those clear the history lease
-     * right after the wait commits, and a checkpoint that has lost it is dropped at its
-     * history write (#638). This is the state in which a step's checkpoint still holds its
-     * history lease with a wait open, as it does in the window between wait()'s wait
-     * commit and its history write.
+     * Open the closer's wait on the running step's run, as application code does: the step
+     * keeps its history lease and its checkpoint commits (#638).
      */
-    public static function openWaitKeepingHistoryLease(string $runId, string $closer, ?string $childRunId): void
+    public static function openWait(string $runId, string $closer, ?string $childRunId): void
     {
-        $store = app(DurableRunStore::class);
+        $manager = app(DurableSwarmManager::class);
 
         if ($closer === 'signal') {
-            $store->createWait($runId, self::WAIT);
+            $manager->wait($runId, self::WAIT);
 
             return;
         }
 
         if ($closer === 'timeout') {
-            $store->createWait($runId, self::WAIT, timeoutSeconds: 60);
+            $manager->wait($runId, self::WAIT, timeoutSeconds: 60);
             $past = now('UTC')->subMinute();
             DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', self::WAIT)->update(['timeout_at' => $past]);
             DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['wait_timeout_at' => $past]);
@@ -227,17 +223,8 @@ final class CheckpointCloserWorker
             return;
         }
 
-        $waitName = self::waitName($closer, $childRunId);
-        $store->createWait($runId, $waitName);
-        $store->createChildRun($runId, (string) $childRunId, FakeSequentialSwarm::class, $waitName, [
-            'run_id' => $childRunId,
-            'input' => 'child-task',
-            'data' => [],
-            'metadata' => [],
-            'artifacts' => [],
-        ]);
-        $store->markChildRunDispatched((string) $childRunId);
-        $store->updateChildRun((string) $childRunId, 'completed', 'child-out');
+        $manager->dispatchChildSwarm($runId, FakeSequentialSwarm::class, RunContext::from('child-task', (string) $childRunId));
+        app(DurableRunStore::class)->updateChildRun((string) $childRunId, 'completed', 'child-out');
     }
 
     /** The wait the closer closes: a child closes its own `child:` wait. */

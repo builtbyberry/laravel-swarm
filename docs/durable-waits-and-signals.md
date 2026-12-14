@@ -160,12 +160,15 @@ dispatches that step once (#658). A wait with no timeout that nothing closes
 therefore holds the run, so give such a wait a timeout. `current_node_id` is empty
 while the run is held, and is set again when its next step starts.
 
-This applies only when the checkpoint commits. If `wait()` or `dispatchChildSwarm()`
-is called on a run while one of its steps is running, that step's checkpoint is not
-saved and the run waits at the same step (#638). After the wait closes, that step can
-run again only once its lease (`swarm.durable.step_timeout`) has expired. If the run's
-deadline (`swarm.timeout` or `#[Timeout]`) has passed by then, as it has with the
-default settings, the run fails as timed out instead.
+This includes a wait opened by `wait()` or `dispatchChildSwarm()` while the step is
+running: the step finishes, its result is saved, and the run waits before its next step
+(#638). The step does not run again when the wait closes. The time a run is held counts
+against its deadline (`swarm.timeout`, 300 seconds by default, or `#[Timeout]`).
+
+A wait opened by the run's **last** step has no next step to hold. The run completes at
+once, and closing the wait later changes nothing. The exception is a
+[required child swarm](durable-child-swarms.md#requiring-a-child-swarm), which the run
+waits for before it completes.
 
 A boundary persistence failure rolls
 back the checkpoint, so retry/recovery can re-run the agent step and spend its

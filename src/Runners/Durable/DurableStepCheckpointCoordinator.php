@@ -148,13 +148,12 @@ class DurableStepCheckpointCoordinator
                 return;
             }
 
-            if ($enteredBoundary) {
-                // Every exit from this boundary dispatches its own continuation.
-                return;
-            }
-
-            // A wait the step opened is still open: its last close dispatches the next step.
-            if ($this->recorder->holdForOpenWait($runId, $context)) {
+            // Every exit from an entered boundary dispatches its own continuation, and the
+            // last close of a wait the step opened dispatches the next step. A required
+            // child that failed while the step ran has already been told to the run, so
+            // nothing else would fail it: that is this checkpoint's step to dispatch (#638).
+            if (($enteredBoundary || $this->recorder->holdForOpenWait($runId, $context))
+                && $this->recorder->failedRequiredChild($runId) === null) {
                 return;
             }
 

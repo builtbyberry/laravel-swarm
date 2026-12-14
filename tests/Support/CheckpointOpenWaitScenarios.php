@@ -4,9 +4,7 @@ declare(strict_types=1);
 
 namespace BuiltByBerry\LaravelSwarm\Tests\Support;
 
-use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableBranch;
-use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableChildSwarmCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Support\ActiveRunContext;
@@ -15,6 +13,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeReviewer;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\DurableWaitAttributeSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeStaticHierarchicalParallelInLoopSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetrySequentialSwarm;
@@ -29,9 +28,10 @@ use Illuminate\Support\Str;
  * ProcessConcurrency suite (DurableCheckpointRespectsOpenWaitTest in each), so every
  * engine runs the same cases. Everything is scoped to the run a case creates.
  *
- * The waits are opened through the store, from inside the step's agent. The manager's
- * wait() clears the step's history lease, so its checkpoint is dropped before it can be
- * held (#638). The dispatches are counted as InStepWaitRetryScenarios counts them.
+ * The waits are opened as an application opens them, through DurableSwarmManager::wait()
+ * and dispatchChildSwarm(), from inside the step's agent: the step keeps its history
+ * lease, so its checkpoint commits and can be held (#638). The dispatches are counted as
+ * InStepWaitRetryScenarios counts them.
  */
 final class CheckpointOpenWaitScenarios
 {
@@ -79,19 +79,12 @@ final class CheckpointOpenWaitScenarios
 
     private static function openWait(string $runId, string $name = self::WAIT, ?int $timeoutSeconds = null): void
     {
-        app(DurableRunStore::class)->createWait($runId, $name, timeoutSeconds: $timeoutSeconds);
+        app(DurableSwarmManager::class)->wait($runId, $name, timeoutSeconds: $timeoutSeconds);
     }
 
     private static function openChild(string $runId, string $childRunId, bool $required = false): void
     {
-        $store = app(DurableRunStore::class);
-        $store->createWait($runId, 'child:'.$childRunId, metadata: $required ? [DatabaseDurableRunStore::CHILD_REQUIRED => true] : []);
-        $store->createChildRun($runId, $childRunId, FakeSequentialSwarm::class, 'child:'.$childRunId, [
-            'run_id' => $childRunId, 'input' => 'child-task', 'data' => [], 'metadata' => [], 'artifacts' => [],
-        ]);
-        $store->markChildRunDispatched($childRunId);
-        // The child's own run: without one, recovery reports the child as lost.
-        FakeSequentialSwarm::make()->dispatchDurable(RunContext::from('child-task', $childRunId));
+        app(DurableSwarmManager::class)->dispatchChildSwarm($runId, FakeSequentialSwarm::class, RunContext::from('child-task', $childRunId), required: $required);
     }
 
     private static function finishChild(string $childRunId, string $status): void
@@ -282,6 +275,41 @@ final class CheckpointOpenWaitScenarios
         expect($delivered)->toBe(1)
             ->and(InStepWaitRetryScenarios::run($runId)['status'])->toBe('failed')
             ->and(self::$calls[FakeEditor::class] ?? 0)->toBe(0, 'the step after the hold');
+    }
+
+    /**
+     * The required child fails after the step ended and before its checkpoint, while another
+     * wait keeps the run waiting: one the step opened, or one the swarm declares at the same
+     * boundary. The child's own job was for the step that has now finished, so the
+     * checkpoint dispatches the one that fails the run (#638).
+     */
+    public static function requiredChildFailsBeforeCheckpoint(bool $declaredWait): void
+    {
+        $childRunId = (string) Str::ulid();
+        $agent = $declaredWait ? FakeResearcher::class : FakeWriter::class;
+        self::fakeAgents($agent, static function (string $runId) use ($childRunId, $declaredWait): void {
+            self::openChild($runId, $childRunId, required: true);
+
+            if (! $declaredWait) {
+                self::openWait($runId);
+            }
+        });
+        $swarm = $declaredWait ? DurableWaitAttributeSwarm::class : InStepWaitRetrySequentialSwarm::class;
+        $step = $declaredWait ? 0 : 1;
+        $runId = $swarm::make()->dispatchDurable('checkpoint-open-wait-658')->runId;
+        InStepWaitRetryScenarios::advanceTo($runId, $step);
+        app(DurableSwarmManager::class)->beforeStepCheckpointForTesting(static fn () => self::finishChild($childRunId, 'failed'));
+
+        InStepWaitRetryScenarios::advance($runId, $step);
+        app(DurableSwarmManager::class)->beforeStepCheckpointForTesting(null);
+        $delivered = 0;
+        InStepWaitRetryScenarios::deliver($runId, $step + 1, $delivered);
+
+        expect($delivered)->toBe(1)
+            ->and(InStepWaitRetryScenarios::run($runId)['status'])->toBe('failed')
+            ->and(InStepWaitRetryScenarios::history($runId)['status'])->toBe('failed')
+            ->and(self::$calls[$agent])->toBe(1, 'the step')
+            ->and(array_sum(self::$calls))->toBe($step + 1, 'no later step');
     }
 
     /**

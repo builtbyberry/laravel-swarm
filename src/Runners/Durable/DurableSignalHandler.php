@@ -247,7 +247,7 @@ class DurableSignalHandler
         // run is still at its branch boundary — which is what a queued-hierarchical
         // continuation lease requires — and is written before any join is released.
         $updated = $this->runs->requireRun($runId);
-        $this->historyStore->syncDurableState($runId, $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
+        $this->historyStore->syncDurableState($runId, $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($updated));
 
         if ($this->runs->closerDispatchesStep($updated)) {
             $this->eager->enqueueStep($runId, (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
@@ -271,7 +271,7 @@ class DurableSignalHandler
         $this->durableRuns->createWait($runId, $name, $reason, $timeoutSeconds, $metadata);
 
         $context = $this->runs->loadContext($runId);
-        $this->historyStore->syncDurableState($runId, 'waiting', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
+        $this->historyStore->syncDurableState($runId, 'waiting', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($run));
 
         $eventMetadata = $this->payloads->eventMetadata($context);
         $notify = function () use ($runId, $run, $name, $reason, $timeoutSeconds, $eventMetadata): void {

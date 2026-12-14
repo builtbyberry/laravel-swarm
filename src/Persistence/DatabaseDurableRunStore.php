@@ -541,6 +541,29 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             return false;
         }
 
+        return $this->holdPendingRun($runId);
+    }
+
+    /**
+     * holdNextStepForOpenWait() for a run whose last step is saved and that waits only for a
+     * required child (#638). Decided by the wait rows alone, as awaitsRequiredChild() is:
+     * completion is refused on that answer, so a run it did not hold would be dispatched
+     * again at once, for as long as the child runs.
+     *
+     * @internal
+     */
+    public function holdForRequiredChild(string $runId): bool
+    {
+        $run = $this->lockRunRow($runId);
+
+        return $run !== null
+            && $run->status === 'pending'
+            && $this->awaitsRequiredChild($runId)
+            && $this->holdPendingRun($runId);
+    }
+
+    private function holdPendingRun(string $runId): bool
+    {
         return $this->table()
             ->where('run_id', $runId)
             ->where('status', 'pending')
@@ -2592,6 +2615,22 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             'child_swarm_class' => (string) $this->childRunTable()->useWritePdo()->where('child_run_id', $childRunId)->value('child_swarm_class'),
             'status' => $wait->status === 'child_cancelled' ? 'cancelled' : 'failed',
         ];
+    }
+
+    /**
+     * Whether a required child of this run has not ended yet.
+     *
+     * @internal
+     */
+    public function awaitsRequiredChild(string $runId): bool
+    {
+        return $this->waitTable()
+            ->useWritePdo()
+            ->where('run_id', $runId)
+            ->where('status', 'waiting')
+            ->where('name', 'like', 'child:%')
+            ->get(['metadata'])
+            ->contains(fn (object $wait): bool => $this->waitRequiresChild($wait));
     }
 
     /** The mark is read here rather than in SQL: no JSON-path filters on durable tables. */

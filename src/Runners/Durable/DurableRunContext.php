@@ -11,6 +11,7 @@ use BuiltByBerry\LaravelSwarm\Enums\ExecutionMode;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseContextStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
+use BuiltByBerry\LaravelSwarm\Responses\CitationEvidence;
 use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
@@ -98,8 +99,9 @@ class DurableRunContext
 
     /**
      * Merge what wait closers committed to the run's context row (signal payloads, wait
-     * outcomes, child statuses: DurableCloserOutcomes::KEYS) into a step's own copy of
-     * the context, in place, before the step publishes or writes that copy back (#652).
+     * outcomes, child statuses, dispatched children: DurableCloserOutcomes::KEYS) into a
+     * step's own copy of the context, in place, before the step publishes or writes that
+     * copy back (#652).
      *
      * Only the row's metadata is read, with a locking read
      * (DatabaseContextStore::findMetadataForUpdate()). Call it only inside a transaction
@@ -134,6 +136,23 @@ class DurableRunContext
         }
 
         return RunContext::fromPayload($payload);
+    }
+
+    /**
+     * What a wait opener or closer passes syncDurableState() as its lease. A step of the run
+     * may be running, and its own history writes need the lease it holds (#638). A
+     * queued-hierarchical run's lease is its coordination lease, released here as before.
+     *
+     * @param  array<string, mixed>  $run
+     */
+    public function waitPublishLease(array $run): ?int
+    {
+        return $this->isQueueHierarchicalParallel($run) ? null : DatabaseRunHistoryStore::KEEP_STEP_LEASE;
+    }
+
+    public function lastStepCitations(string $runId): CitationEvidence
+    {
+        return $this->historyStore->lastStepCitations($runId);
     }
 
     public function ttlSeconds(): int

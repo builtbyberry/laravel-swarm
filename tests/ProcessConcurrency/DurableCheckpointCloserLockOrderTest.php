@@ -27,10 +27,8 @@ use Illuminate\Support\Str;
  * context and history rows it publishes to.
  *
  * Two workers run through the process concurrency driver. The checkpoint worker runs the
- * real step job; before its checkpoint transaction begins, a wait is opened on the run
- * through the store, so the step still holds its history lease
- * (CheckpointCloserWorker::openWaitKeepingHistoryLease() says when that is the case), and
- * the checkpoint then pauses inside its transaction at the entry of its cursor write until
+ * real step job; before its checkpoint transaction begins, a wait is opened on the run,
+ * and the checkpoint then pauses inside its transaction at the entry of its cursor write until
  * LockBarrier reads, from the engine's own lock-wait view, that the closer is blocked on a
  * lock the checkpoint holds. Both workers count their outermost transactions and keep
  * their logged warnings, so a deadlock victim is seen even when the checkpoint's

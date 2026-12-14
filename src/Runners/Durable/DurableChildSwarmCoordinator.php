@@ -162,7 +162,7 @@ class DurableChildSwarmCoordinator
         $store = $this->durableRuns;
         $recoveryInput = $store instanceof DatabaseDurableRunStore ? $this->prepareRecoveryInput($store, $childContext) : null;
 
-        $this->connection->transaction(function () use ($parentRunId, $childContext, $childSwarmClass, $waitName, $reason, $metadata, $dedupeKey, $store, $recoveryInput): void {
+        $this->connection->transaction(function () use ($parent, $parentRunId, $childContext, $childSwarmClass, $waitName, $reason, $metadata, $dedupeKey, $store, $recoveryInput): void {
             $this->durableRuns->createWait($parentRunId, $waitName, $reason, null, $metadata);
             $this->durableRuns->createChildRun($parentRunId, $childContext->runId, $childSwarmClass, $waitName, $this->capture->context($childContext)->toArray());
 
@@ -180,7 +180,7 @@ class DurableChildSwarmCoordinator
             $parentContext->mergeMetadata(['durable_dispatched_child_swarms' => $dispatched]);
 
             $this->contextStore->put($this->capture->activeContext($parentContext), $this->runs->ttlSeconds());
-            $this->historyStore->syncDurableState($parentRunId, 'waiting', $this->capture->context($parentContext), $parentContext->metadata, $this->runs->ttlSeconds(), false);
+            $this->historyStore->syncDurableState($parentRunId, 'waiting', $this->capture->context($parentContext), $parentContext->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($parent));
         }, 3);
 
         $notify = function () use ($parentRunId, $parent, $waitName, $reason, $metadata): void {
@@ -799,7 +799,7 @@ class DurableChildSwarmCoordinator
                 // the parent is still at its branch boundary, and is written before any join
                 // is released.
                 $updated = $this->runs->requireRun($parent['run_id']);
-                $this->historyStore->syncDurableState($parent['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
+                $this->historyStore->syncDurableState($parent['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($updated));
 
                 // The marker decides only the event: the continuation below runs for every
                 // close (#664).

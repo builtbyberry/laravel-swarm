@@ -2,19 +2,26 @@
 
 declare(strict_types=1);
 
+use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
+use BuiltByBerry\LaravelSwarm\Events\SwarmCompleted;
 use BuiltByBerry\LaravelSwarm\Events\SwarmStepCompleted;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
 use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
+use BuiltByBerry\LaravelSwarm\Support\ActiveRunContext;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\ArmedFindContextStore;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\HookedBranchesForDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\HookedOwnershipDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeParallelSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetrySequentialSwarm;
+use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
 use BuiltByBerry\LaravelSwarm\Tests\Support\StepCloserOutcomes;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -287,13 +294,12 @@ test('a step that lost its lease after its last ownership check does not write i
 });
 
 /*
- * G9, G10, G11 — fence regression guards, green before #652 too. A wait closed after
- * the step wrote its context (a SwarmStepCompleted listener) clears the history lease,
- * so the sequential checkpoint, the hierarchical checkpoint and the run's completion
- * write nothing, and the context row keeps the outcome. #652 adds no merge to those
- * writers because of this fence; these tests keep it in place.
+ * G9, G10, G11: a wait opened and closed after the step wrote its context (a
+ * SwarmStepCompleted listener). Before #638 the closer ended the step's history lease, so
+ * the checkpoint or completion wrote nothing and the step ran again. Now it writes, and
+ * the outcome is in the context row and the history it leaves.
  */
-test('fence: a wait closed after the step wrote its context stops the checkpoint or completion from writing (#652)', function (string $topology, int $step, string $closer): void {
+test('a wait closed after the step wrote its context is kept by the checkpoint or completion that follows (#638)', function (string $topology, int $step, string $closer): void {
     StepCloserOutcomes::fakeAgents();
 
     if ($topology === 'hierarchical') {
@@ -308,23 +314,62 @@ test('fence: a wait closed after the step wrote its context stops the checkpoint
     }
 
     $closed = null;
+    $completed = null;
     Event::listen(SwarmStepCompleted::class, function (SwarmStepCompleted $event) use ($runId, $step, $closer, &$closed): void {
         if ($event->runId === $runId && $event->index === $step && $closed === null) {
             $closed = StepCloserOutcomes::close($runId, $closer);
         }
     });
+    Event::listen(SwarmCompleted::class, function (SwarmCompleted $event) use ($runId, &$completed): void {
+        $completed = $event->runId === $runId ? $event : $completed;
+    });
 
     StepCloserOutcomes::advance($runId, $step);
 
     $run = app(DurableSwarmManager::class)->find($runId);
+    $isLast = $topology === 'sequential' && $step === 2;
 
     expect($closed)->toBeArray()
-        ->and($run['status'])->not->toBe('completed')
-        ->and($run['next_step_index'])->toBe($step);
+        ->and($run['status'])->toBe($isLast ? 'completed' : 'pending')
+        ->and(app(RunHistoryStore::class)->find($runId)['status'])->toBe($run['status']);
+
+    if ($isLast) {
+        StepCloserOutcomes::expectOutcome($completed?->metadata ?? [], $closed, 'SwarmCompleted');
+    } else {
+        expect($run['next_step_index'])->toBe($step + 1);
+    }
 
     StepCloserOutcomes::expectOutcome(StepCloserOutcomes::row($runId)['metadata'] ?? [], $closed, 'context row');
+    StepCloserOutcomes::expectOutcome(StepCloserOutcomes::historyMetadata($runId), $closed, 'history');
 })->with([
     'sequential checkpoint (G9)' => ['sequential', 1],
     'hierarchical checkpoint (G10)' => ['hierarchical', 1],
     'completion (G11)' => ['sequential', 2],
 ])->with(StepCloserOutcomes::closers());
+
+test('a wait closed while a step runs is kept in history when the step then pauses or is retried (#638)', function (string $then, string $closer): void {
+    InStepWaitRetryScenarios::setUp();
+    app()->instance(ContextStore::class, app(ArmedFindContextStore::class));
+    $closed = null;
+    InStepWaitRetryScenarios::fakeAgents(FakeWriter::class, function (string $runId) use ($closer, &$closed): void {
+        $closed = StepCloserOutcomes::close($runId, $closer);
+    });
+
+    if ($then === 'pause') {
+        FakeWriter::fake(function () use ($closer, &$closed): string {
+            $runId = ActiveRunContext::current()->runId;
+            app(DurableSwarmManager::class)->pause($runId);
+            $closed = StepCloserOutcomes::close($runId, $closer);
+
+            return 'writer-out';
+        });
+    }
+
+    $runId = InStepWaitRetrySequentialSwarm::make()->dispatchDurable(StepCloserOutcomes::TASK)->runId;
+    StepCloserOutcomes::advance($runId, 0);
+    StepCloserOutcomes::advance($runId, 1);
+
+    expect(app(DurableSwarmManager::class)->find($runId)['status'])->toBe($then === 'pause' ? 'paused' : 'pending')
+        ->and(app(RunHistoryStore::class)->find($runId)['status'])->toBe($then === 'pause' ? 'paused' : 'pending');
+    StepCloserOutcomes::expectOutcome(StepCloserOutcomes::historyMetadata($runId), $closed, 'history');
+})->with(['pause', 'retry'])->with(StepCloserOutcomes::waitClosers());
