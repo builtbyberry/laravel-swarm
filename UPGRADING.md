@@ -216,8 +216,8 @@ step that ran again after a pause, a dead worker or a retried error could receiv
 earlier output as its prompt. There is no migration and no setting.
 
 **A synchronous `SwarmStepCompleted` listener that reads `ContextStore`** now finds the
-context as it was before that step: `data['last_output']`, `data['steps']` and the stored
-artifacts do not include the step yet. Hierarchical runs already worked this way. Use the
+context as it was before that step: `data['last_output']`, `data['steps']` and the
+context's artifacts do not include the step yet. Hierarchical runs already worked this way. Use the
 event's `$output`, or, when output capture is off and you need the real text, the run's
 memory:
 
@@ -228,18 +228,33 @@ use BuiltByBerry\LaravelSwarm\Enums\MemoryScope;
 $output = app(SwarmMemory::class)->get(MemoryScope::Run, $event->runId, 'last_output');
 ```
 
+**A synchronous `SwarmStepCompleted` listener that writes `ContextStore`** no longer
+changes the run. The step's checkpoint saves the step's own context over what the listener
+wrote, with no error, so an edited `last_output` does not reach the next agent and added
+data or metadata is lost. Hierarchical runs already worked this way.
+
 **A run that ends before the step runs again**, because it was cancelled or timed out,
-no longer has the discarded attempt's output in its final stored context. The attempt
-stays in the run's recorded steps, and its tokens stay in the run's `usage` metadata.
+no longer has the discarded attempt's output in its final `ContextStore` row. The attempt
+stays in the run's recorded steps, and its tokens stay in that row's `usage` metadata. The
+run's history can still show the discarded output after a timeout, as before.
 
 **`completed_steps`** in a sequential run's stored context, and in the metadata of its later
 events, now counts the steps checkpointed so far. It stayed 0 before. The last step
 completes the run instead of checkpointing, so a finished three-step run shows 2.
 
 A run that an earlier version already left between a recorded step and its checkpoint
-still repeats that step once with the wrong input: the original was overwritten. Let
-running steps finish before you stop the old workers. A run that was paused while a step
-ran is in this state; if its result matters, cancel it and start it again.
+still repeats that step once with the wrong input: the original was overwritten. This is a
+run that was paused while a step ran, is waiting to retry a step that was recorded, or lost
+its worker at that point. Let running steps finish before you stop the old workers. Then,
+before you start the new ones or resume anything, list the runs in this state (adjust the
+table names to your configuration). If a run's result matters, cancel it and start it again.
+
+```sql
+SELECT r.run_id, r.status
+FROM swarm_durable_runs r
+JOIN swarm_run_steps s ON s.run_id = r.run_id AND s.step_index = r.next_step_index
+WHERE r.topology = 'sequential' AND r.finished_at IS NULL;
+```
 
 ## Upgrading to v0.29.0
 
