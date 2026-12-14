@@ -160,6 +160,11 @@ dispatches that step once (#658). A wait with no timeout that nothing closes
 therefore holds the run, so give such a wait a timeout. `current_node_id` is empty
 while the run is held, and is set again when its next step starts.
 
+This applies only when the checkpoint commits. If `wait()` or `dispatchChildSwarm()`
+is called on a run while one of its steps is running, that step's checkpoint is not
+saved: the run waits at the same step, and the step runs again after the wait closes
+(#638).
+
 A boundary persistence failure rolls
 back the checkpoint, so retry/recovery can re-run the agent step and spend its
 provider tokens again. `swarm.durable.job.tries` limits the attempts of one queued

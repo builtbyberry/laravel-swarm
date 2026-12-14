@@ -1150,9 +1150,10 @@ step and branch; see
 the same step (eager plus relay) is a no-op, because a step can be leased only
 once.
 
-When a step ends at a declared wait or a child-swarm dispatch, nothing is pushed
-for the next step: the run is waiting, and the signal, the child's completion, or
-the wait's timeout queues the continuation itself.
+When a step ends at a declared wait or a child-swarm dispatch, or checkpoints while
+another wait on the run is open, nothing is pushed for the next step: the run is
+waiting, and the signal, the child's completion, or the wait's timeout queues the
+continuation itself.
 
 See [Durable Eager Dispatch](configuration.md#durable-eager-dispatch) for the
 reservation-timeout trade-off, how lost pushes are recovered, and what
