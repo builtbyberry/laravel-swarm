@@ -93,8 +93,8 @@ class DurableStepCheckpointCoordinator
         // native messages, then enters the durable boundary if one applies, then writes
         // the branch outbox entries (or holds) of a fan-out; with no fan-out and no
         // boundary entered, it writes the step outbox entry, or leaves the run waiting
-        // when a wait is still open (#658); a required child that has already failed gets a
-        // step entry in either case (#638). Those writes roll back with a failed
+        // when a wait is still open (#658); with a required child that has already failed it
+        // enters no boundary and always writes the step entry (#638). Those writes roll back with a failed
         // persistence attempt.
         $stepEntries = [];
         $branchEntries = [];
@@ -122,7 +122,12 @@ class DurableStepCheckpointCoordinator
             $deferEffects = static function (Closure $effect) use (&$boundaryEffects): void {
                 $boundaryEffects[] = $effect;
             };
-            $enteredBoundary = $enterDurableBoundary($run, $swarm, $context, $nextStepIndex, $deferEffects) === true;
+            // A required child that failed while the step ran has already been told to the run,
+            // so nothing else would fail it: that is the job this checkpoint dispatches (#638).
+            // The run enters no boundary and starts no further child on the way. A child
+            // failing from here on waits for the run row, then dispatches that job itself.
+            $mustFail = $this->recorder->failedRequiredChild($runId) !== null;
+            $enteredBoundary = ! $mustFail && $enterDurableBoundary($run, $swarm, $context, $nextStepIndex, $deferEffects) === true;
 
             if ($hierarchicalResult !== null && $hierarchicalResult->branches !== []) {
                 $branches = $this->durableRuns->branchesFor($runId, $hierarchicalResult->waitingParentNodeId);
@@ -150,11 +155,8 @@ class DurableStepCheckpointCoordinator
             }
 
             // Every exit from an entered boundary dispatches its own continuation, and the
-            // last close of a wait the step opened dispatches the next step. A required
-            // child that failed while the step ran has already been told to the run, so
-            // nothing else would fail it: that is this checkpoint's step to dispatch (#638).
-            if (($enteredBoundary || $this->recorder->holdForOpenWait($runId, $context))
-                && $this->recorder->failedRequiredChild($runId) === null) {
+            // last close of a wait the step opened dispatches the next step.
+            if ($enteredBoundary || (! $mustFail && $this->recorder->holdForOpenWait($runId, $context))) {
                 return;
             }
 

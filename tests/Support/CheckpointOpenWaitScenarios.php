@@ -307,10 +307,10 @@ final class CheckpointOpenWaitScenarios
     }
 
     /**
-     * The required child fails after the step ended and before its checkpoint, while another
-     * wait keeps the run waiting: one the step opened, or one the swarm declares at the same
-     * boundary. The child's own job was for the step that has now finished, so the
-     * checkpoint dispatches the one that fails the run (#638).
+     * The required child fails after the step ended and before its checkpoint, when another
+     * wait would keep the run waiting: one the step opened, or one the swarm declares at the
+     * same boundary, which is then not entered. The child's own job was for the step that has
+     * now finished, so the checkpoint dispatches the one that fails the run (#638).
      */
     public static function requiredChildFailsBeforeCheckpoint(bool $declaredWait): void
     {
@@ -338,7 +338,8 @@ final class CheckpointOpenWaitScenarios
             ->and(InStepWaitRetryScenarios::run($runId)['status'])->toBe('failed')
             ->and(InStepWaitRetryScenarios::history($runId)['status'])->toBe('failed')
             ->and(self::$calls[$agent])->toBe(1, 'the step')
-            ->and(array_sum(self::$calls))->toBe($step + 1, 'no later step');
+            ->and(array_sum(self::$calls))->toBe($step + 1, 'no later step')
+            ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->count())->toBe($declaredWait ? 1 : 2, 'nothing more is opened for a run that must fail');
     }
 
     /**
