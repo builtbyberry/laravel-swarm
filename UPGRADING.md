@@ -130,6 +130,15 @@ Cancelling an idle child now continues its parent at once and dispatches `SwarmC
 with a null `failure`. Cancelling a parent dispatches it for its idle children too, not only
 for the running ones.
 
+**Runs that could not be ended after their deadline (#720).** Three kinds of run could stay
+unfinished forever: one whose worker was killed during a step and that was recovered after
+its deadline, a parallel run whose branches finished after its deadline, and a parallel run
+under the `fail_run` policy whose branch failed more than `swarm.durable.step_timeout` after
+the fan-out. `swarm:recover` on the new version fails them, once their last lease and the
+grace period have passed, so expect `SwarmFailed`, and any registered `catch` callback, for
+old runs after upgrading. A parent waiting on one as a child swarm is told and continues, or
+fails if it is past its own deadline.
+
 **Custom stores.** The `DurableRunStore` contract is unchanged. A subclass of the
 bundled database store that overrides `createChildRun()` should call the parent.
 A subclass that overrides `undispatchedChildRuns()`, `childRuns()`,

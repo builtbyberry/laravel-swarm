@@ -39,7 +39,7 @@ class DurableRunRecorder
 
     public function fail(string $runId, string $token, Throwable $exception, RunContext $context, int $stepLeaseSeconds): void
     {
-        $this->connection->transaction(function () use ($runId, $token, $exception, $context, $stepLeaseSeconds): void {
+        $this->connection->transaction(function () use ($runId, $token, $exception, $context): void {
             $this->durableRuns->markFailed($runId, $token, $this->capture->failureArray($exception, [
                 'timed_out' => str_contains(strtolower($exception->getMessage()), 'timeout'),
             ], $context));
@@ -47,9 +47,11 @@ class DurableRunRecorder
             // under the run row markFailed() holds, so the terminal context keeps it (#652).
             $this->runs->mergeCloserOutcomes($context);
             $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
-            $historyRow = $this->historyStore->find($runId);
-            $historyToken = is_array($historyRow) ? ($historyRow['execution_token'] ?? null) : null;
-            $this->historyStore->fail($runId, $exception, $this->ttlSeconds(), $historyToken, $stepLeaseSeconds);
+            // Not guarded by the history row's own lease (#720): it may be one a dead worker,
+            // or a fan-out that began long ago, left to expire. markFailed() has checked the
+            // durable lease, which decides who may end the run, and a history that has
+            // already ended is left alone.
+            $this->historyStore->fail($runId, $exception, $this->ttlSeconds());
         });
         $this->audit->emit('durable.failed', [
             'run_id' => $runId,
