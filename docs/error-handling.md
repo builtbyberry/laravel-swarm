@@ -33,7 +33,7 @@ the run takes the terminal failure path.
 changed this upstream. A throwing tool no longer ends the run: the handler's
 exception is wrapped in an internal `ToolExecutionException`, and the text
 generation loop reports it and hands the model `The tool call failed: <message>`
-as a failed tool result so the agent can recover. On `laravel/ai` 1.0–1.3 the
+as a failed tool result so the agent can recover. On `laravel/ai` 1.3 the
 exception simply propagated.
 
 Swarm preserves its own contract across that change.
@@ -43,7 +43,7 @@ which behavior you get:
 | Value | Behavior |
 | --- | --- |
 | `propagate` (default) | The handler's own exception is rethrown and the swarm run fails, on every supported `laravel/ai` version. |
-| `recover` | Defer to `laravel/ai`. On >= 1.4 the failure is reported and returned to the model and the run continues; on 1.0–1.3 `laravel/ai` has no such recovery, so this behaves as `propagate`. |
+| `recover` | Defer to `laravel/ai`. On >= 1.4 the failure is reported and returned to the model and the run continues; on 1.3 `laravel/ai` has no such recovery, so this behaves as `propagate`. |
 
 An unrecognised value falls back to `propagate`. The read itself stays quiet,
 because it happens inside the failure path — `swarm:health` is where the

@@ -26,7 +26,7 @@ use Throwable;
  *
  * Tool-input events are recognised by the `type` of their wire shape
  * (`StreamEvent::toArray()`), not by class: laravel/ai added them in v1.4.2 and
- * Swarm supports laravel/ai ^1.0, where the classes do not exist.
+ * Swarm supports laravel/ai ^1.3.0, where the classes do not exist.
  *
  * Stateless, and the caller passes its own capture service, so a detached
  * process worker that builds its own capture keeps that exact capture policy.

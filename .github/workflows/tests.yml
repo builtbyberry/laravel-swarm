@@ -48,7 +48,7 @@ jobs:
 
       - name: Install lowest dependencies
         if: matrix.dependencies == 'lowest'
-        run: composer update --with laravel/ai:1.0.0 --prefer-lowest --prefer-stable --prefer-dist --no-interaction --no-progress
+        run: composer update --with laravel/ai:1.3.0 --prefer-lowest --prefer-stable --prefer-dist --no-interaction --no-progress
 
       - name: Verify official dependency provenance
         run: php .github/workflows/verify-adoption-dependencies.php ${{ matrix.dependencies == 'lowest' && 'minimum' || 'current' }}
