@@ -119,7 +119,7 @@ The original task prompt as a string. When you pass an array to `prompt()` or `R
 
 **Type:** `array<string, mixed>`
 
-An associative array for carry-forward state between agents. This is where the swarm runtime stores `last_output` after each sequential step, making the previous agent's response available as the next agent's prompt. When you pass an array to `prompt()` directly, the array is stored in `$data` as well as serialized into `$input`.
+An associative array for carry-forward state between agents. This is where the swarm runtime stores `last_output` after each sequential step, making the previous agent's response available as the next agent's prompt. A durable run saves it when the step's checkpoint commits. When you pass an array to `prompt()` directly, the array is stored in `$data` as well as serialized into `$input`.
 
 Use `$data` for information that agents or your application code need to act on during the run — structured task keys, intermediate computed values, or accumulated step outputs. `$data` is available on `$response->context->data` after a synchronous `prompt()` call.
 

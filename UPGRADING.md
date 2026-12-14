@@ -208,6 +208,39 @@ JOIN swarm_durable_waits w ON w.run_id = r.run_id AND w.status = 'waiting'
 WHERE r.finished_at IS NULL AND w.timeout_at IS NULL;
 ```
 
+### A repeated step receives its original input (#726)
+
+A sequential durable step's output is now saved to the run's stored context with the
+checkpoint that moves the run past the step. Earlier versions saved it just before, so a
+step that ran again after a pause, a dead worker or a retried error could receive its own
+earlier output as its prompt. There is no migration and no setting.
+
+**A synchronous `SwarmStepCompleted` listener that reads `ContextStore`** now finds the
+context as it was before that step: `data['last_output']`, `data['steps']` and the stored
+artifacts do not include the step yet. Hierarchical runs already worked this way. Use the
+event's `$output`, or, when output capture is off and you need the real text, the run's
+memory:
+
+```php
+use BuiltByBerry\LaravelSwarm\Contracts\SwarmMemory;
+use BuiltByBerry\LaravelSwarm\Enums\MemoryScope;
+
+$output = app(SwarmMemory::class)->get(MemoryScope::Run, $event->runId, 'last_output');
+```
+
+**A run that ends before the step runs again**, because it was cancelled or timed out,
+no longer has the discarded attempt's output in its final stored context. The attempt
+stays in the run's recorded steps, and its tokens stay in the run's `usage` metadata.
+
+**`completed_steps`** in a sequential run's stored context, and in the metadata of its later
+events, now counts the steps checkpointed so far. It stayed 0 before. The last step
+completes the run instead of checkpointing, so a finished three-step run shows 2.
+
+A run that an earlier version already left between a recorded step and its checkpoint
+still repeats that step once with the wrong input: the original was overwritten. Let
+running steps finish before you stop the old workers. A run that was paused while a step
+ran is in this state; if its result matters, cancel it and start it again.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0

@@ -98,13 +98,18 @@ class DurableStepExecutionBuilder
     }
 
     /**
-     * Write a durable step's context back without erasing what a wait closer committed
-     * while the step ran (#652). The step's history is published in its own transaction
-     * before this write, and a closer can commit in between. One short transaction: a
-     * guarded write of the run row under the step's lease (it fences a lost lease, holds
-     * the run row before the context row, the closers' order, and takes SQLite's write
-     * lock before the read), then the closers' keys merged from a locking read of the
-     * context row into the step's own context, then the write.
+     * Save what a recorded step spent, and nothing else of it, before its checkpoint. The
+     * step's output becomes the next input only with the checkpoint that moves the run past
+     * the step (DurableRunRecorder::checkpointSequential()): until then the context row
+     * holds the input the step would need to run again (#726). Its usage is kept now
+     * because a discarded attempt was still paid for.
+     *
+     * One short transaction: a guarded write of the run row under the step's lease (it
+     * fences a lost lease, holds the run row before the context row, the wait closers'
+     * order, and takes SQLite's write lock before the read), then a locking read of the
+     * context row, so what a closer committed while the step ran stays in it (#652), then
+     * the write. Sequential steps only: a hierarchical step saves its context at its
+     * checkpoint.
      */
     protected function persistStepContext(string $runId, string $token, RunContext $context): null
     {
@@ -117,8 +122,13 @@ class DurableStepExecutionBuilder
                 $this->durableRuns->assertOwned($runId, $token);
             }
 
-            $this->runs->mergeCloserOutcomes($context);
-            $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
+            $stored = $this->runs->loadContextForUpdate($runId);
+
+            if (array_key_exists('usage', $context->metadata)) {
+                $stored->mergeMetadata(['usage' => $context->metadata['usage']]);
+            }
+
+            $this->contextStore->put($this->capture->activeContext($stored), $this->runs->ttlSeconds());
         });
 
         return null;
