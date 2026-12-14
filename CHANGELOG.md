@@ -2,7 +2,7 @@
 
 ## v0.30.0 - unreleased
 
-Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps left after v0.29.0, and finish durable child-swarm recovery.
+Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps left after v0.29.0, and finish durable child-swarm recovery. The minimum `laravel/ai` is now 1.3.0 (#722).
 
 ### Fixed
 
@@ -21,6 +21,8 @@ Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps 
 - **`swarm.durable.child_swarms.retain_input` (`SWARM_DURABLE_RETAIN_CHILD_INPUT`, default `true`) (#455).** Controls whether a child swarm's input is kept for recovery, separately from `swarm.capture.inputs`. Turn it off to store no copy; see [Upgrading to v0.30.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-v0300).
 
 ### Changed
+
+- **BREAKING: the minimum `laravel/ai` is 1.3.0 (#722).** The requirement is now `^1.3.0`, up from `^1.0`. Two published advisories (`PKSA-vfs7-5xz6-7srf` and `PKSA-q4kk-fdbg-szk2`) cover releases through 1.2.3, and Composer's default advisory policy refuses to install them. If your lock is below 1.3.0, run `composer update laravel/ai builtbyberry/laravel-swarm`. Coming from before 1.3, provider default models are newer, and files attached by URL are refused on private addresses or above 100 MB when your application downloads them; see [`laravel/ai` 1.3.0 is now the minimum](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravelai-130-is-now-the-minimum).
 
 - **CI: the coverage gate's memory no longer grows with the number of tests.** `composer test:coverage:ci` sets `SWARM_COVERAGE_COMPACT=1`, so each parallel worker reports whether a line was covered, not which tests covered it. The merging process peaks at about 290 MB instead of more than 1 GB, with the same coverage for every file and the same 80% floor. Mutation testing and `composer test:coverage` keep the full data. Two architecture tests now check that runners do not use facades and that `src/Contracts` holds only interfaces. Test tooling only; no package behavior changes.
 

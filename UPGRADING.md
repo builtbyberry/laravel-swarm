@@ -2,6 +2,60 @@
 
 ## Upgrading to v0.30.0
 
+### `laravel/ai` 1.3.0 is now the minimum
+
+Swarm now requires `laravel/ai` `^1.3.0`. It was `^1.0` (#722). Check what you have
+installed:
+
+```bash
+composer show laravel/ai
+```
+
+If it is below 1.3.0, set your Swarm constraint to `^0.30.0` and update both together:
+
+```bash
+composer update laravel/ai builtbyberry/laravel-swarm
+```
+
+Updating Swarm alone is refused while your `composer.lock` holds an older
+`laravel/ai`. If your own `composer.json` limits `laravel/ai` to a release below 1.3.0,
+raise that too. The command installs the newest 1.x release your application allows.
+
+**Why.** Two published advisories cover the older releases, so Composer's default
+advisory policy refuses to install them:
+
+- `PKSA-vfs7-5xz6-7srf` (medium): server-side request forgery via client-supplied file
+  URLs, in 1.0.0.
+- `PKSA-q4kk-fdbg-szk2` (low): remote attachment downloads have no size limit, in 1.0.0
+  through 1.2.3.
+
+1.3.0 is the first 1.x release outside both. Swarm's CI never ignores an advisory, so the
+declared minimum is the oldest release Composer will install. See the
+[Packagist advisory list](https://packagist.org/packages/laravel/ai/advisories).
+
+**What you may notice.** Swarm needs no migration, config key or code change for this.
+`laravel/ai` itself changed between 1.0 and 1.3:
+
+- **Default models are newer (1.1.0 and 1.2.0).** An agent that names no model now uses
+  its provider's new default, which can change its output and cost. To keep a model,
+  name it on the agent, or set that provider's `models.text.default` in `config/ai.php`
+  (for Azure, `deployment`).
+- **A provider tool the provider does not support is skipped (1.1.0).** Most providers
+  used to throw before sending the request; now the request goes out without that tool.
+  If you need it refused, check it in your own code; see
+  [native capabilities](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/native-capabilities.md).
+- **A file attached by URL is refused if it is on a private or internal address
+  (1.0.1).** This applies when your application downloads the file. List hosts you trust
+  in `ai.remote_files.allowed_hosts`.
+- **A file attached by URL is refused above 100 MB (1.3.0),** again when your application
+  downloads it. Change the limit, in kilobytes, with `ai.remote_files.max_size`.
+- **Custom classification providers and gateways need a new parameter (1.2.0).** See the
+  [Laravel AI upgrade guide](https://github.com/laravel/ai/blob/v1.3.0/UPGRADE.md#upgrading-to-12-from-10).
+
+If the update takes you to 1.4 or later, also read
+[Native tool failures on `laravel/ai` 1.4](#native-tool-failures-on-laravelai-14) and
+[Anthropic web-search citations on `laravel/ai` 1.4.1](#anthropic-web-search-citations-on-laravelai-141).
+
 ### A child swarm's input is kept for recovery (#455)
 
 A new migration,

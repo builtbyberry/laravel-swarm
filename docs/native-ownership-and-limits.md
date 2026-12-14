@@ -9,7 +9,7 @@ audit.
 
 It is verified against `laravel/ai` **v1.0.1** for the entries predating the
 v0.29.0 release, and against **v1.3.0, v1.4.0 and v1.4.1** for the
-tool-failure entry below, except where that entry says otherwise; `composer.json` requires `^1.0`. It sits on top of — and is distinct from — the earlier
+tool-failure entry below, except where that entry says otherwise; `composer.json` requires `^1.3.0`. It sits on top of — and is distinct from — the earlier
 `laravel/ai` **preservation baseline** (the C1–C6 review findings and the R01–R30
 disposition ledger in
 [Laravel AI 1.0 adoption evidence](ai-1-release-evidence.md) and
@@ -137,7 +137,7 @@ returned to the model as a failed tool result instead of ending the run. Below
   `laravel/ai`'s `@internal` wrapper, which does not exist before 1.4. Proven by
   `tests/Feature/Adoption/NativeToolFailurePropagationTest.php`.
 - **The limit.** Setting `swarm.native_tool_failure_policy` to `recover` opts into
-  the native behavior, and on `laravel/ai` >= 1.4 it does exactly that. On 1.0–1.3
+  the native behavior, and on `laravel/ai` >= 1.4 it does exactly that. On 1.3
   there is nothing to defer to, so `recover` is indistinguishable from
   `propagate`. Swarm does **not** synthesise recovery below 1.4: doing so would
   reimplement a native capability behind the package's own API, which is the
@@ -169,7 +169,7 @@ returned to the model as a failed tool result instead of ending the run. Below
   `ToolExecutionException`, so a rethrown handler exception escapes unwrapped;
   and — added after v1.4.1 moved it — whatever `AgentTool` does with a child-run
   failure, since that decides whether a nested failure reaches the policy at all.
-  The nightly lane re-resolves `^1.0` and runs the full suite daily, so a change
+  The nightly lane re-resolves `^1.3.0` and runs the full suite daily, so a change
   to any of the four that reaches a `laravel/ai` release surfaces within a day;
   one still on its `1.x` branch does not, since no lane tracks that branch.
 - **Trigger for reevaluation.** Revisit when the supported `laravel/ai` floor

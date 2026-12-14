@@ -28,7 +28,7 @@ enum NativeToolFailurePolicy: string
 
     /**
      * Defer to laravel/ai. On >= 1.4 the failure is reported and returned to the
-     * model as a failed tool result and the run continues. On 1.0-1.3 laravel/ai
+     * model as a failed tool result and the run continues. On 1.3 laravel/ai
      * has no such recovery, so this is indistinguishable from
      * {@see self::Propagate} — Swarm does not synthesise it.
      */
