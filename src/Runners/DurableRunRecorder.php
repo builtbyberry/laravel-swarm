@@ -129,7 +129,7 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $context, $capturedResponse, $stepLeaseSeconds, $step, $withTransaction, $durableStreaming): void {
             $this->lockOwnedRun($runId, $token);
             $this->assertNoRequiredChildOutstanding($runId);
-            // A wait may have closed since the step wrote its context (#638).
+            // A wait may have closed since the step loaded its context (#638).
             $this->runs->mergeCloserOutcomes($context);
             $capturedResponse = DurableCloserOutcomes::inResponse($capturedResponse, $context);
             $this->persistStepArtifacts($runId, $step);
@@ -191,7 +191,7 @@ class DurableRunRecorder
             // The run row first, then context and history (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
             $waitsUncounted = $this->waitsUncounted($runId);
-            // A wait may have closed since the step wrote its context (#638).
+            // A wait may have closed since the step loaded its context (#638).
             $this->runs->mergeCloserOutcomes($context);
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
                 ? 'checkpointHierarchicalStepWithNativeResult'
@@ -250,8 +250,12 @@ class DurableRunRecorder
             // The run row before the history row (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
             $waitsUncounted = $this->waitsUncounted($runId);
-            // A wait may have closed since the step wrote its context (#638).
+            // A wait may have closed since the step loaded its context (#638).
             $this->runs->mergeCloserOutcomes($context);
+            // The step's output becomes the next input in the transaction that moves the run
+            // past the step. Saved any earlier, a step that runs again because its checkpoint
+            // did not commit would receive its own output (#726).
+            $this->contextStore->put($this->capture->activeContext($context), $this->ttlSeconds());
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
             $this->durableRuns->releaseForNextStep($runId, $token, $nextStepIndex);
             // Seal the just-committed node's streamed events in the SAME lease-fenced

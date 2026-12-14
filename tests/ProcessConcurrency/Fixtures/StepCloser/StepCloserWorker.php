@@ -170,7 +170,7 @@ final class StepCloserWorker
     public static function advanceWithTakeoverBeforeContextWrite(string $runId, int $step, string $dir): array
     {
         self::boot();
-        $contexts = app(HookedMetadataReadContextStore::class);
+        $contexts = app(HookedLockingReadContextStore::class);
         $history = app(HookedStepRecordRunHistoryStore::class);
         app()->instance(ContextStore::class, $contexts);
         app()->instance(RunHistoryStore::class, $history);
@@ -184,11 +184,11 @@ final class StepCloserWorker
         $taker = null;
         $stepToken = null;
 
-        // Armed once the step's history is recorded, so the builder's own merge read
-        // (markRunning) is not the one paused.
+        // Armed once the step's history is recorded, so no read before the step's own
+        // write is the one paused.
         $history->afterRecordStep = static function (string $runId, ?string $token) use ($contexts, $dir, &$taker, &$stepToken): void {
             $stepToken = $token;
-            $contexts->beforeMetadataForUpdate = static function (string $runId) use ($dir, &$taker): void {
+            $contexts->beforeFindForUpdate = static function (string $runId) use ($dir, &$taker): void {
                 $mine = LockBarrier::connectionId();
                 $takerPid = (int) LockBarrier::await($dir, 'taker-pid', 30.0);
                 LockBarrier::signal($dir, 'write-started', (string) $mine);

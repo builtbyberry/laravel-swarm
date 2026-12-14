@@ -267,6 +267,13 @@ Each durable step job:
 That gives retries and recovery a clear boundary. A retry re-runs the current
 step. It does not replay the whole workflow.
 
+A step's output becomes the next step's input only when its checkpoint commits. A
+step that finished but was not checkpointed, because the run was paused while it ran,
+its worker died, or a later error led to a retry, runs again with the input it had. Its
+first output is discarded; the tokens it used still count in a sequential run's total.
+`SwarmStepCompleted` is dispatched before the checkpoint, so a synchronous listener that
+reads `ContextStore` sees the context from before the step.
+
 ## Durable Per-Node Streaming
 
 By default a durable step calls the agent's `prompt()` and records one response per

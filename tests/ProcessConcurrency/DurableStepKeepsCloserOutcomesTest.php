@@ -131,9 +131,9 @@ test('real engine: a wait closed just before a fan-out that writes a redacted co
 })->with(StepCloserOutcomes::fanOuts())->with(StepCloserOutcomes::closers());
 
 /*
- * G8: a wait closes after the step published its history and before it writes its
- * context back; the row the step wrote keeps the outcome and the step's own output,
- * under the step's own durable lease.
+ * G8: a wait closes after the step published its history and before it writes to its
+ * context row; the row keeps the outcome, and the checkpoint saves the step's own output
+ * beside it.
  */
 test('real engine: a step writing its context back keeps a wait closed after its history was recorded (#652)', function (string $closer): void {
     StepCloserOutcomes::closedBetweenRecorderWrites($closer);
@@ -343,11 +343,12 @@ test('cross-process: a run taken over while the step writes its context back kee
     $row = StepCloserOutcomes::row($runId);
 
     // The new owner holds the run, and its context (built from the step's committed
-    // write) is the row: the stale step did not write over it, nor move the cursor.
+    // write) is the row: the stale step did not write over it, nor move the cursor. It
+    // still holds the previous step's output, the input the new owner runs on (#726).
     expect($run['execution_token'])->toBe($taker['token'])
         ->and($run['next_step_index'])->toBe(1)
         ->and($row['data']['owner'] ?? null)->toBe('new-owner-652', 'context row: '.json_encode($row['data'] ?? null))
-        ->and($row['data']['last_output'] ?? null)->toBe('writer-out');
+        ->and($row['data']['last_output'] ?? null)->toBe('researcher-out');
 
     // Because the takeover waited on the run row the step's write holds.
     expect($worker['taker'])->toBe('blocked by the step', json_encode($worker['taker']));

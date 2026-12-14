@@ -213,7 +213,7 @@ Event::listen(SwarmStepStarted::class, function (SwarmStepStarted $event): void 
 
 **Full class:** `BuiltByBerry\LaravelSwarm\Events\SwarmStepCompleted`
 
-**When it fires:** after a single agent step finishes successfully and its result is recorded.
+**When it fires:** after a single agent step finishes successfully and its result is recorded. In a durable run that is before the step's checkpoint, so a synchronous listener that reads `ContextStore` sees the context from before the step. In a sequential run, a change it writes there is overwritten when that checkpoint commits.
 
 | Property | Type | Description |
 |---|---|---|

@@ -208,6 +208,57 @@ JOIN swarm_durable_waits w ON w.run_id = r.run_id AND w.status = 'waiting'
 WHERE r.finished_at IS NULL AND w.timeout_at IS NULL;
 ```
 
+### A repeated step receives its original input (#726)
+
+A sequential durable step's output is now saved to the run's stored context with the
+checkpoint that moves the run past the step. Earlier versions saved it just before, so a
+step that ran again after a pause, a dead worker or a retried error could receive its own
+earlier output as its prompt. There is no migration and no setting.
+
+**A synchronous `SwarmStepCompleted` listener that reads `ContextStore`** now finds the
+context as it was before that step: `data['last_output']`, `data['steps']` and the
+context's artifacts do not include the step yet. Hierarchical runs already worked this way. Use the
+event's `$output`, or, when output capture is off and you need the real text, the run's
+memory:
+
+```php
+use BuiltByBerry\LaravelSwarm\Contracts\SwarmMemory;
+use BuiltByBerry\LaravelSwarm\Enums\MemoryScope;
+
+$output = app(SwarmMemory::class)->get(MemoryScope::Run, $event->runId, 'last_output');
+```
+
+**A synchronous `SwarmStepCompleted` listener that writes `ContextStore`** during a
+sequential run no longer changes what the next agent receives. When the step's checkpoint
+commits, it saves the step's own context over what the listener wrote, with no error, so an
+edited `last_output` and any added data or metadata are lost. If the checkpoint does not
+commit, the listener's change stays, and the repeated step can see it.
+
+**A run that ends before the step runs again**, because it was cancelled or timed out,
+no longer has the discarded attempt's output in its final `ContextStore` row. The attempt
+stays in the run's recorded steps, and its tokens stay in that row's `usage` metadata. The
+run's history can still show the discarded output after a timeout, as before.
+
+**`completed_steps`** in a sequential run's stored context, and in the metadata of its later
+events, now counts the steps checkpointed so far. It stayed 0 before. The last step
+completes the run instead of checkpointing, so a finished three-step run shows 2.
+
+A run that an earlier version already left between a recorded step and its checkpoint
+still repeats that step once with the wrong input: the original was overwritten. This is a
+run that was paused while a step ran, is waiting to retry a step that was recorded, or lost
+its worker at that point. Let running steps finish before you stop the old workers. Then,
+before you start the new ones or resume anything, list the runs in this state (adjust the
+table names to your configuration). If a run's result matters, cancel it and start it again.
+A run whose worker died stays `running` until a new worker picks it up; it is then
+cancelled without calling an agent.
+
+```sql
+SELECT r.run_id, r.status
+FROM swarm_durable_runs r
+JOIN swarm_run_steps s ON s.run_id = r.run_id AND s.step_index = r.next_step_index
+WHERE r.topology = 'sequential' AND r.finished_at IS NULL;
+```
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0
