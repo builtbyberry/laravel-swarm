@@ -74,16 +74,21 @@ isolation. If workflow runtime becomes prohibitive, maintainers may split
 **lowest**-resolution lint, coverage, or process-concurrency into a nightly job;
 until then, pull requests validate both matrices equally.
 
-**Laravel floor proof** — the two **lowest** jobs are the proof of the declared
+**Dependency floor proof** — the two **lowest** jobs are the proof of the declared
 floor. `verify-adoption-dependencies.php minimum` fails unless they resolved and
-installed exactly Laravel **13.46.0** and Laravel AI **1.0.0** from their
+installed exactly Laravel **13.46.0** and Laravel AI **1.3.0** from their
 official source commits. No job ignores a security advisory. If an advisory is
-later published against 13.46.0, Composer resolves a newer release and that
-verification fails on purpose: the declared floor is then no longer installable,
-and the fix is to decide the new floor, not to add an advisory ignore. The floor
-lives in the `illuminate/concurrency` constraint in `composer.json`, the expected
-constraint and the exact version and commit in `verify-adoption-dependencies.php`,
-the fixtures in `tests/Unit/Adoption/DependencyProofTest.php`, the requirements
+later published against Laravel 13.46.0, Composer resolves a newer release and that
+verification fails on purpose. If one is published against Laravel AI 1.3.0, the
+install step itself fails, because `tests.yml` asks for that exact release. Either
+way the declared floor is then no longer installable, and the fix is to decide the
+new floor, not to add an advisory ignore. The floors live in the
+`illuminate/concurrency` and `laravel/ai` constraints in `composer.json`, the
+`laravel/ai` version in the lowest install step of `tests.yml`, the expected
+constraints and the exact versions and commits in `verify-adoption-dependencies.php`,
+the fixtures in `tests/Unit/Adoption/DependencyProofTest.php`, the `laravel/ai`
+version and commit in `tests/Feature/Adoption/NativeApprovalRecoveryProofTest.php`
+and `docs/native-approval-recovery-proof.md`, the requirements
 lines in `README.md` and `docs/getting-started.md`, and a new `UPGRADING.md`
 section; move them together.
 

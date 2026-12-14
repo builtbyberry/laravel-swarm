@@ -38,8 +38,8 @@ Upstream native pins: official Laravel AI `1.1.0`
 (`a47929ad17d84528e37f1f85927d14824604b09e`), Laravel 13.34.0
 (`c829b4982d29344cbcf1d7ad78eb5d2bb8ae66c4`), and native MCP 1.0.1
 (`92987a9d03847801299ff4abe909ba7686147dde`): the current releases on the day the
-candidate was cut. `composer.json` requires `laravel/ai` `^1.0`; the package's own
-test matrix also covers v1.0.0 and v1.0.1.
+candidate was cut. `composer.json` required `laravel/ai` `^1.0` (since raised to `^1.3.0`); the package's own
+test matrix also covered v1.0.0 and v1.0.1.
 
 ### Why the companion siblings were required
 

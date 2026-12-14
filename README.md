@@ -65,9 +65,9 @@ decisions remain outside this input surface. See
 
 - PHP **^8.4**
 - Laravel **^13.46.0** (requires `illuminate/concurrency` **^13.46.0**; [why 13.46.0](UPGRADING.md#laravel-13460-is-now-the-minimum))
-- `laravel/ai` **^1.0**
+- `laravel/ai` **^1.3.0** ([why 1.3.0](UPGRADING.md#laravelai-130-is-now-the-minimum))
 
-PHP **^8.4** is supported alongside PHP 8.5. As of **v0.27.0**, the official `laravel/ai` requirement is **^1.0**. Upgrade the dependency and Swarm together; see [UPGRADING.md](UPGRADING.md#upgrading-to-v0270).
+PHP **^8.4** is supported alongside PHP 8.5. As of **v0.30.0**, the official `laravel/ai` requirement is **^1.3.0**. Upgrade the dependency and Swarm together; see [UPGRADING.md](UPGRADING.md#laravelai-130-is-now-the-minimum).
 
 Before upgrading to v0.28, follow the required migration, worker-restart,
 `APP_KEY`, and config-cache steps in
@@ -85,7 +85,7 @@ Earlier versions of this document asked you to set `"minimum-stability": "dev"` 
 
 Laravel Swarm orchestrates the same Laravel AI agents, providers, and streams as your application. Treat Composer updates to Laravel or `laravel/ai` as integration-test events: run your test suite and any queued, streamed, or durable swarm smoke paths after dependency changes. This package's [changelog](CHANGELOG.md) covers Swarm-owned changes; it does not replace verification against upstream Laravel or Laravel AI releases.
 
-The declared `laravel/ai ^1.0` range permits compatible 1.x releases. Treat minor
+The declared `laravel/ai ^1.3.0` range permits compatible 1.x releases. Treat minor
 and patch updates as integration-test events; a successful Composer resolution
 alone does not verify an application's workflow behavior. See the
 [Laravel AI 1.0 upgrade guidance](UPGRADING.md#upgrading-to-v0270).

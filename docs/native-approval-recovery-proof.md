@@ -1,10 +1,12 @@
 # Native approval continuation and recovery proof
 
 This document records a proof, not a Laravel Swarm approval bridge. The proof
-targets the released `laravel/ai` v1.0.0 source at
+was accepted on the released `laravel/ai` v1.0.0 source at
 `101c7ea33cd8569d82570f753fbf38e48b7d3d95` and the shipped Laravel Swarm
-v0.27.0 baseline at `06ee4c8c095f3999f32aebd849c3534f5283d1a4`.
-Later `laravel/ai ^1.0` releases are checked behaviorally rather than being
+v0.27.0 baseline at `06ee4c8c095f3999f32aebd849c3534f5283d1a4`. Since the
+minimum became `laravel/ai` 1.3.0, its test pins the v1.3.0 source at
+`6837b4c557f67e04e8a13d882fe7724032278c27`.
+Later `laravel/ai ^1.3.0` releases are checked behaviorally rather than being
 required to retain that source reference.
 
 Laravel Swarm still rejects a native approval outcome by default. This proof
@@ -46,7 +48,7 @@ already the public storage capability; the gap is that recorder selection checks
 the concrete trait rather than the `RemembersConversations` contract.
 
 Assertions against Laravel AI's conversation tables and serialized `steps` JSON
-characterize the pinned v1.0.0 first-party database store. They are white-box
+characterize the pinned release's first-party database store. They are white-box
 evidence for this proof, not a promise that the upstream schema is a public API.
 
 ## Saved-result continuation is not presently supported
