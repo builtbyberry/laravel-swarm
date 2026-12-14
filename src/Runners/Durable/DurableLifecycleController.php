@@ -13,6 +13,7 @@ use BuiltByBerry\LaravelSwarm\Events\SwarmPaused;
 use BuiltByBerry\LaravelSwarm\Events\SwarmResumed;
 use BuiltByBerry\LaravelSwarm\Exceptions\DurableWaitSetChangedException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableCancelResult;
 use BuiltByBerry\LaravelSwarm\Responses\DurablePauseResult;
@@ -148,6 +149,12 @@ class DurableLifecycleController
                     $this->historyStore->syncDurableState($runId, $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
 
                     if ($updated['status'] === 'waiting') {
+                        // Still waiting on something else, but a required child failed while it
+                        // was paused: its step job fails it.
+                        if ($this->durableRuns instanceof DatabaseDurableRunStore && $this->durableRuns->failedRequiredChild($runId) !== null) {
+                            $this->eager->enqueueStep($runId, (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
+                        }
+
                         return true;
                     }
 

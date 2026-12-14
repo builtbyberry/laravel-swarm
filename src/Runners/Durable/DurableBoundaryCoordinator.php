@@ -56,7 +56,7 @@ class DurableBoundaryCoordinator
                 continue;
             }
 
-            $this->dispatchChildSwarm($run['run_id'], $definition['swarm'], $definition['task'], (string) $index, $deferEffects);
+            $this->dispatchChildSwarm($run['run_id'], $definition['swarm'], $definition['task'], (string) $index, $deferEffects, (bool) ($definition['required'] ?? false));
 
             return true;
         }
@@ -98,8 +98,8 @@ class DurableBoundaryCoordinator
     /**
      * @param  string|array<string, mixed>|RunContext  $task
      */
-    protected function dispatchChildSwarm(string $parentRunId, string $childSwarmClass, string|array|RunContext $task, ?string $dedupeKey, ?Closure $deferEffects = null): DurableChildRun
+    protected function dispatchChildSwarm(string $parentRunId, string $childSwarmClass, string|array|RunContext $task, ?string $dedupeKey, ?Closure $deferEffects = null, bool $required = false): DurableChildRun
     {
-        return $this->children->dispatchChildSwarm($parentRunId, $childSwarmClass, $task, $dedupeKey, $deferEffects);
+        return $this->children->dispatchChildSwarm($parentRunId, $childSwarmClass, $task, $dedupeKey, $deferEffects, $required);
     }
 }

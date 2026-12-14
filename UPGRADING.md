@@ -146,10 +146,14 @@ A subclass that overrides `undispatchedChildRuns()`, `childRuns()`,
 child completion, parent cancellation and parent reconciliation no longer call them. If you overrode `childRunForChild()` to give recovery
 a child's real input, remove that override: recovery now uses the kept input.
 
+`DurableSwarmManager::dispatchChildSwarm()` has a new last parameter, `bool $required = false`
+(#716). Calls need no change. A subclass that overrides the method must add it.
+
 **Rolling back.** Let pending children start or finish first, then stop the workers and
 roll back the migration with the v0.30 package still installed. Dropping the column
 erases the kept inputs, and an earlier version recovers any child still pending from
-its capture view.
+its capture view. An earlier version also ignores `required` (#716): let parents with a
+required child end first.
 
 ## Upgrading to v0.29.0
 

@@ -20,6 +20,8 @@ Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps 
 
 ### Added
 
+- **A parent can require a child swarm (#716).** Add `'required' => true` to an entry of `durableChildSwarms()`, or pass `required: true` to `DurableSwarmManager::dispatchChildSwarm()`. If that child fails or is cancelled, the parent fails with the new `RequiredChildSwarmFailedException`, which names the child, and runs no later step. It does not wait for anything else it was waiting on, and `swarm:recover` fails it if the job that should have was lost. Off by default: without the mark a parent continues after a failed child, as before, and its next agent is not told. Needs the bundled database store; a queued hierarchical parent cannot require a child. See [Requiring a child swarm](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-child-swarms.md#requiring-a-child-swarm).
+
 - **`swarm.durable.child_swarms.retain_input` (`SWARM_DURABLE_RETAIN_CHILD_INPUT`, default `true`) (#455).** Controls whether a child swarm's input is kept for recovery, separately from `swarm.capture.inputs`. Turn it off to store no copy; see [Upgrading to v0.30.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-v0300).
 
 ### Changed

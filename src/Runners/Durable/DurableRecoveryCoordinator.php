@@ -224,6 +224,17 @@ class DurableRecoveryCoordinator
             ...$this->deliverTerminalChildren($runId, $swarmClass, $limit),
         ];
 
+        // Past the grace period, so not the step a delivery above has just queued.
+        $requiredChildRuns = $this->durableRuns instanceof DatabaseDurableRunStore
+            ? $this->durableRuns->waitingOnFailedRequiredChild($runId, $swarmClass, $limit, $graceSeconds)
+            : [];
+
+        foreach ($requiredChildRuns as $run) {
+            $dispatch = $dispatchStep($run['run_id'], (int) $run['next_step_index'], $run['queue_connection'], $run['queue_name']);
+            unset($dispatch);
+            $this->durableRuns->markWaitingRecoveryDispatched($run['run_id']);
+        }
+
         $childParentIds = $this->durableRuns instanceof DatabaseDurableRunStore
             ? $this->recoverChildIntents($this->durableRuns, $runId, $swarmClass, $limit, $graceSeconds)
             : $this->recoverChildIntentsFromEvidence($runId, $swarmClass, $limit);
@@ -243,6 +254,7 @@ class DurableRecoveryCoordinator
             array_map(static fn (array $run): string => $run['run_id'], $queuedResumes),
             array_map(static fn (array $run): string => $run['run_id'], $timedOutWaits),
             $toldParentIds,
+            array_map(static fn (array $run): string => $run['run_id'], $requiredChildRuns),
             $childParentIds,
         )));
     }

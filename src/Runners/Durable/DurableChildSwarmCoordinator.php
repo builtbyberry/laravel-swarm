@@ -71,9 +71,14 @@ class DurableChildSwarmCoordinator
      * @param  string|array<string, mixed>|RunContext  $task
      * @param  (Closure(Closure(): void): void)|null  $deferEffects  Collect effects for later execution; null invokes them here.
      */
-    public function dispatchChildSwarm(string $parentRunId, string $childSwarmClass, string|array|RunContext $task, ?string $dedupeKey = null, ?Closure $deferEffects = null): DurableChildRun
+    public function dispatchChildSwarm(string $parentRunId, string $childSwarmClass, string|array|RunContext $task, ?string $dedupeKey = null, ?Closure $deferEffects = null, bool $required = false): DurableChildRun
     {
         $parent = $this->runs->requireRun($parentRunId);
+
+        if ($required) {
+            $this->ensureCanRequireChild($parent);
+        }
+
         $swarm = $this->application->make($childSwarmClass);
 
         if (! $swarm instanceof Swarm) {
@@ -84,7 +89,7 @@ class DurableChildSwarmCoordinator
         $context->mergeMetadata(['parent_run_id' => $parentRunId]);
         $waitName = $this->childWaitName($context->runId);
 
-        $this->persistChildIntent($parent, $context, $childSwarmClass, $waitName, $dedupeKey, $deferEffects);
+        $this->persistChildIntent($parent, $context, $childSwarmClass, $waitName, $dedupeKey, $deferEffects, $required);
 
         $dispatch = function () use ($parentRunId, $context, $childSwarmClass, $waitName): void {
             if (is_callable($this->afterChildIntentHook)) {
@@ -117,10 +122,27 @@ class DurableChildSwarmCoordinator
     }
 
     /**
+     * Refuse a required child where its failure could not fail the parent, before anything is
+     * written for it.
+     *
+     * @param  array<string, mixed>  $parent
+     */
+    protected function ensureCanRequireChild(array $parent): void
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore) {
+            throw new SwarmException("Cannot dispatch a required child swarm for durable run [{$parent['run_id']}]: required child swarms need the bundled database durable run store.");
+        }
+
+        if ($this->runs->isQueueHierarchicalParallel($parent)) {
+            throw new SwarmException("Cannot dispatch a required child swarm for run [{$parent['run_id']}]: a queued hierarchical run cannot require a child swarm. Dispatch the parent with dispatchDurable().");
+        }
+    }
+
+    /**
      * @param  array<string, mixed>  $parent
      * @param  (Closure(Closure(): void): void)|null  $deferEffects  Collect effects for later execution; null invokes them here.
      */
-    protected function persistChildIntent(array $parent, RunContext $childContext, string $childSwarmClass, string $waitName, ?string $dedupeKey = null, ?Closure $deferEffects = null): void
+    protected function persistChildIntent(array $parent, RunContext $childContext, string $childSwarmClass, string $waitName, ?string $dedupeKey = null, ?Closure $deferEffects = null, bool $required = false): void
     {
         $parentRunId = (string) $parent['run_id'];
         $reason = "Waiting for child swarm [{$childContext->runId}].";
@@ -128,6 +150,11 @@ class DurableChildSwarmCoordinator
             'child_run_id' => $childContext->runId,
             'child_swarm_class' => $childSwarmClass,
         ]);
+
+        // After the capture policy, which may redact what it is given.
+        if ($required) {
+            $metadata[DatabaseDurableRunStore::CHILD_REQUIRED] = true;
+        }
 
         // Prepared before the transaction: a context that cannot be encoded or sealed must
         // not cost the parent its checkpoint. Such a child is still dispatched below, or
@@ -755,6 +782,10 @@ class DurableChildSwarmCoordinator
                     return false;
                 }
 
+                $failsParent = $child['status'] !== 'completed'
+                    && $this->durableRuns instanceof DatabaseDurableRunStore
+                    && $this->durableRuns->failedRequiredChild((string) $parent['run_id'], $waitName) !== null;
+
                 $context = $this->runs->loadContextForUpdate($parent['run_id']);
                 $children = is_array($context->metadata['durable_child_runs'] ?? null) ? $context->metadata['durable_child_runs'] : [];
                 $children[$child['child_run_id']] = [
@@ -774,7 +805,9 @@ class DurableChildSwarmCoordinator
                 // close (#664).
                 $firstDelivery = $this->durableRuns->markChildTerminalEventDispatched((string) $child['child_run_id']);
 
-                if ($this->runs->closerDispatchesStep($updated)) {
+                // A required child that failed fails the parent at its next step job, which is
+                // queued even while the parent waits on something else.
+                if ($this->runs->closerDispatchesStep($updated) || ($failsParent && $updated['status'] === 'waiting')) {
                     $this->eager->enqueueStep($parent['run_id'], (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
                 } elseif ($updated['status'] === 'waiting') {
                     // Never inside this transaction: the join release locks the parent's other

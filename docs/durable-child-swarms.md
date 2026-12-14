@@ -113,6 +113,75 @@ The declared child intent is committed with the step checkpoint, so the parent
 can recover a committed intent without replaying the provider call that created
 it. Child dispatch runs after commit.
 
+## Requiring A Child Swarm
+
+By default a parent continues when its child fails or is cancelled, and its next agent
+is **not** told: nothing about the failure is added to the agent's prompt. Mark the
+child as required when the parent's remaining work makes no sense without it:
+
+```php
+return [
+    [
+        'swarm' => ReviewSwarm::class,
+        'task' => ['document_id' => $documentId],
+        'required' => true,
+    ],
+];
+```
+
+or, when you dispatch it yourself:
+
+```php
+app(DurableSwarmManager::class)->dispatchChildSwarm(
+    parentRunId: $parentRunId,
+    childSwarmClass: ReviewSwarm::class,
+    task: ['document_id' => $documentId],
+    required: true,
+);
+```
+
+If a required child fails or is cancelled, for any reason, the parent fails with
+`RequiredChildSwarmFailedException` and runs no later step. Its failure record holds
+`child_run_id` and `child_swarm_class`, also when capture settings redact its message. The
+failure is recorded and announced (`SwarmFailed`) like any other, and is never retried.
+A required child that completes changes nothing.
+
+| The parent, when its required child ends badly | What happens |
+|---|---|
+| Waits on this child, alone or with other waits | Fails without waiting for the others. |
+| Waits at a parallel join | Fails. A branch already running may finish; the others are cancelled without running. |
+| Is paused | Stays paused, and fails when it is resumed. |
+| Waits to retry a step | Fails when the retry is due, before an agent runs. |
+| Is running a step | That step may finish. Nothing after it runs. If the step throws, the parent's failure still names the child. |
+| Is past its deadline | Fails naming the child, not as timed out. |
+| Has been asked to cancel | Is cancelled, or timed out if it is also past its deadline. |
+| Is itself a required child | Its own parent fails too. |
+
+The parent's other children keep running when it fails. Cancel them yourself if they are
+no longer needed.
+
+A child dispatched more than once under one run ID is required if any of those dispatches
+said so. A required child that could not be started has failed: dispatching it again does
+not save the parent. Sending the signal `child:<child-run-id>` to the parent by hand closes the wait
+before the child ends: the parent then continues whatever becomes of the child. Use it
+only to override the requirement on purpose.
+
+If a parallel branch fails the parent first, the parent's failure names that branch.
+
+`dispatchChildSwarm()` refuses a required child with a `SwarmException`, before anything
+is written for it, when the durable store is not the bundled database store (or a subclass
+of it), and when the parent is a queued hierarchical run. A required child declared in
+`durableChildSwarms()` on another store is refused the same way, which rolls back the
+checkpoint: recovery then
+[repeats the step](durable-waits-and-signals.md), and its provider cost, until you fix the
+declaration or cancel the run.
+
+Only a child the parent has dispatched can fail it. Declared children are started one at a
+time, between two steps of the parent, and the parent waits for each before it starts the
+next. A parent with no step left completes without starting the rest, required or not, and
+top-level parallel and queued hierarchical parents start none. Use `dispatchChildSwarm()`
+when the child must run.
+
 ## What Happens At Runtime
 
 Dispatching a child checkpoints the parent into a durable child wait. The child
@@ -137,7 +206,7 @@ child's run until its parent has been told or has ended.
 
 The parent's deadline (`swarm.timeout` or `#[Timeout]`) counts from its start, time spent
 waiting on a child included. A parent told after its deadline fails as timed out at its
-next step instead of running it, so set the timeout above the longest child plus, if a
+next step instead of running it (or names the child, if a [required](#requiring-a-child-swarm) one failed), so set the timeout above the longest child plus, if a
 parent should survive a lost worker, the grace period and one recovery interval.
 
 Child output and failure details stay on the child lineage row and child run
@@ -235,8 +304,9 @@ run has already ended keeps its own outcome. Cancelling a child that is not runn
 and the parent continues. Child failures are recorded on the child run and
 lineage row; the parent observes the terminal child state through reconciliation.
 
-Use application code or a later agent step to decide how the parent should
-interpret failed child work.
+A parent continues after a failed child unless that child was
+[required](#requiring-a-child-swarm). Use application code or a later agent step to
+decide how it should interpret failed child work: the agent is not told by itself.
 
 ## Capture And Privacy
 
