@@ -395,6 +395,23 @@ outcomes are kept: the outer write lands only while the row is still as it read 
 otherwise reads the row again and adds its outcome to that (#733). The same holds for a
 step's checkpoint, a fan-out and the run's completion, which write the context too.
 
+A write that keeps missing does not write over the newer row. It fails with a
+`SwarmException` naming the run, and the transaction it ran in rolls back (a signal's
+caller receives the exception, a step's job fails as it would for any other error in
+its checkpoint, and `swarm:recover` logs a wait timeout it could not close and tries it
+again on its next sweep):
+
+- *was written again inside each of 11 attempts*: something in the same transaction (a
+  query listener, a `beforeExecuting` callback or a model hook) writes the run's context
+  on every query. Make it write once.
+- *the write matched no row although the row had not changed since it was read*: the
+  context table's `metadata` column does not compare as the package expects (an
+  unsupported database or column type), or a `DatabaseContextStore` or
+  `DatabaseDurableRunStore` subclass writes the row differently from how it reads it.
+  Report it with your database driver and version.
+- *lost its persisted context while it was being written*: something deleted the run's
+  context row inside the same transaction.
+
 ## Signals While Paused
 
 A signal delivered to a paused run that has an open wait of that name is

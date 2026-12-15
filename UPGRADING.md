@@ -261,34 +261,57 @@ WHERE r.topology = 'sequential' AND r.finished_at IS NULL;
 
 ### A context write nested inside another one is kept (#667, #733)
 
-Every writer of a durable run's stored context (a signal, a wait timeout, a child's
-outcome, a child's dispatch record, a step's usage, a step checkpoint, a fan-out and the
-run's completion) reads the context with a locking read, changes it and writes it back.
-Earlier versions lost a write of the **same run** that your code made in between, in the
-same database transaction, for example from a `DB::listen` callback, a `beforeExecuting`
-hook or a model hook: the outer write put the older context back with no error. Now the
-outer write lands only while the row's metadata is still what it read. If it is not, it
-reads the row again, applies only its own change to it and writes that, so both writes are
-kept. A signal, wait timeout or child outcome sent this way is accepted like any other.
-There is no migration and no setting.
+Every writer of a durable run's stored context that another write of the run can run
+inside (a signal, a wait timeout, a child's outcome, a child's dispatch record, a step's
+usage, a sequential or hierarchical step checkpoint, a fan-out and the run's completion)
+reads the context with a locking read, changes it and writes it back. Earlier versions
+lost a write of the **same run** that your code made in between, in the same database
+transaction, for example from a `DB::listen` callback, a `beforeExecuting` hook or a model
+hook: the outer write put the older context back with no error. Now the outer write lands
+only while the row's metadata is still what it read. If it is not, it reads the row again,
+applies only its own change to it and writes that, so both writes are kept. A signal, wait
+timeout or child outcome sent this way is accepted like any other. A run's failure and
+cancellation still write the context back whole: the run has left `waiting` by then, so a
+signal sent inside that write is not accepted and writes nothing. There is no migration and
+no setting.
 
 **Capture.** A wait closer, a child's dispatch record and a step's usage now write only the
 context's metadata. If `swarm.capture.active_context` is turned off while a run is open,
-they no longer replace the context data stored before with the redacted form; the run's
-next step checkpoint (or its completion) does.
+they no longer replace the input, data and artifacts stored before with the redacted form.
+The run's next write of its whole context does: its next step checkpoint or fan-out, its
+completion, or its failure or cancellation. A run that makes none of these writes again
+keeps them as they were until its context expires.
 
-**Custom context stores.** On a row that exists, the durable writers above no longer write
-through `DatabaseContextStore::put()`: a closer, a dispatch record and a step's usage use
-`putMetadataIfUnchanged()`, and a step checkpoint and the completion use
-`putIfMetadataUnchanged()`, which write the same columns `put()` writes. A subclass that
-overrides `put()` to change how a row is written should override those two the same way.
-`put()` is still used to write a row that does not exist yet.
+**Custom context stores.** `DatabaseContextStore` is `@internal`; if you subclass it
+(unsupported):
+
+- On a row that exists, the durable writers no longer write through `put()`. A closer, a
+  dispatch record and a step's usage use `putMetadataIfUnchanged()`; a sequential step
+  checkpoint, a queued hierarchical fan-out and the completion use
+  `putIfMetadataUnchanged()`. `put()` and `putIfMetadataUnchanged()` build the row in one
+  protected method, `contextRowValues()`: a subclass that changes how a row is written
+  overrides that instead of `put()`. `put()` is still used to write a row that does not
+  exist yet. A hierarchical checkpoint and the other fan-outs write the row from
+  `DatabaseDurableRunStore` (below).
+- The durable writers read the row through `findForWrite()` and `findMetadataForWrite()`.
+  An override of `findForUpdate()` or `findMetadataForUpdate()`, as the v0.29.0 notes
+  describe, still applies: those two read through it.
+- A subclass that already declares a method named `findForWrite()`,
+  `findMetadataForWrite()`, `putMetadataIfUnchanged()`, `putIfMetadataUnchanged()` or
+  `contextRowValues()` must match the new signatures, or PHP refuses to load it.
 
 **Custom durable run stores.** A subclass of `DatabaseDurableRunStore` that replaces
-`waitForBranches()` or `checkpointHierarchicalStep()` should keep their context write:
-merge what wait closers wrote from a locking read of the row into the context, then write
-only while the row's metadata is still what that read returned, reading it again and
-merging again otherwise.
+`waitForBranches()`, `checkpointHierarchicalStep()` or
+`checkpointHierarchicalStepWithNativeResult()` should keep their context write: merge the
+keys wait closers write (`durable_signals`, `durable_wait_outcomes`, `durable_child_runs`
+and `durable_dispatched_child_swarms`) from a locking read of the row into the context,
+then write only while the row's metadata is still what that read returned, reading it
+again and merging again otherwise. An implementation of `DurableRunStore` written from
+scratch carries the same obligation, stated on those methods.
+
+**If a write cannot land.** A durable context write that keeps missing fails with a
+`SwarmException` naming the run rather than writing over a newer row; see
+[Durable Waits And Signals](docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing).
 
 ### A wait closed inside another close no longer leaves the run waiting (#729)
 

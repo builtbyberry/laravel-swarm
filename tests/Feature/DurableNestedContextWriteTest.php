@@ -247,6 +247,28 @@ test('a run\'s completion keeps a signal nested in it (#733)', function (): void
     expect(app(DurableSwarmManager::class)->find($runId)['status'])->toBe('completed');
 });
 
+// With active-context capture turned off mid-run (a durable run cannot be dispatched
+// with it off), the stored context is a separate, redacted copy: the retry must build it
+// again from the merged context, or the copy it writes misses the nested signal.
+test('a sequential checkpoint whose stored context is a redacted copy keeps a signal nested in it (#733)', function (): void {
+    nestedWriteFakeAgents(FakeWriter::class, nestedWriteOpenB(...));
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-write-733')->runId;
+    InStepWaitRetryScenarios::advance($runId, 0);
+    config()->set('swarm.capture.active_context', false);
+
+    nestedWriteExpectBKept($runId, nestedWriteAdvance($runId, 1, 'read', [[DurableRunRecorder::class, 'checkpointSequential']]));
+});
+
+test('a run\'s completion whose stored context is a redacted copy keeps a signal nested in it (#733)', function (): void {
+    nestedWriteFakeAgents(FakeEditor::class, nestedWriteOpenB(...));
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-write-733')->runId;
+    InStepWaitRetryScenarios::advance($runId, 0);
+    InStepWaitRetryScenarios::advance($runId, 1);
+    config()->set('swarm.capture.active_context', false);
+
+    nestedWriteExpectBKept($runId, nestedWriteAdvance($runId, 2, 'read', [[DurableRunRecorder::class, 'complete']]));
+});
+
 test('a child\'s dispatch record keeps a signal nested in it, and the child is dispatched once (#733)', function (string $at): void {
     $childRunId = null;
     nestedWriteFakeAgents(FakeWriter::class, static function (string $runId) use (&$childRunId): void {
@@ -482,7 +504,9 @@ test('a child dispatched inside a signal\'s publish keeps its dispatch record an
     }
 })->with('nested write points');
 
-test('a queued hierarchical join that passed its waits opens no wait for a signal nested in its fan-out (#730)', function (): void {
+// The queued fan-out's own context writes (#733): a join released past its waits opens
+// no new wait, so a signal nested in the fan-out is only recorded (#730).
+test('a queued hierarchical join that passed its waits opens no wait for a signal nested in its fan-out (#733)', function (): void {
     config()->set('queue.default', 'null');
     config()->set('swarm.queue.hierarchical_parallel.coordination', 'multi_worker');
     foreach ([ContextStore::class, ArtifactRepository::class, RunHistoryStore::class, DurableRunStore::class, SwarmRunner::class, QueuedHierarchicalCoordinator::class, DurableSwarmManager::class] as $abstract) {
@@ -540,4 +564,61 @@ test('a queued hierarchical join that passed its waits opens no wait for a signa
         ->and($openError)->toBeInstanceOf(Throwable::class)
         ->and($results->b ?? null)->toBe('recorded')
         ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'b')->exists())->toBeFalse();
+});
+
+test('a queued hierarchical fan-out with active-context capture off keeps a close that waitForBranches() merged (#733)', function (): void {
+    config()->set('queue.default', 'null');
+    config()->set('swarm.queue.hierarchical_parallel.coordination', 'multi_worker');
+    foreach ([ContextStore::class, ArtifactRepository::class, RunHistoryStore::class, DurableRunStore::class, SwarmRunner::class, QueuedHierarchicalCoordinator::class, DurableSwarmManager::class] as $abstract) {
+        app()->forgetInstance($abstract);
+    }
+
+    FakeHierarchicalCoordinator::fake([[
+        'start_at' => 'gather_node',
+        'nodes' => [
+            'gather_node' => ['type' => 'worker', 'agent' => FakeResearcher::class, 'prompt' => 'gather', 'next' => 'parallel_node'],
+            'parallel_node' => ['type' => 'parallel', 'branches' => ['writer_node', 'editor_node'], 'next' => 'join_node'],
+            'writer_node' => ['type' => 'worker', 'agent' => FakeWriter::class, 'prompt' => 'write-branch'],
+            'editor_node' => ['type' => 'worker', 'agent' => FakeEditor::class, 'prompt' => 'edit-branch'],
+            'join_node' => ['type' => 'worker', 'agent' => FakeResearcher::class, 'prompt' => 'join', 'next' => 'finish_node', 'loop' => ['to' => 'gather_node', 'max_iterations' => 2]],
+            'finish_node' => ['type' => 'finish', 'output_from' => 'join_node'],
+        ],
+    ]]);
+    FakeResearcher::fake(static fn (): string => 'researcher-out');
+    FakeWriter::fake(static fn (): string => 'writer-out');
+    FakeEditor::fake(static fn (): string => 'editor-out');
+    $runId = 'queued-capture-off-733';
+
+    (new InvokeSwarm(FakeHierarchicalFullSwarm::class, RunContext::from('queued-capture-off-733', $runId)->toQueuePayload()))->handle(app(SwarmRunner::class));
+
+    $manager = app(DurableSwarmManager::class);
+
+    foreach (DB::table('swarm_durable_branches')->where('run_id', $runId)->get() as $branch) {
+        (new AdvanceDurableBranch($runId, (string) $branch->branch_id))->handle($manager);
+    }
+
+    // Turned off mid-run: a durable run cannot be dispatched with it off.
+    config()->set('swarm.capture.active_context', false);
+
+    // A close committed to the row after waitForBranches()' read: its write misses, it
+    // re-reads the row and merges the close into the captured copy, which (capture off)
+    // is a separate object from the coordinator's context.
+    $probe = nestedWriteProbe($runId, 'read', [
+        [DatabaseDurableRunStore::class, 'waitForBranches'],
+        [QueuedHierarchicalDurableCoordinator::class, 'enter'],
+    ], [static function () use ($runId): void {
+        $metadata = nestedWriteContextMetadata($runId);
+        $metadata['durable_wait_outcomes']['z'] = ['status' => 'signalled'];
+        $metadata['durable_signals']['z'] = ['payload' => ['approved_by' => 'committed-733']];
+        DB::table('swarm_contexts')->where('run_id', $runId)->update(['metadata' => json_encode($metadata)]);
+    }]);
+
+    (new ResumeQueuedHierarchicalSwarm($runId))->handle(app(QueuedHierarchicalCoordinator::class));
+
+    expect($probe->fired)->toBe(1);
+
+    foreach (['context' => nestedWriteContextMetadata($runId), 'history' => nestedWriteHistoryMetadata($runId)] as $where => $metadata) {
+        expect($metadata['durable_wait_outcomes']['z']['status'] ?? null)->toBe('signalled', $where)
+            ->and($metadata['durable_signals']['z']['payload'] ?? null)->toBe(['approved_by' => 'committed-733'], $where);
+    }
 });

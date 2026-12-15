@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Support\DurableContextWrite;
+use Illuminate\Database\Connection;
+use Illuminate\Database\MySqlConnection;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -11,14 +13,15 @@ use Illuminate\Support\Facades\DB;
  *
  * @param  list<int>  $changed  rows each write reports changed, in order
  * @param  list<array<string, mixed>|null>  $rows  the row each re-read returns, in order
+ * @param  Connection|null  $connection  the connection the write runs on (only its kind is read)
  * @return array{writes: list<string>, reapplied: int}
  */
-function contextWriteRun(array $changed, array $rows): array
+function contextWriteRun(array $changed, array $rows, ?Connection $connection = null): array
 {
     $log = ['writes' => [], 'reapplied' => 0];
 
     DurableContextWrite::write(
-        DB::connection(),
+        $connection ?? DB::connection(),
         'run-733',
         'v0',
         ['k' => 'mine'],
@@ -61,10 +64,23 @@ test('off MySQL, a write that matches no row although the row has not changed fa
     contextWriteRun([0], [['metadata' => ['k' => 'mine'], 'metadata_text' => 'v0']]);
 })->throws(SwarmException::class, 'the write matched no row although the row had not changed since it was read');
 
+// MySQL reports changed rows, not matched ones: a write equal to the stored row changes
+// none. The connection is never queried here; only its kind is read.
+test('on MySQL, a write that changes no row of an unchanged row already holding its metadata counts as landed (#733)', function (): void {
+    $log = contextWriteRun([0], [['metadata' => ['k' => 'mine'], 'metadata_text' => 'v0']], new MySqlConnection(static fn () => null));
+
+    expect($log)->toBe(['writes' => ['v0'], 'reapplied' => 0]);
+});
+
+test('on MySQL, a write that changes no row of an unchanged row holding other metadata fails loud (#733)', function (): void {
+    contextWriteRun([0], [['metadata' => ['k' => 'theirs'], 'metadata_text' => 'v0']], new MySqlConnection(static fn () => null));
+})->throws(SwarmException::class, 'the write matched no row although the row had not changed since it was read');
+
 test('a row written again inside every attempt stops after the retry cap (#733)', function (): void {
     $writes = 0;
 
-    try {
+    // A closure, not an arrow function: the write counter is shared by reference.
+    expect(static function () use (&$writes): void {
         DurableContextWrite::write(
             DB::connection(),
             'run-733',
@@ -80,12 +96,6 @@ test('a row written again inside every attempt stops after the retry cap (#733)'
             },
             static fn (array $row): array => $row['metadata'],
         );
-    } catch (SwarmException $exception) {
-        expect($exception->getMessage())->toContain('written again inside each of '.(DurableContextWrite::MAX_RETRIES + 1).' attempts')
-            ->and($writes)->toBe(DurableContextWrite::MAX_RETRIES + 1);
-
-        return;
-    }
-
-    $this->fail('No exception was thrown.');
+    })->toThrow(SwarmException::class, 'written again inside each of '.(DurableContextWrite::MAX_RETRIES + 1).' attempts')
+        ->and($writes)->toBe(DurableContextWrite::MAX_RETRIES + 1);
 });

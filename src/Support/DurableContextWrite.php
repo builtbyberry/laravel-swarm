@@ -57,7 +57,7 @@ final class DurableContextWrite
             $row = $reread();
 
             if ($row === null) {
-                throw new SwarmException("Durable run [{$runId}] lost its persisted context while it was being written.");
+                throw new SwarmException("Durable run [{$runId}] lost its persisted context while it was being written: something deleted the run's context row inside the same transaction. Look for code that prunes or deletes swarm contexts from a query listener or model hook.");
             }
 
             if ($row['metadata_text'] === $expected) {
@@ -71,11 +71,11 @@ final class DurableContextWrite
                     return;
                 }
 
-                throw new SwarmException("Durable run [{$runId}]'s context could not be written: the write matched no row although the row had not changed since it was read.");
+                throw new SwarmException("Durable run [{$runId}]'s context could not be written: the write matched no row although the row had not changed since it was read. The context table's metadata column does not compare as the package expects (an unsupported database or column type), or a context store subclass writes differently from how it reads. Please report it with your database driver and version.");
             }
 
             if ($retry >= self::MAX_RETRIES) {
-                throw new SwarmException("Durable run [{$runId}]'s context could not be written: it was written again inside each of ".(self::MAX_RETRIES + 1).' attempts.');
+                throw new SwarmException("Durable run [{$runId}]'s context could not be written: it was written again inside each of ".(self::MAX_RETRIES + 1).' attempts. Something in the same transaction (a query listener, a beforeExecuting callback or a model hook) writes this run\'s context on every query; make it write once.');
             }
 
             $expected = (string) $row['metadata_text'];

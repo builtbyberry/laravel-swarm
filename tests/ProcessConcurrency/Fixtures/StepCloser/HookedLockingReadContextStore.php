@@ -16,13 +16,13 @@ use Closure;
  */
 final class HookedLockingReadContextStore extends DatabaseContextStore
 {
-    public ?Closure $beforeFindForUpdate = null;
+    public ?Closure $beforeLockedRow = null;
 
     protected function lockedRow(string $runId, array $columns = ['*']): ?object
     {
-        if ($this->beforeFindForUpdate !== null) {
-            $hook = $this->beforeFindForUpdate;
-            $this->beforeFindForUpdate = null;
+        if ($this->beforeLockedRow !== null) {
+            $hook = $this->beforeLockedRow;
+            $this->beforeLockedRow = null;
             $hook($runId);
         }
 

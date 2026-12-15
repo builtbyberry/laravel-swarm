@@ -14,6 +14,7 @@ use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
+use ReflectionMethod;
 
 /**
  * @internal
@@ -39,36 +40,12 @@ class DatabaseContextStore implements ContextStore
 
     public function put(RunContext $context, int $ttlSeconds): void
     {
-        // The active-context store is operational runtime state: it is the only
-        // persisted source of the top-level input for durable resume, so it
-        // always retains the true (sealed) input. CaptureDecision::Skip is
-        // honored on the *evidence* surfaces (run history, events, audit), not
-        // here. RunContext::input is a non-null string.
-        $contextPayload = $context->toArray();
-        $payload = [
-            'run_id' => $contextPayload['run_id'],
-            'input' => $this->cipher->seal($contextPayload['input']),
-            'data' => $this->encodeJson($contextPayload['data']),
-            'metadata' => $this->encodeJson($contextPayload['metadata']),
-            'artifacts' => $this->encodeJson($contextPayload['artifacts']),
-            'updated_at' => now(),
-            'expires_at' => DatabaseTtl::expiresAt($ttlSeconds),
-        ];
-
-        $updateColumns = ['input', 'data', 'metadata', 'artifacts', 'updated_at', 'expires_at'];
-        if (isset($contextPayload['native_input_ref'])) {
-            if (! $this->hasNativeInputReferenceColumn()) {
-                throw new SwarmException('Native input persistence requires the [native_input_ref] context column. Run migrations before enabling native inputs.');
-            }
-
-            $payload['native_input_ref'] = $contextPayload['native_input_ref'];
-            $updateColumns[] = 'native_input_ref';
-        }
+        $values = $this->contextRowValues($context, $ttlSeconds);
 
         $this->table()->upsert(
-            [array_merge($payload, ['created_at' => $payload['updated_at']])],
+            [['run_id' => $context->runId, ...$values, 'created_at' => $values['updated_at']]],
             ['run_id'],
-            $updateColumns,
+            array_keys($values),
         );
     }
 
@@ -114,15 +91,28 @@ class DatabaseContextStore implements ContextStore
      * text a durable write made from this read lands under (putMetadataIfUnchanged(),
      * putIfMetadataUnchanged(), #733). Same locking read, same decoding.
      *
+     * A subclass that overrides findForUpdate() (the read the v0.29.0 upgrade notes name)
+     * still decodes the row here: the metadata text is read first, then the row through
+     * the override. A write nested between the two reads leaves the text older than the
+     * row, so the conditional write made from them misses and is retried; it never lands
+     * over the nested write.
+     *
      * @return array{payload: array<string, mixed>, metadata_text: string}|null
      */
     public function findForWrite(string $runId): ?array
     {
-        $record = $this->lockedRow($runId);
+        if (! $this->overrides('findForUpdate')) {
+            $record = $this->lockedRow($runId);
 
-        return $record !== null
-            ? ['payload' => $this->hydrateContextRow($record, $runId), 'metadata_text' => (string) $record->metadata]
-            : null;
+            return $record !== null
+                ? ['payload' => $this->hydrateContextRow($record, $runId), 'metadata_text' => (string) $record->metadata]
+                : null;
+        }
+
+        $text = $this->lockedMetadataText($runId);
+        $payload = $text !== null ? $this->findForUpdate($runId) : null;
+
+        return $text !== null && $payload !== null ? ['payload' => $payload, 'metadata_text' => $text] : null;
     }
 
     /**
@@ -137,35 +127,40 @@ class DatabaseContextStore implements ContextStore
      */
     public function findMetadataForUpdate(string $runId): ?array
     {
-        return $this->findMetadataForWrite($runId)['metadata'] ?? null;
+        $record = $this->lockedRow($runId, ['metadata']);
+
+        return $record !== null ? $this->decodeMetadata($record->metadata) : null;
     }
 
     /**
      * findMetadataForUpdate(), with the metadata exactly as the database returned it (see
-     * findForWrite()).
+     * findForWrite()). A subclass that overrides findMetadataForUpdate() still decodes the
+     * metadata here, read after the text as findForWrite() reads it.
      *
      * @return array{metadata: array<string, mixed>, metadata_text: string}|null null when the run has no context row
      */
     public function findMetadataForWrite(string $runId): ?array
     {
-        $record = $this->lockedRow($runId, ['metadata']);
+        if (! $this->overrides('findMetadataForUpdate')) {
+            $record = $this->lockedRow($runId, ['metadata']);
 
-        if ($record === null) {
-            return null;
+            return $record !== null
+                ? ['metadata' => $this->decodeMetadata($record->metadata), 'metadata_text' => (string) $record->metadata]
+                : null;
         }
 
-        $metadata = $this->decodeJson($record->metadata, []);
+        $text = $this->lockedMetadataText($runId);
+        $metadata = $text !== null ? $this->findMetadataForUpdate($runId) : null;
 
-        return ['metadata' => is_array($metadata) ? $metadata : [], 'metadata_text' => (string) $record->metadata];
+        return $text !== null && $metadata !== null ? ['metadata' => $metadata, 'metadata_text' => $text] : null;
     }
 
     /**
      * Write only the row's metadata (and its updated_at and expires_at), while the metadata
-     * is still $expectedMetadata, the text a locking read returned (#733). A wait closer,
-     * a child's dispatch record and a step's usage change nothing else of the row. Returns
-     * the rows the database reports changed: 0 when the row was written since it was read,
-     * and on MySQL and MariaDB also when every value equals the stored one (see
-     * Support\DurableContextWrite).
+     * is still $expectedMetadata, the text a locking read returned (#733). Nothing else of
+     * the row is written. Returns the rows the database reports changed: 0 when the row
+     * was written since it was read, and on MySQL and MariaDB also when every value equals
+     * the stored one (see Support\DurableContextWrite).
      *
      * @param  array<string, mixed>  $metadata
      */
@@ -180,13 +175,31 @@ class DatabaseContextStore implements ContextStore
 
     /**
      * put(), as an update of the existing row that lands only while its metadata is still
-     * $expectedMetadata, the text a locking read returned (#733). A durable step writes its
-     * context this way: the columns and their encoding are put()'s. Returns the rows the
-     * database reports changed, as putMetadataIfUnchanged() does. A subclass that changes how
-     * put() writes a row changes this the same way.
+     * $expectedMetadata, the text a locking read returned (#733). It writes the columns put()
+     * writes, from the same contextRowValues(). Returns the rows the database reports
+     * changed, as putMetadataIfUnchanged() does.
      */
     public function putIfMetadataUnchanged(RunContext $context, int $ttlSeconds, string $expectedMetadata): int
     {
+        return $this->whereContextMetadataIs($this->table()->where('run_id', $context->runId), $expectedMetadata)
+            ->update($this->contextRowValues($context, $ttlSeconds));
+    }
+
+    /**
+     * The columns put() and putIfMetadataUnchanged() write for a context, encoded as
+     * stored. A subclass that changes how a context row is written overrides this, and
+     * both writes change with it. DatabaseDurableRunStore builds the same row for its
+     * step writes (writeStepContext()).
+     *
+     * @return array<string, mixed>
+     */
+    protected function contextRowValues(RunContext $context, int $ttlSeconds): array
+    {
+        // The active-context store is operational runtime state: it is the only
+        // persisted source of the top-level input for durable resume, so it
+        // always retains the true (sealed) input. CaptureDecision::Skip is
+        // honored on the *evidence* surfaces (run history, events, audit), not
+        // here. RunContext::input is a non-null string.
         $contextPayload = $context->toArray();
         $values = [
             'input' => $this->cipher->seal($contextPayload['input']),
@@ -205,7 +218,36 @@ class DatabaseContextStore implements ContextStore
             $values['native_input_ref'] = $contextPayload['native_input_ref'];
         }
 
-        return $this->whereContextMetadataIs($this->table()->where('run_id', $contextPayload['run_id']), $expectedMetadata)->update($values);
+        return $values;
+    }
+
+    /**
+     * The row's metadata text, with the locking read, for a subclass's own read seam
+     * (findForWrite(), findMetadataForWrite()).
+     */
+    private function lockedMetadataText(string $runId): ?string
+    {
+        $record = $this->lockedRow($runId, ['metadata']);
+
+        return $record !== null ? (string) $record->metadata : null;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function decodeMetadata(?string $metadata): array
+    {
+        $decoded = $this->decodeJson($metadata, []);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * Whether a subclass declares its own $method, so the write paths read through it.
+     */
+    private function overrides(string $method): bool
+    {
+        return (new ReflectionMethod($this, $method))->getDeclaringClass()->getName() !== self::class;
     }
 
     /**
@@ -223,7 +265,7 @@ class DatabaseContextStore implements ContextStore
     }
 
     /**
-     * Decode one context row for find() and findForUpdate(). A subclass that changes how
+     * Decode one context row for find(), findForUpdate() and findForWrite(). A subclass that changes how
      * a row is decoded overrides this, so both reads keep the same shape.
      *
      * @return array<string, mixed>

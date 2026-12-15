@@ -265,7 +265,7 @@ test('a wait timeout or child outcome of the run delivered during a closer\'s lo
     nestedPublishCloseA('signal', $runId);
 
     expect($probe->fired)->toBeTrue()
-        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', $waitName)->value('status'))->not->toBe('waiting')
+        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', $waitName)->value('status'))->toBe($nested === 'timeout' ? 'timed_out' : 'child_completed')
         ->and($warnings)->toBe([]);
 
     foreach (['context' => nestedPublishContextMetadata($runId), 'history' => nestedPublishHistoryMetadata($runId)] as $where => $metadata) {

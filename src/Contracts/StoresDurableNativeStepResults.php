@@ -33,6 +33,13 @@ interface StoresDurableNativeStepResults extends StoresDurableCitationEvidence
     ): void;
 
     /**
+     * DurableRunStore::checkpointHierarchicalStep() with the node's native result; the
+     * recorder calls this one whenever the store implements it. It carries the same
+     * obligation: before it writes `$context`, it merges what wait closers wrote to the
+     * context row into it, in place, and keeps a close of the run that runs inside this
+     * call in the same transaction (#733). The caller reads the merged keys back from
+     * `$context`.
+     *
      * @param  array<string, mixed>  $routeCursor
      * @param  array<string, mixed>|null  $routePlan
      * @param  array{node_id: string, output: string, citation_evidence?: array<string, mixed>, native_result_status?: string, native_result?: array<string, mixed>}|null  $nodeOutput

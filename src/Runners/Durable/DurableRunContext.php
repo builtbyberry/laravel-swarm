@@ -108,7 +108,7 @@ class DurableRunContext
      * when the run has no context row (the write is then an insert, as before).
      *
      * Only the row's metadata is read, with a locking read
-     * (DatabaseContextStore::findMetadataForUpdate()). Call it only inside a transaction
+     * (DatabaseContextStore::findMetadataForWrite()). Call it only inside a transaction
      * that has already WRITTEN the run row (a guarded update under the step's lease):
      * that holds the run row on MySQL and Postgres before the context row (the closers'
      * order, run then context), and gives the transaction SQLite's write lock before
@@ -116,7 +116,9 @@ class DurableRunContext
      * the caller's own write on any engine. On MySQL the locking read also returns the
      * latest committed row when the transaction's snapshot was taken before the closer
      * committed. A write of the run nested inside this transaction after this read is
-     * kept by putMergedContext() (#733).
+     * kept only when the returned text is passed to putMergedContext() (#733), or by
+     * mergeAndPutContext(), which makes both calls. A caller that writes with put()
+     * instead does so only where no close can nest: the run has already left waiting.
      */
     public function mergeCloserOutcomes(RunContext $context): ?string
     {
@@ -160,7 +162,6 @@ class DurableRunContext
      */
     public function putMergedContext(RunContext $context, ?string $metadataText, ContextStore $store, Closure $capture): void
     {
-
         if ($metadataText === null || ! $store instanceof DatabaseContextStore) {
             $store->put($capture($context), $this->ttlSeconds());
 
@@ -188,6 +189,17 @@ class DurableRunContext
     }
 
     /**
+     * mergeCloserOutcomes() and then putMergedContext(), for a caller that does nothing
+     * between them.
+     *
+     * @param  Closure(RunContext): RunContext  $capture  the context as it is stored
+     */
+    public function mergeAndPutContext(RunContext $context, ContextStore $store, Closure $capture): void
+    {
+        $this->putMergedContext($context, $this->mergeCloserOutcomes($context), $store, $capture);
+    }
+
+    /**
      * Read the run's context with a locking read, apply $change to it and write only the
      * row's metadata back (#733). A wait closer, a child's dispatch record and a step's
      * usage change nothing else of the row. The write lands only while the metadata is
@@ -208,7 +220,6 @@ class DurableRunContext
      */
     public function writeContextMetadata(string $runId, ContextStore $store, Closure $change, Closure $put): RunContext
     {
-
         if (! $store instanceof DatabaseContextStore) {
             $context = $this->loadContextForUpdate($runId);
             $change($context);

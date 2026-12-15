@@ -188,7 +188,7 @@ final class StepCloserWorker
         // write is the one paused.
         $history->afterRecordStep = static function (string $runId, ?string $token) use ($contexts, $dir, &$taker, &$stepToken): void {
             $stepToken = $token;
-            $contexts->beforeFindForUpdate = static function (string $runId) use ($dir, &$taker): void {
+            $contexts->beforeLockedRow = static function (string $runId) use ($dir, &$taker): void {
                 $mine = LockBarrier::connectionId();
                 $takerPid = (int) LockBarrier::await($dir, 'taker-pid', 30.0);
                 LockBarrier::signal($dir, 'write-started', (string) $mine);

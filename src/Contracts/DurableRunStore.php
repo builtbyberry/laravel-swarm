@@ -50,9 +50,8 @@ interface DurableRunStore
      * context instead erases them.
      *
      * A close of the run can also run inside this call, in the same transaction, between
-     * that read and the write (a query listener or a hook). The write must keep it: the
-     * database store writes only while the row's metadata is still what it read, and
-     * otherwise reads the row again and merges that in too (#733).
+     * that read and the write (a query listener or a hook). The write must keep it (#733);
+     * see DatabaseDurableRunStore::writeStepContext().
      */
     public function waitForBranches(string $runId, BranchWaitPayload $payload): void;
 

@@ -48,6 +48,8 @@ class DurableRunRecorder
             ], $context));
             // A wait closer may have committed since this context was loaded; merged in
             // under the run row markFailed() holds, so the terminal context keeps it (#652).
+            // A plain put(), not putMergedContext() (#733): the run is failed above, so a
+            // signal nested in this transaction is no longer accepted and writes nothing.
             $this->runs->mergeCloserOutcomes($context);
             $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
             // Not guarded by the history row's own lease (#720): it may be one a dead worker,
@@ -84,6 +86,8 @@ class DurableRunRecorder
             // A wait closer may have committed since this context was loaded; merged in
             // under the run row markCancelled() holds, so the terminal context and the
             // history below keep it (#652).
+            // A plain put(), not putMergedContext() (#733): the run is cancelled above, so
+            // a signal nested in this transaction is no longer accepted and writes nothing.
             $this->runs->mergeCloserOutcomes($context);
             $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
             $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), true);
