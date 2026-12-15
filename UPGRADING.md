@@ -311,7 +311,7 @@ scratch carries the same obligation, stated on those methods.
 
 **If a write cannot land.** A durable context write that keeps missing fails with a
 `SwarmException` naming the run rather than writing over a newer row; see
-[Durable Waits And Signals](docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing).
+[Durable Waits And Signals](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing).
 
 ### A wait closed inside another close no longer leaves the run waiting (#729)
 
