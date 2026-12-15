@@ -264,16 +264,23 @@ WHERE r.topology = 'sequential' AND r.finished_at IS NULL;
 A wait closer (a signal, a wait timeout or a child's outcome) reads the run's stored
 context, adds its outcome and writes the whole context back. If your code closes another
 wait of the **same run** while that happens, in the same database transaction, for example
-from a `DB::listen` callback, a model event or a database hook, that close is now refused
-before it writes anything. Earlier versions accepted it and then lost its outcome when the
-first close wrote the context back, with no error.
+from a `DB::listen` callback or a database hook, that close is now refused: its wait stays
+open and nothing of it is kept. Earlier versions accepted it and then lost its outcome when
+the first close wrote the context back, with no error.
 
 A refused `signal()` throws `SwarmException` with
-`Exceptions\DurableWaitSetChangedException` as `previous`, and its wait stays open. Send
-the signal again with the same idempotency key once the first close is done, for example
-from `DB::afterCommit()`. A wait timeout or child outcome refused this way stays open
-and the next `swarm:recover` sweep delivers it. A close of a different run, and a signal
-that closes no wait, are not affected. There is no migration and no setting.
+`Exceptions\DurableWaitSetChangedException` as `previous`. Catch it and send the signal
+again once the first close is done, for example from `DB::afterCommit()`, with the same
+idempotency key. On a custom store without atomic acceptance the refused signal stays
+recorded, so use a new key, as the message says. **If you do not catch the refusal, the
+first close fails with it**: a first `signal()` throws, and a first wait timeout or child
+outcome is retried by the next `swarm:recover` sweep. See
+[Signals sent while another wait of the run is closing](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing)
+for an example.
+
+A wait timeout or child outcome refused this way stays open and the next `swarm:recover`
+sweep delivers it. A close of a different run, and a signal that closes no wait, are not
+affected. There is no migration and no setting.
 
 ## Upgrading to v0.29.0
 

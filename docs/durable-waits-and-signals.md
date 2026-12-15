@@ -369,26 +369,6 @@ from `signalPayload()`, `waitOutcome()` or `durable_child_runs`, and a declared
 `#[DurableWait]` whose outcome has already arrived is not opened a second time
 (#652).
 
-### Signals sent while another wait of the run is closing
-
-A signal, wait timeout or child outcome writes its outcome by reading the run's
-context, adding to it, and writing the whole context back. A signal for another
-wait of the same run, sent between that read and that write in the same database
-transaction (from a `DB::listen` callback, a model event or a database hook), would
-be written over. It is refused instead, before it writes anything, and its wait
-stays open:
-
-```text
-Durable signal [<name>] for run [<run-id>] could not be accepted: another wait outcome of the run was being published in this database transaction, and accepting this signal there would have lost one of the two. Nothing was recorded; send the signal again with the same idempotency key after this transaction ends.
-```
-
-`previous` is `Exceptions\DurableWaitSetChangedException`. Send the signal again
-with the same idempotency key once the outer close is done, for example from
-`DB::afterCommit()` (a callback registered there is dropped if the transaction
-rolls back, and so is the outer close). A wait timeout or child outcome refused
-this way stays open, and the next `swarm:recover` sweep delivers it. A signal for
-a different run, or one that closes no wait, is not refused.
-
 Atomic acceptance is a capability of the bundled database store
 (`Contracts\AcceptsDurableSignals`). A custom `DurableRunStore` without it, or a
 decorating store that does not implement and forward it, records the signal
@@ -396,6 +376,56 @@ before the acceptance: if that acceptance then fails, the signal stays recorded
 and the same key comes back as a duplicate. The refusal above says so for such a
 store, and asks for a **new** idempotency key, or for your transaction to be
 rolled back to discard the recorded signal.
+
+### Signals sent while another wait of the run is closing
+
+A signal, wait timeout or child outcome publishes its outcome by reading the run's
+context with a locking read, adding its outcome, and writing the whole context back.
+If your code closes another wait of the **same run** from inside that publish, in the
+same database transaction, after the read and before the write is done (for example
+from a `DB::listen` callback or a `beforeExecuting` hook that fires on those queries),
+the outer write would erase that close's outcome. It is refused instead. Its wait
+stays open and nothing of it is kept:
+
+```text
+Durable signal [<name>] for run [<run-id>] could not be accepted: another wait outcome of the run was being published in this database transaction, and accepting this signal there would have lost one of the two. Nothing was recorded; send the signal again with the same idempotency key after this transaction ends.
+```
+
+`previous` is `Exceptions\DurableWaitSetChangedException`; logs name its subclass,
+`NestedWaitPublishRefusedException`. Catch the refusal where you send the signal and
+send it again once the outer close is done:
+
+```php
+use BuiltByBerry\LaravelSwarm\Exceptions\DurableWaitSetChangedException;
+use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
+use Illuminate\Support\Facades\DB;
+
+try {
+    app(DurableSwarmManager::class)->signal($runId, 'approval', $payload, $key);
+} catch (SwarmException $refused) {
+    if (! $refused->getPrevious() instanceof DurableWaitSetChangedException) {
+        throw $refused;
+    }
+
+    DB::afterCommit(fn () => app(DurableSwarmManager::class)->signal($runId, 'approval', $payload, $key));
+}
+```
+
+A callback registered with `DB::afterCommit()` is dropped if the transaction rolls
+back, and the outer close is rolled back with it. If you do not catch the refusal, it
+fails the outer close too: an outer `signal()` throws this message, naming your
+signal, and nothing of either signal is kept; an outer wait timeout or child outcome is
+skipped and retried by the next `swarm:recover` sweep, which refuses your nested
+signal again if your code sends it again.
+
+On a store without atomic acceptance (see above) the refused signal stays recorded:
+the message says so, and asks for a **new** idempotency key, or for your transaction to
+be rolled back to discard the recorded signal.
+
+A wait timeout or child outcome refused this way, because it was delivered from inside
+another close of the run, stays open, and the next `swarm:recover` sweep delivers it.
+A signal for a different run, or one that closes no wait, is not refused.
 
 ## Signals While Paused
 
