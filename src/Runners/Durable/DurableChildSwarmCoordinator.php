@@ -786,14 +786,21 @@ class DurableChildSwarmCoordinator
                     && $this->durableRuns instanceof DatabaseDurableRunStore
                     && $this->durableRuns->failedRequiredChild((string) $parent['run_id'], $waitName) !== null;
 
-                $context = $this->runs->loadContextForUpdate($parent['run_id']);
-                $children = is_array($context->metadata['durable_child_runs'] ?? null) ? $context->metadata['durable_child_runs'] : [];
-                $children[$child['child_run_id']] = [
-                    'status' => $child['status'],
-                    'child_swarm_class' => $child['child_swarm_class'],
-                ];
-                $context->mergeMetadata(['durable_child_runs' => $children]);
-                $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
+                // Read and written back under the guard: another closer of the parent nested
+                // in that window, in this transaction, is refused rather than written over
+                // (#667). The parent row's run_id is the run's own spelling.
+                $context = DurableWaitPublishGuard::around((string) $parent['run_id'], function () use ($parent, $child): RunContext {
+                    $context = $this->runs->loadContextForUpdate($parent['run_id']);
+                    $children = is_array($context->metadata['durable_child_runs'] ?? null) ? $context->metadata['durable_child_runs'] : [];
+                    $children[$child['child_run_id']] = [
+                        'status' => $child['status'],
+                        'child_swarm_class' => $child['child_swarm_class'],
+                    ];
+                    $context->mergeMetadata(['durable_child_runs' => $children]);
+                    $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
+
+                    return $context;
+                });
 
                 // History follows the parent: it stays waiting while another wait is open or
                 // the parent is still at its branch boundary, and is written before any join

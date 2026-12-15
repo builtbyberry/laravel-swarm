@@ -597,11 +597,18 @@ class DurableRecoveryCoordinator
                 }
 
                 $updated = $this->runs->requireRun($wait['run_id']);
-                $context = $this->runs->loadContextForUpdate($wait['run_id']);
-                $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
-                $outcomes[$waitName] = ['status' => 'timed_out', 'payload' => null, 'timed_out' => true];
-                $context->mergeMetadata(['durable_wait_outcomes' => $outcomes]);
-                $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
+                // Read and written back under the guard: another closer of this run nested
+                // in that window, in this transaction, is refused rather than written over
+                // (#667). The wait row's run_id is the run's own spelling.
+                $context = DurableWaitPublishGuard::around((string) $wait['run_id'], function () use ($wait, $waitName): RunContext {
+                    $context = $this->runs->loadContextForUpdate($wait['run_id']);
+                    $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
+                    $outcomes[$waitName] = ['status' => 'timed_out', 'payload' => null, 'timed_out' => true];
+                    $context->mergeMetadata(['durable_wait_outcomes' => $outcomes]);
+                    $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
+
+                    return $context;
+                });
                 $this->historyStore->syncDurableState($wait['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($updated));
 
                 return $updated;

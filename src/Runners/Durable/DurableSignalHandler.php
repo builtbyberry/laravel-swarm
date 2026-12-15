@@ -11,6 +11,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Events\SwarmSignalled;
 use BuiltByBerry\LaravelSwarm\Events\SwarmWaiting;
 use BuiltByBerry\LaravelSwarm\Exceptions\DurableWaitSetChangedException;
+use BuiltByBerry\LaravelSwarm\Exceptions\NestedWaitPublishRefusedException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableSignalResult;
@@ -122,11 +123,11 @@ class DurableSignalHandler
             try {
                 $accepted = ApplicationTransactionBoundary::run(
                     $this->connection,
-                    fn (): ?array => $this->connection->transaction(function () use ($store, $runId, $name, $capturedPayload, $idempotencyKey): ?array {
+                    fn (): ?array => $this->connection->transaction(function () use ($store, $run, $runId, $name, $capturedPayload, $idempotencyKey): ?array {
                         $signal = $store->acceptSignal($runId, $name, $capturedPayload, $idempotencyKey);
 
                         if ($signal !== null && $signal['released']) {
-                            $this->publishAcceptance($runId, $name, $signal['id'], $capturedPayload);
+                            $this->publishAcceptance($runId, (string) $run['run_id'], $name, $signal['id'], $capturedPayload);
                         }
 
                         return $signal;
@@ -183,12 +184,12 @@ class DurableSignalHandler
         try {
             $accepted = ApplicationTransactionBoundary::run(
                 $this->connection,
-                fn (): bool => $this->connection->transaction(function () use ($runId, $name, $signal, $capturedPayload): bool {
+                fn (): bool => $this->connection->transaction(function () use ($run, $runId, $name, $signal, $capturedPayload): bool {
                     if (! $this->durableRuns->releaseWaitWithSignal($runId, $name, (int) $signal['id'])) {
                         return false;
                     }
 
-                    $this->publishAcceptance($runId, $name, (int) $signal['id'], $capturedPayload);
+                    $this->publishAcceptance($runId, (string) $run['run_id'], $name, (int) $signal['id'], $capturedPayload);
 
                     return true;
                 }),
@@ -209,7 +210,11 @@ class DurableSignalHandler
      */
     protected function waitSetChanged(string $runId, string $name, string $retry, DurableWaitSetChangedException $changed): SwarmException
     {
-        return new SwarmException("Durable signal [{$name}] for run [{$runId}] could not be accepted: a wait was opened on the run after this database transaction first read it. {$retry}", previous: $changed);
+        $reason = $changed instanceof NestedWaitPublishRefusedException
+            ? 'another wait outcome of the run was being published in this database transaction, and accepting this signal there would have lost one of the two'
+            : 'a wait was opened on the run after this database transaction first read it';
+
+        return new SwarmException("Durable signal [{$name}] for run [{$runId}] could not be accepted: {$reason}. {$retry}", previous: $changed);
     }
 
     /**
@@ -230,19 +235,27 @@ class DurableSignalHandler
     /**
      * Publish an accepted signal to the context and history and move the run on. Runs
      * inside the acceptance transaction.
+     *
+     * The context is read and written back under DurableWaitPublishGuard, keyed by the
+     * run row's own id ($storedRunId): another closer of the run nested in that window,
+     * in this transaction, is refused rather than written over (#667).
      */
-    protected function publishAcceptance(string $runId, string $name, int $signalId, mixed $capturedPayload): void
+    protected function publishAcceptance(string $runId, string $storedRunId, string $name, int $signalId, mixed $capturedPayload): void
     {
-        $context = $this->runs->loadContextForUpdate($runId);
-        $signals = is_array($context->metadata['durable_signals'] ?? null) ? $context->metadata['durable_signals'] : [];
-        $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
-        $signals[$name] = ['payload' => $capturedPayload, 'signal_id' => $signalId];
-        $outcomes[$name] = ['status' => 'signalled', 'payload' => $capturedPayload, 'timed_out' => false];
-        $context->mergeMetadata([
-            'durable_signals' => $signals,
-            'durable_wait_outcomes' => $outcomes,
-        ]);
-        $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
+        $context = DurableWaitPublishGuard::around($storedRunId, function () use ($runId, $name, $signalId, $capturedPayload): RunContext {
+            $context = $this->runs->loadContextForUpdate($runId);
+            $signals = is_array($context->metadata['durable_signals'] ?? null) ? $context->metadata['durable_signals'] : [];
+            $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
+            $signals[$name] = ['payload' => $capturedPayload, 'signal_id' => $signalId];
+            $outcomes[$name] = ['status' => 'signalled', 'payload' => $capturedPayload, 'timed_out' => false];
+            $context->mergeMetadata([
+                'durable_signals' => $signals,
+                'durable_wait_outcomes' => $outcomes,
+            ]);
+            $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
+
+            return $context;
+        });
 
         // History follows the run: it stays waiting while another wait is open or the
         // run is still at its branch boundary — which is what a queued-hierarchical
