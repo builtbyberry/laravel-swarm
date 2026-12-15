@@ -314,6 +314,13 @@ $result = app(DurableSwarmManager::class)->signal(
 Idempotency keys are scoped to a run, so retried webhook deliveries or button
 clicks do not duplicate the same signal.
 
+A signal closes the open wait whose name the database treats as equal to the
+signal's. MySQL's default collation ignores case, so there a signal named `gate`
+closes a wait opened as `Gate`; Postgres and SQLite compare names exactly, so
+there it closes nothing. When the spellings differ, the payload and outcome are
+published under the wait's name and also under the signal's own spelling: read
+them with the wait's name, and a read with the signal's spelling keeps working.
+
 A signal that releases a wait is recorded in the same transaction that releases
 it. If that transaction fails — a lock timeout, a deadlock, a crash before it
 commits — nothing of the signal is kept, and sending it again with the same
@@ -509,6 +516,9 @@ helpers when your agent or swarm logic needs signal data:
 $approval = $context->signalPayload('approval_received');
 $outcome = $context->waitOutcome('approval_received');
 ```
+
+Pass the wait's name, as it was opened or declared. The signal's own spelling
+also works when it differs (see [Sending Signals](#sending-signals)).
 
 The signal payload is sensitive operational data. Store only the fields needed
 for the next step, and avoid secrets in metadata.

@@ -240,16 +240,24 @@ class DurableSignalHandler
      * run row's own id ($run['run_id']): another closer of the run nested in that window,
      * in this transaction, is refused rather than written over (#667).
      *
+     * The payload and outcome are published under each name in publishedNames() (#665).
+     *
      * @param  array<string, mixed>  $run  the run row
      */
     protected function publishAcceptance(string $runId, array $run, string $name, int $signalId, mixed $capturedPayload): void
     {
-        $context = DurableWaitPublishGuard::around((string) $run['run_id'], function () use ($runId, $name, $signalId, $capturedPayload): RunContext {
+        $names = $this->publishedNames($runId, $name, $signalId);
+
+        $context = DurableWaitPublishGuard::around((string) $run['run_id'], function () use ($runId, $names, $signalId, $capturedPayload): RunContext {
             $context = $this->runs->loadContextForUpdate($runId);
             $signals = is_array($context->metadata['durable_signals'] ?? null) ? $context->metadata['durable_signals'] : [];
             $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
-            $signals[$name] = ['payload' => $capturedPayload, 'signal_id' => $signalId];
-            $outcomes[$name] = ['status' => 'signalled', 'payload' => $capturedPayload, 'timed_out' => false];
+
+            foreach ($names as $published) {
+                $signals[$published] = ['payload' => $capturedPayload, 'signal_id' => $signalId];
+                $outcomes[$published] = ['status' => 'signalled', 'payload' => $capturedPayload, 'timed_out' => false];
+            }
+
             $context->mergeMetadata([
                 'durable_signals' => $signals,
                 'durable_wait_outcomes' => $outcomes,
@@ -274,6 +282,38 @@ class DurableSignalHandler
         }
 
         // A paused run is continued by resume(), not from here.
+    }
+
+    /**
+     * The names an accepted signal is published under: the name of each wait it closed,
+     * as the wait was opened, and the name it was sent with (#665).
+     *
+     * A database whose collation treats two names as equal closes a wait whose name is
+     * spelled differently from the signal's: MySQL's default collation ignores case, so
+     * `gate` closes `Gate`. RunContext::waitOutcome() and signalPayload() compare names
+     * exactly, and a declared wait is read back under its own name, so the outcome is
+     * published under the wait's name; the sent name is kept, so a read with it still
+     * works. Every closed wait is linked to the signal (see releaseWaitWithSignal()), and
+     * this transaction wrote those rows, after the store locked the run row. A store that
+     * links none publishes under the sent name alone.
+     *
+     * @return list<string>
+     */
+    protected function publishedNames(string $runId, string $name, int $signalId): array
+    {
+        $names = [];
+
+        foreach ($this->durableRuns->waits($runId) as $wait) {
+            $waitName = $wait['name'] ?? null;
+
+            if (is_string($waitName) && $waitName !== '' && is_numeric($wait['signal_id'] ?? null) && (int) $wait['signal_id'] === $signalId) {
+                $names[] = $waitName;
+            }
+        }
+
+        $names[] = $name;
+
+        return array_values(array_unique($names));
     }
 
     /**

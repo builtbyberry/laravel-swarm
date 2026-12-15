@@ -260,7 +260,7 @@ For durable runs that use waits and signals, the context carries signal payloads
 
 ### `signalPayload(string $name): mixed`
 
-Returns the payload array sent with the named signal, or `null` if no matching signal has been recorded:
+Returns the payload sent with the signal that closed the named wait, or `null` if none has been recorded. Pass the wait's name, as it was opened or declared:
 
 ```php
 $approval = $context->signalPayload('approval_received');
@@ -272,7 +272,7 @@ if (is_array($approval) && $approval['approved'] === true) {
 
 ### `waitOutcome(string $name): ?DurableWaitOutcome`
 
-Returns a `DurableWaitOutcome` for the named wait, or `null` if no outcome has been recorded yet:
+Returns a `DurableWaitOutcome` for the named wait, or `null` if no outcome has been recorded yet. Pass the wait's name, as it was opened or declared:
 
 ```php
 $outcome = $context->waitOutcome('approval_received');
