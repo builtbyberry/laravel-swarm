@@ -117,8 +117,7 @@ class DurableRunContext
      * latest committed row when the transaction's snapshot was taken before the closer
      * committed. A write of the run nested inside this transaction after this read is
      * kept only when the returned text is passed to putMergedContext() (#733), or by
-     * mergeAndPutContext(), which makes both calls. A caller that writes with put()
-     * instead does so only where no close can nest: the run has already left waiting.
+     * mergeAndPutContext(), which makes both calls.
      */
     public function mergeCloserOutcomes(RunContext $context): ?string
     {
@@ -201,12 +200,11 @@ class DurableRunContext
 
     /**
      * Read the run's context with a locking read, apply $change to it and write only the
-     * row's metadata back (#733). A wait closer, a child's dispatch record and a step's
-     * usage change nothing else of the row. The write lands only while the metadata is
-     * still the text the read returned. If another write of the run ran inside this
-     * transaction since then (a query listener or a hook that closed another wait or
-     * dispatched a child), the row is read again, $change is applied to it, and that is
-     * written: the other write is kept. Returns the context as written, for the history
+     * row's metadata back (#733); nothing else of the row is written. The write lands
+     * only while the metadata is still the text the read returned. If another write of
+     * the run ran inside this transaction since then (a query listener or a hook that
+     * closed another wait or dispatched a child), the row is read again, $change is
+     * applied to it, and that is written: the other write is kept. Returns the context as written, for the history
      * the caller publishes from it.
      *
      * Call it inside the caller's transaction, once the run row is locked, as

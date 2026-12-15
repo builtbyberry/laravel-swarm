@@ -18,6 +18,7 @@ use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableCancelResult;
 use BuiltByBerry\LaravelSwarm\Responses\DurablePauseResult;
 use BuiltByBerry\LaravelSwarm\Responses\DurableResumeResult;
+use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Illuminate\Contracts\Events\Dispatcher;
@@ -269,11 +270,11 @@ class DurableLifecycleController
                 // This context is written back whole and published as terminal
                 // history. The run row is written above, so a locking read here
                 // returns the latest committed context; an older snapshot would erase
-                // what a fan-out committed since. A plain put(), not a conditional write
-                // (#733): the run is cancelled above, so a signal nested in this
-                // transaction is no longer accepted and writes nothing.
+                // what a fan-out committed since. Written conditionally (#733): a child's
+                // outcome can still be delivered inside this transaction, as no status
+                // gates it, and is kept.
                 $context = $this->runs->loadContextForUpdate($runId);
-                $this->contextStore->put($this->capture->terminalContext($context), $this->runs->ttlSeconds());
+                $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
                 $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), true);
             }
 

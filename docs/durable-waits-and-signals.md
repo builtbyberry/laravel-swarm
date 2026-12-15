@@ -393,7 +393,8 @@ database transaction (for example from a `DB::listen` callback or a `beforeExecu
 hook that fires on those queries). That close is accepted like any other, and both
 outcomes are kept: the outer write lands only while the row is still as it read it, and
 otherwise reads the row again and adds its outcome to that (#733). The same holds for a
-step's checkpoint, a fan-out and the run's completion, which write the context too.
+step's checkpoint, a fan-out, the run's completion and its failure or cancellation, which
+write the context too.
 
 A write that keeps missing does not write over the newer row. It fails with a
 `SwarmException` naming the run, and the transaction it ran in rolls back (a signal's

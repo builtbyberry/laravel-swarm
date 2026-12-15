@@ -48,10 +48,9 @@ class DurableRunRecorder
             ], $context));
             // A wait closer may have committed since this context was loaded; merged in
             // under the run row markFailed() holds, so the terminal context keeps it (#652).
-            // A plain put(), not putMergedContext() (#733): the run is failed above, so a
-            // signal nested in this transaction is no longer accepted and writes nothing.
-            $this->runs->mergeCloserOutcomes($context);
-            $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
+            // Written conditionally (#733): a child's outcome can still be delivered inside
+            // this transaction, as no status gates it, and is kept.
+            $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
             // Not guarded by the history row's own lease (#720): it may be one a dead worker,
             // or a fan-out that began long ago, left to expire. markFailed() has checked the
             // durable lease, which decides who may end the run, and a history that has
@@ -85,11 +84,10 @@ class DurableRunRecorder
             $this->durableRuns->markCancelled($runId, $token);
             // A wait closer may have committed since this context was loaded; merged in
             // under the run row markCancelled() holds, so the terminal context and the
-            // history below keep it (#652).
-            // A plain put(), not putMergedContext() (#733): the run is cancelled above, so
-            // a signal nested in this transaction is no longer accepted and writes nothing.
-            $this->runs->mergeCloserOutcomes($context);
-            $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
+            // history below keep it (#652). Written conditionally (#733): a child's outcome
+            // can still be delivered inside this transaction, as no status gates it, and is
+            // kept.
+            $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
             $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), true);
         });
         $this->audit->emit('durable.cancelled', [

@@ -263,17 +263,16 @@ WHERE r.topology = 'sequential' AND r.finished_at IS NULL;
 
 Every writer of a durable run's stored context that another write of the run can run
 inside (a signal, a wait timeout, a child's outcome, a child's dispatch record, a step's
-usage, a sequential or hierarchical step checkpoint, a fan-out and the run's completion)
-reads the context with a locking read, changes it and writes it back. Earlier versions
+usage, a sequential or hierarchical step checkpoint, a fan-out, the run's completion, and
+its failure or cancellation) reads the context with a locking read, changes it and writes it back. Earlier versions
 lost a write of the **same run** that your code made in between, in the same database
 transaction, for example from a `DB::listen` callback, a `beforeExecuting` hook or a model
 hook: the outer write put the older context back with no error. Now the outer write lands
 only while the row's metadata is still what it read. If it is not, it reads the row again,
 applies only its own change to it and writes that, so both writes are kept. A signal, wait
-timeout or child outcome sent this way is accepted like any other. A run's failure and
-cancellation still write the context back whole: the run has left `waiting` by then, so a
-signal sent inside that write is not accepted and writes nothing. There is no migration and
-no setting.
+timeout or child outcome sent this way is accepted like any other; once a run has failed or
+been cancelled, a signal or timeout is refused as before, but a child's outcome can still be
+delivered and is kept. There is no migration and no setting.
 
 **Capture.** A wait closer, a child's dispatch record and a step's usage now write only the
 context's metadata. If `swarm.capture.active_context` is turned off while a run is open,
@@ -287,8 +286,8 @@ keeps them as they were until its context expires.
 
 - On a row that exists, the durable writers no longer write through `put()`. A closer, a
   dispatch record and a step's usage use `putMetadataIfUnchanged()`; a sequential step
-  checkpoint, a queued hierarchical fan-out and the completion use
-  `putIfMetadataUnchanged()`. `put()` and `putIfMetadataUnchanged()` build the row in one
+  checkpoint, a queued hierarchical fan-out, the completion, a failure and a cancellation
+  use `putIfMetadataUnchanged()`. `put()` and `putIfMetadataUnchanged()` build the row in one
   protected method, `contextRowValues()`: a subclass that changes how a row is written
   overrides that instead of `put()`. `put()` is still used to write a row that does not
   exist yet. A hierarchical checkpoint and the other fan-outs write the row from

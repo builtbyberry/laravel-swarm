@@ -13,6 +13,7 @@ use BuiltByBerry\LaravelSwarm\Jobs\ResumeQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableChildSwarmCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableHierarchicalCoordinator;
+use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableLifecycleController;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRecoveryCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableSignalHandler;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableStepExecutionBuilder;
@@ -622,3 +623,34 @@ test('a queued hierarchical fan-out with active-context capture off keeps a clos
             ->and($metadata['durable_signals']['z']['payload'] ?? null)->toBe(['approved_by' => 'committed-733'], $where);
     }
 });
+
+test('a run\'s failure or cancellation keeps a child outcome delivered inside its context write (#733)', function (string $settle): void {
+    $manager = app(DurableSwarmManager::class);
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-terminal-733')->runId;
+    // The step that fails or is cancelled holds the lease; taken before the child's wait
+    // opens.
+    $token = $settle === 'immediate cancel' ? null : app(DurableRunStore::class)->acquireLease($runId, 0, 300);
+    $childRunId = $manager->dispatchChildSwarm($runId, FakeSequentialSwarm::class, 'child-task-733')->childRunId;
+    // No run status gates a child's outcome, so one can be delivered inside the
+    // transaction that fails or cancels its parent.
+    $deliver = static fn () => app(DurableChildSwarmCoordinator::class)->markChildTerminalIfNeeded($childRunId, 'completed', 'child-out', null);
+
+    if ($settle === 'immediate cancel') {
+        $probe = nestedWriteProbe($runId, 'read', [[DurableLifecycleController::class, 'cancel']], [$deliver]);
+        $manager->cancel($runId);
+    } else {
+        $context = RunContext::fromPayload((array) app(ContextStore::class)->find($runId), $runId);
+        $probe = nestedWriteProbe($runId, 'read', [[DurableRunRecorder::class, $settle]], [$deliver]);
+
+        expect($token)->toBeString();
+
+        $settle === 'fail'
+            ? app(DurableRunRecorder::class)->fail($runId, $token, new RuntimeException('step failed'), $context, 300)
+            : app(DurableRunRecorder::class)->cancel($runId, $token, $context);
+    }
+
+    expect($probe->fired)->toBe(1)
+        ->and($manager->find($runId)['status'])->toBe($settle === 'fail' ? 'failed' : 'cancelled')
+        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'child:'.$childRunId)->value('status'))->toBe('child_completed')
+        ->and(nestedWriteContextMetadata($runId)['durable_child_runs'][$childRunId]['status'] ?? null)->toBe('completed');
+})->with(['fail' => 'fail', 'cancel' => 'cancel', 'immediate cancel' => 'immediate cancel']);
