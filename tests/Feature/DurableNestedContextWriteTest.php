@@ -15,6 +15,7 @@ use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableChildSwarmCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableHierarchicalCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableLifecycleController;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRecoveryCoordinator;
+use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRunContext;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableSignalHandler;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableStepExecutionBuilder;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableTopLevelParallelAdvancer;
@@ -636,7 +637,9 @@ test('a run\'s failure or cancellation keeps a child outcome delivered inside it
     $deliver = static fn () => app(DurableChildSwarmCoordinator::class)->markChildTerminalIfNeeded($childRunId, 'completed', 'child-out', null);
 
     if ($settle === 'immediate cancel') {
-        $probe = nestedWriteProbe($runId, 'read', [[DurableLifecycleController::class, 'cancel']], [$deliver]);
+        // At the read of the conditional write, not at loadContextForUpdate()'s read
+        // before it, so the write must retry to keep the outcome.
+        $probe = nestedWriteProbe($runId, 'read', [[DurableLifecycleController::class, 'cancel'], [DurableRunContext::class, 'mergeCloserOutcomes']], [$deliver]);
         $manager->cancel($runId);
     } else {
         $context = RunContext::fromPayload((array) app(ContextStore::class)->find($runId), $runId);
