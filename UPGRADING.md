@@ -287,10 +287,15 @@ keeps them as they were until its context expires.
 - On a row that exists, the durable writers no longer write through `put()`. A closer, a
   dispatch record and a step's usage use `putMetadataIfUnchanged()`; a sequential step
   checkpoint, a queued hierarchical fan-out, the completion, a failure and a cancellation
-  use `putIfMetadataUnchanged()`. `put()` and `putIfMetadataUnchanged()` build the row in one
-  protected method, `contextRowValues()`: a subclass that changes how a row is written
-  overrides that instead of `put()`. `put()` is still used to write a row that does not
-  exist yet. A hierarchical checkpoint and the other fan-outs write the row from
+  use `putIfMetadataUnchanged()`. `put()` is still used to write a row that does not exist
+  yet. A subclass that overrides `put()` to change how a row is written must also cover
+  these two methods:
+  - `contextRowValues()`, the protected method `put()` and `putIfMetadataUnchanged()` build
+    the whole row in; overriding it instead of `put()` covers both.
+  - `putMetadataIfUnchanged()`, which writes the metadata alone and does not build the row
+    in `contextRowValues()`.
+
+  A hierarchical checkpoint and the other fan-outs write the row from
   `DatabaseDurableRunStore` (below).
 - The durable writers read the row through `findForWrite()` and `findMetadataForWrite()`,
   and so does `DatabaseDurableRunStore` for a hierarchical checkpoint and a fan-out, when
