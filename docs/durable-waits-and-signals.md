@@ -377,6 +377,59 @@ and the same key comes back as a duplicate. The refusal above says so for such a
 store, and asks for a **new** idempotency key, or for your transaction to be
 rolled back to discard the recorded signal.
 
+### Signals sent while another wait of the run is closing
+
+A signal, wait timeout or child outcome publishes its outcome by reading the run's
+context with a locking read, adding its outcome, and writing the whole context back.
+If your code closes another wait of the **same run** while that publish is running, in
+the same database transaction, from the start of the locking read until the write is
+done (for example from a `DB::listen` callback or a `beforeExecuting` hook that fires
+on those queries), the outer write would erase that close's outcome. It is refused instead. Its wait
+stays open and nothing of it is kept:
+
+```text
+Durable signal [<name>] for run [<run-id>] could not be accepted: another wait outcome of the run was being published in this database transaction, and accepting this signal there would have lost one of the two. Nothing was recorded; send the signal again with the same idempotency key after this transaction ends.
+```
+
+`previous` is `Exceptions\DurableWaitSetChangedException`, as its internal subclass
+`NestedWaitPublishRefusedException`, which is the class the warning for a refused wait
+timeout names. Catch the refusal where you send the signal and
+send it again once the outer close is done:
+
+```php
+use BuiltByBerry\LaravelSwarm\Exceptions\DurableWaitSetChangedException;
+use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
+use Illuminate\Support\Facades\DB;
+
+try {
+    app(DurableSwarmManager::class)->signal($runId, 'approval', $payload, $key);
+} catch (SwarmException $refused) {
+    if (! $refused->getPrevious() instanceof DurableWaitSetChangedException) {
+        throw $refused;
+    }
+
+    DB::afterCommit(fn () => app(DurableSwarmManager::class)->signal($runId, 'approval', $payload, $key));
+}
+```
+
+A callback registered with `DB::afterCommit()` is dropped if the transaction rolls
+back, and the outer close is rolled back with it. If you do not catch the refusal, it
+fails the outer close too. An outer `signal()` throws this message, which names your
+signal, not the outer one. With atomic acceptance nothing of either signal is kept, so
+the outer signal can be sent again with its own idempotency key; on a store without
+atomic acceptance the outer signal stays recorded, and needs a new key. An outer wait
+timeout or child outcome is skipped and retried by the next `swarm:recover` sweep,
+which refuses your nested signal again if your code sends it again.
+
+On a store without atomic acceptance (see above) the refused signal stays recorded:
+the message says so, and asks for a **new** idempotency key, or for your transaction to
+be rolled back to discard the recorded signal.
+
+A wait timeout or child outcome refused this way, because it was delivered from inside
+another close of the run, stays open, and the next `swarm:recover` sweep delivers it.
+A signal for a different run, or one that closes no wait, is not refused.
+
 ## Signals While Paused
 
 A signal delivered to a paused run that has an open wait of that name is
