@@ -599,8 +599,9 @@ class DurableRecoveryCoordinator
                 $updated = $this->runs->requireRun($wait['run_id']);
                 // Read and written back under the guard: another closer of this run nested
                 // in that window, in this transaction, is refused rather than written over
-                // (#667). The wait row's run_id is the run's own spelling.
-                $context = DurableWaitPublishGuard::around((string) $wait['run_id'], function () use ($wait, $waitName): RunContext {
+                // (#667). Keyed by the run row's run_id: a wait row keeps the spelling its
+                // creator passed, which a case-insensitive database can match to the run.
+                $context = DurableWaitPublishGuard::around((string) $updated['run_id'], function () use ($wait, $waitName): RunContext {
                     $context = $this->runs->loadContextForUpdate($wait['run_id']);
                     $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
                     $outcomes[$waitName] = ['status' => 'timed_out', 'payload' => null, 'timed_out' => true];

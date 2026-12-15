@@ -254,6 +254,22 @@ test('a signal refused through a store without atomic acceptance keeps its recor
         ->and(nestedPublishContextMetadata($runId)['durable_wait_outcomes']['a']['status'] ?? null)->toBe('signalled');
 });
 
+test('a signal closing the outer wait through a store without atomic acceptance holds the run too (#667)', function (): void {
+    ['runId' => $runId] = nestedPublishRun('signal', thirdWait: true);
+    $refusal = null;
+    $probe = nestedPublishOnContextRead($runId, static function () use ($runId, &$refusal): void {
+        $refusal = nestedPublishTrySignal($runId, 'b', 'b-key-667');
+    });
+
+    $outer = app()->makeWith(DurableSignalHandler::class, ['durableRuns' => new DecoratingDurableRunStore(app(DurableRunStore::class))]);
+
+    expect($outer->signal($runId, 'a', ['approved_by' => 'outer-667'])->accepted)->toBeTrue()
+        ->and($probe->fired)->toBeTrue();
+    nestedPublishExpectRefusal($refusal);
+    expect(nestedPublishContextMetadata($runId)['durable_wait_outcomes']['a']['status'] ?? null)->toBe('signalled');
+    nestedPublishExpectBStillOpen($runId, 2);
+});
+
 test('a wait timeout or child outcome of the run delivered during a closer\'s locking context read is skipped and delivered by the next recovery (#667)', function (string $nested): void {
     $manager = app(DurableSwarmManager::class);
     ['runId' => $runId] = nestedPublishRun('signal', thirdWait: true);
@@ -289,7 +305,10 @@ test('a wait timeout or child outcome of the run delivered during a closer\'s lo
     expect($probe->fired)->toBeTrue()
         ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', $waitName)->value('status'))->toBe('waiting')
         ->and(nestedPublishContextMetadata($runId)['durable_wait_outcomes']['a']['status'] ?? null)->toBe('signalled')
-        ->and($warnings)->not->toBe([]);
+        ->and($warnings)->toContain($nested === 'timeout'
+            ? 'laravel-swarm: skipping a timed-out durable wait during recovery; it is retried on the next sweep.'
+            : 'laravel-swarm: a durable child outcome was not delivered because closing the parent\'s wait was refused; swarm:recover retries it on the next sweep.')
+        ->and(array_filter($warnings, static fn (string $warning): bool => str_contains($warning, 'savepoint')))->toBe([]);
 
     $manager->recover(runId: $runId);
 

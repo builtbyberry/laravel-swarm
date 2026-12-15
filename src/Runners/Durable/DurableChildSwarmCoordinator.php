@@ -695,11 +695,12 @@ class DurableChildSwarmCoordinator
             try {
                 $released = $this->reconcileTerminalChild($parent, $child, $waitName);
             } catch (DurableWaitSetChangedException $changed) {
-                // The store refused to close the child's wait, writing nothing: this
-                // transaction could not see every wait created on the parent. The wait stays
-                // open and swarm:recover delivers the outcome on a later sweep; the parent's
-                // other children, and the rest of the sweep, go on.
-                $this->logger->warning('laravel-swarm: a durable child outcome was not delivered because the parent\'s waits changed; swarm:recover retries it on the next sweep.', [
+                // Closing the child's wait was refused and nothing of it is kept: this
+                // transaction could not see every wait created on the parent, or another
+                // close of the parent was publishing in this transaction (#667; the message
+                // says which). The wait stays open and swarm:recover delivers the outcome on
+                // a later sweep; the parent's other children, and the rest of the sweep, go on.
+                $this->logger->warning('laravel-swarm: a durable child outcome was not delivered because closing the parent\'s wait was refused; swarm:recover retries it on the next sweep.', [
                     'parent_run_id' => $parent['run_id'],
                     'child_run_id' => $child['child_run_id'],
                     'wait_name' => $waitName,

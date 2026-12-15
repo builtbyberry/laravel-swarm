@@ -127,7 +127,7 @@ class DurableSignalHandler
                         $signal = $store->acceptSignal($runId, $name, $capturedPayload, $idempotencyKey);
 
                         if ($signal !== null && $signal['released']) {
-                            $this->publishAcceptance($runId, (string) $run['run_id'], $name, $signal['id'], $capturedPayload);
+                            $this->publishAcceptance($runId, $run, $name, $signal['id'], $capturedPayload);
                         }
 
                         return $signal;
@@ -189,7 +189,7 @@ class DurableSignalHandler
                         return false;
                     }
 
-                    $this->publishAcceptance($runId, (string) $run['run_id'], $name, (int) $signal['id'], $capturedPayload);
+                    $this->publishAcceptance($runId, $run, $name, (int) $signal['id'], $capturedPayload);
 
                     return true;
                 }),
@@ -237,12 +237,14 @@ class DurableSignalHandler
      * inside the acceptance transaction.
      *
      * The context is read and written back under DurableWaitPublishGuard, keyed by the
-     * run row's own id ($storedRunId): another closer of the run nested in that window,
+     * run row's own id ($run['run_id']): another closer of the run nested in that window,
      * in this transaction, is refused rather than written over (#667).
+     *
+     * @param  array<string, mixed>  $run  the run row
      */
-    protected function publishAcceptance(string $runId, string $storedRunId, string $name, int $signalId, mixed $capturedPayload): void
+    protected function publishAcceptance(string $runId, array $run, string $name, int $signalId, mixed $capturedPayload): void
     {
-        $context = DurableWaitPublishGuard::around($storedRunId, function () use ($runId, $name, $signalId, $capturedPayload): RunContext {
+        $context = DurableWaitPublishGuard::around((string) $run['run_id'], function () use ($runId, $name, $signalId, $capturedPayload): RunContext {
             $context = $this->runs->loadContextForUpdate($runId);
             $signals = is_array($context->metadata['durable_signals'] ?? null) ? $context->metadata['durable_signals'] : [];
             $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];

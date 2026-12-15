@@ -21,7 +21,9 @@ use Closure;
  *
  * Static, as ActiveRunContext is: the closers belong to manager graphs that may be built
  * more than once in a process, and the window must be shared by all of them. The hold is
- * released in a finally; only a fatal error ends a process with one still held.
+ * released in a finally. A hold stranded by a hard timeout or a fatal error is cleared
+ * by {@see flush()}, which the service provider calls at the end of every Octane
+ * operation, as it does for ActiveRunContext.
  *
  * @internal
  */
@@ -57,5 +59,14 @@ final class DurableWaitPublishGuard
         } finally {
             unset(self::$publishing[$runId]);
         }
+    }
+
+    /**
+     * Drop every hold. Only for the end of an operation (an Octane reset), never while a
+     * publish may be running.
+     */
+    public static function flush(): void
+    {
+        self::$publishing = [];
     }
 }
