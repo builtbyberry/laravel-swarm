@@ -247,3 +247,21 @@ test('inside an application transaction a repeated key is still a duplicate, dec
         ->and(DB::table('swarm_durable_signals')->where('run_id', $runId)->count())->toBe(1)
         ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'second')->value('status'))->toBe('waiting');
 });
+
+test('on SQLite a signal spelled differently from the open wait closes nothing and publishes nothing (#665)', function (): void {
+    if (DB::connection()->getDriverName() !== 'sqlite') {
+        $this->markTestSkipped('SQLite compares wait names exactly; MySQL and Postgres are covered in tests/ProcessConcurrency/DurableNestedWaitPublishSpellingTest.php.');
+    }
+
+    $manager = app(DurableSwarmManager::class);
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('signal-spelling-665')->runId;
+    $manager->wait($runId, 'Gate');
+
+    $result = $manager->signal($runId, 'gate', ['approved_by' => 'signal-665']);
+    $metadata = (array) (app(ContextStore::class)->find($runId)['metadata'] ?? []);
+
+    expect($result->accepted)->toBeFalse()
+        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'Gate')->value('status'))->toBe('waiting')
+        ->and($metadata['durable_wait_outcomes'] ?? [])->toBe([])
+        ->and($metadata['durable_signals'] ?? [])->toBe([]);
+});
