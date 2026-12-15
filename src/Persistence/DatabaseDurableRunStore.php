@@ -3866,16 +3866,31 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
         // A paused run stays paused while its waits change (a child finishing releases one of
         // several waits): resume() is what returns it to waiting.
-        $this->table()
+        $summary = $this->table()
             ->where('run_id', $runId)
-            ->whereNull('finished_at')
-            ->update([
-                'status' => $this->connection->raw("CASE WHEN status = 'paused' THEN status ELSE 'waiting' END"),
-                'wait_reason' => $latestOpenWait->reason ?? null,
-                'waiting_since' => $latestOpenWait->created_at,
-                'wait_timeout_at' => $nextTimedWait->timeout_at ?? null,
-                'updated_at' => $timestamp,
-            ]);
+            ->whereNull('finished_at');
+
+        // The reads above are not the last word: code in this same transaction (a query
+        // listener on one of them, say) can close another wait of the run before this write,
+        // and that close's own syncRunWaitSummary() has then decided the run, perhaps
+        // releasing it past its last wait (#729). The write checks the run row as it is now,
+        // which no other transaction can change while this one holds it: a counted run must
+        // still count an open wait, an uncounted one must still have the status it was
+        // locked with. When it does not, the nested close's decision stands and nothing is
+        // written. Without such a close the row is as locked, and the write is as before.
+        if ($run !== null) {
+            ($run->open_wait_count ?? null) !== null
+                ? $summary->where('open_wait_count', '>', 0)
+                : $summary->where('status', $run->status);
+        }
+
+        $summary->update([
+            'status' => $this->connection->raw("CASE WHEN status = 'paused' THEN status ELSE 'waiting' END"),
+            'wait_reason' => $latestOpenWait->reason ?? null,
+            'waiting_since' => $latestOpenWait->created_at,
+            'wait_timeout_at' => $nextTimedWait->timeout_at ?? null,
+            'updated_at' => $timestamp,
+        ]);
     }
 
     /**
