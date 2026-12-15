@@ -14,7 +14,9 @@ use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\CitationEvidence;
 use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
+use BuiltByBerry\LaravelSwarm\Support\DurableContextWrite;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use Closure;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Support\Carbon;
 
@@ -80,9 +82,9 @@ class DurableRunContext
 
     /**
      * The context a caller writes back or publishes from: read with a locking read
-     * (DatabaseContextStore::findForUpdate()), so it is the latest committed row and not
-     * an application transaction's older MySQL snapshot. Call it inside the caller's
-     * transaction, once the run row is locked.
+     * (DatabaseContextStore::findForWrite(), through a subclass's findForUpdate()), so it
+     * is the latest committed row and not an application transaction's older MySQL
+     * snapshot. Call it inside the caller's transaction, once the run row is locked.
      *
      * Durable dispatch requires a DatabaseContextStore
      * (DispatchValidator::ensureDatabaseDurableInfrastructure()), so every durable run
@@ -94,7 +96,7 @@ class DurableRunContext
     public function loadContextForUpdate(string $runId): RunContext
     {
         return $this->contextFromPayload($runId, $this->contextStore instanceof DatabaseContextStore
-            ? $this->contextStore->findForUpdate($runId)
+            ? $this->contextStore->findForWrite($runId)['payload'] ?? null
             : $this->contextStore->find($runId));
     }
 
@@ -102,29 +104,154 @@ class DurableRunContext
      * Merge what wait closers committed to the run's context row (signal payloads, wait
      * outcomes, child statuses, dispatched children: DurableCloserOutcomes::KEYS) into a
      * step's own copy of the context, in place, before the step publishes or writes that
-     * copy back (#652).
+     * copy back (#652). Returns the row's metadata text for putMergedContext(), or null
+     * when the run has no context row (the write is then an insert, as before).
      *
      * Only the row's metadata is read, with a locking read
-     * (DatabaseContextStore::findMetadataForUpdate()). Call it only inside a transaction
+     * (DatabaseContextStore::findMetadataForWrite()). Call it only inside a transaction
      * that has already WRITTEN the run row (a guarded update under the step's lease):
      * that holds the run row on MySQL and Postgres before the context row (the closers'
      * order, run then context), and gives the transaction SQLite's write lock before
-     * this read, so no closer can commit between this read and the caller's own write on
-     * any engine. On MySQL the locking read also returns the latest committed row when
-     * the transaction's snapshot was taken before the closer committed.
+     * this read, so no closer in another transaction can commit between this read and
+     * the caller's own write on any engine. On MySQL the locking read also returns the
+     * latest committed row when the transaction's snapshot was taken before the closer
+     * committed. A write of the run nested inside this transaction after this read is
+     * kept only when the returned text is passed to putMergedContext() (#733), or by
+     * mergeAndPutContext(), which makes both calls.
      */
-    public function mergeCloserOutcomes(RunContext $context): void
+    public function mergeCloserOutcomes(RunContext $context): ?string
     {
         // Durable dispatch requires a DatabaseContextStore
         // (DispatchValidator::ensureDatabaseDurableInfrastructure()), so the plain find()
         // below is never reached by a durable run; see loadContextForUpdate().
-        $metadata = $this->contextStore instanceof DatabaseContextStore
-            ? $this->contextStore->findMetadataForUpdate($context->runId)
-            : ($this->contextStore->find($context->runId)['metadata'] ?? null);
+        if (! $this->contextStore instanceof DatabaseContextStore) {
+            $metadata = $this->contextStore->find($context->runId)['metadata'] ?? null;
 
-        if (is_array($metadata)) {
-            DurableCloserOutcomes::mergeInto($context, $metadata);
+            if (is_array($metadata)) {
+                DurableCloserOutcomes::mergeInto($context, $metadata);
+            }
+
+            return null;
         }
+
+        $row = $this->contextStore->findMetadataForWrite($context->runId);
+
+        if ($row === null) {
+            return null;
+        }
+
+        DurableCloserOutcomes::mergeInto($context, $row['metadata']);
+
+        return $row['metadata_text'];
+    }
+
+    /**
+     * Write a step's copy of the context, after mergeCloserOutcomes() (#733). The write lands
+     * only while the row's metadata is still the text that read returned. If another write
+     * of the run ran inside this transaction since then (a query listener or a hook that
+     * closed a wait or dispatched a child), the row is read again, its closer keys are
+     * merged into the copy as mergeCloserOutcomes() merges them, and the copy is written
+     * over the newer row: that write is kept, and the copy (and the history and response
+     * built from it afterwards) carries it. Nothing else in the copy is taken from the row.
+     *
+     * With no metadata text (no row was read), or a $store that is not the database store,
+     * the copy is written with put(), as before. $store is the caller's own context store.
+     *
+     * @param  Closure(RunContext): RunContext  $capture  the context as it is stored (SwarmCapture::activeContext() or terminalContext())
+     */
+    public function putMergedContext(RunContext $context, ?string $metadataText, ContextStore $store, Closure $capture): void
+    {
+        if ($metadataText === null || ! $store instanceof DatabaseContextStore) {
+            $store->put($capture($context), $this->ttlSeconds());
+
+            return;
+        }
+
+        $stored = $capture($context);
+
+        DurableContextWrite::write(
+            $store->connection(),
+            $context->runId,
+            $metadataText,
+            $stored->metadata,
+            function (string $expected) use ($store, &$stored): int {
+                return $store->putIfMetadataUnchanged($stored, $this->ttlSeconds(), $expected);
+            },
+            fn (): ?array => $store->findMetadataForWrite($context->runId),
+            function (array $row) use ($context, $capture, &$stored): array {
+                DurableCloserOutcomes::mergeInto($context, $row['metadata']);
+                $stored = $capture($context);
+
+                return $stored->metadata;
+            },
+        );
+    }
+
+    /**
+     * mergeCloserOutcomes() and then putMergedContext(), for a caller that does nothing
+     * between them.
+     *
+     * @param  Closure(RunContext): RunContext  $capture  the context as it is stored
+     */
+    public function mergeAndPutContext(RunContext $context, ContextStore $store, Closure $capture): void
+    {
+        $this->putMergedContext($context, $this->mergeCloserOutcomes($context), $store, $capture);
+    }
+
+    /**
+     * Read the run's context with a locking read, apply $change to it and write only the
+     * row's metadata back (#733); nothing else of the row is written. The write lands
+     * only while the metadata is still the text the read returned. If another write of
+     * the run ran inside this transaction since then (a query listener or a hook that
+     * closed another wait or dispatched a child), the row is read again, $change is
+     * applied to it, and that is written: the other write is kept. Returns the context as written, for the history
+     * the caller publishes from it.
+     *
+     * Call it inside the caller's transaction, once the run row is locked, as
+     * loadContextForUpdate(). $change may run more than once, each time on a newer row.
+     * A run with no context row fails, as loadContextForUpdate() does. $store is the caller's
+     * own context store; one that is not the database store reads with loadContextForUpdate()
+     * and writes with $put, as before.
+     *
+     * @param  Closure(RunContext): void  $change
+     * @param  Closure(RunContext): void  $put  writes the whole context with a store that is not the database store
+     */
+    public function writeContextMetadata(string $runId, ContextStore $store, Closure $change, Closure $put): RunContext
+    {
+        if (! $store instanceof DatabaseContextStore) {
+            $context = $this->loadContextForUpdate($runId);
+            $change($context);
+            $put($context);
+
+            return $context;
+        }
+
+        $read = $store->findForWrite($runId);
+        $context = $this->contextFromPayload($runId, $read['payload'] ?? null);
+        $change($context);
+
+        DurableContextWrite::write(
+            $store->connection(),
+            $runId,
+            (string) $read['metadata_text'],
+            $context->metadata,
+            function (string $expected) use ($store, $runId, &$context): int {
+                return $store->putMetadataIfUnchanged($runId, $context->metadata, $this->ttlSeconds(), $expected);
+            },
+            function () use ($store, $runId): ?array {
+                $row = $store->findForWrite($runId);
+
+                return $row === null ? null : ['metadata' => (array) $row['payload']['metadata'], 'metadata_text' => $row['metadata_text'], 'payload' => $row['payload']];
+            },
+            function (array $row) use ($runId, $change, &$context): array {
+                $context = $this->contextFromPayload($runId, $row['payload']);
+                $change($context);
+
+                return $context->metadata;
+            },
+        );
+
+        return $context;
     }
 
     /**

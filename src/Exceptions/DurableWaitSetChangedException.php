@@ -10,11 +10,6 @@ namespace BuiltByBerry\LaravelSwarm\Exceptions;
  * the refused call wrote persists. It is retryable, but only from a fresh transaction:
  * a savepoint inside the same transaction keeps the same view of the waits.
  *
- * Also thrown, as NestedWaitPublishRefusedException and by DurableWaitPublishGuard rather
- * than a store, when a wait close is nested inside another close of the same run in one
- * transaction (#667). Nothing of the refused close is kept; unlike the cases above, it
- * can be retried in the same transaction once that outer close is done.
- *
  * Thrown by DurableRunStore::resume() and by the wait closers (see
  * \BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore and
  * \BuiltByBerry\LaravelSwarm\Contracts\AcceptsDurableSignals). How each caller

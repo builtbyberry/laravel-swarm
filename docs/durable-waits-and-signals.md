@@ -387,55 +387,33 @@ rolled back to discard the recorded signal.
 ### Signals sent while another wait of the run is closing
 
 A signal, wait timeout or child outcome publishes its outcome by reading the run's
-context with a locking read, adding its outcome, and writing the whole context back.
-If your code closes another wait of the **same run** while that publish is running, in
-the same database transaction, from the start of the locking read until the write is
-done (for example from a `DB::listen` callback or a `beforeExecuting` hook that fires
-on those queries), the outer write would erase that close's outcome. It is refused instead. Its wait
-stays open and nothing of it is kept:
+context with a locking read, adding its outcome, and writing the context back. Your code
+may close another wait of the **same run** while that publish is running, in the same
+database transaction (for example from a `DB::listen` callback or a `beforeExecuting`
+hook that fires on those queries). That close is accepted like any other, and both
+outcomes are kept: the outer write lands only while the row is still as it read it, and
+otherwise reads the row again and adds its outcome to that (#733). A close nested in a
+step's checkpoint, a fan-out, the run's completion or its failure or cancellation, which
+write the context too, is kept the same way. Once the run has completed, failed or been
+cancelled, a signal is recorded but not accepted, as before; a child's outcome is still
+delivered and kept.
 
-```text
-Durable signal [<name>] for run [<run-id>] could not be accepted: another wait outcome of the run was being published in this database transaction, and accepting this signal there would have lost one of the two. Nothing was recorded; send the signal again with the same idempotency key after this transaction ends.
-```
+A write that keeps missing does not write over the newer row. It fails with a
+`SwarmException` naming the run, and the transaction it ran in rolls back (a signal's
+caller receives the exception, a step's job fails as it would for any other error in
+its checkpoint, and `swarm:recover` logs a wait timeout it could not close and tries it
+again on its next sweep):
 
-`previous` is `Exceptions\DurableWaitSetChangedException`, as its internal subclass
-`NestedWaitPublishRefusedException`, which is the class the warning for a refused wait
-timeout names. Catch the refusal where you send the signal and
-send it again once the outer close is done:
-
-```php
-use BuiltByBerry\LaravelSwarm\Exceptions\DurableWaitSetChangedException;
-use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
-use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
-use Illuminate\Support\Facades\DB;
-
-try {
-    app(DurableSwarmManager::class)->signal($runId, 'approval', $payload, $key);
-} catch (SwarmException $refused) {
-    if (! $refused->getPrevious() instanceof DurableWaitSetChangedException) {
-        throw $refused;
-    }
-
-    DB::afterCommit(fn () => app(DurableSwarmManager::class)->signal($runId, 'approval', $payload, $key));
-}
-```
-
-A callback registered with `DB::afterCommit()` is dropped if the transaction rolls
-back, and the outer close is rolled back with it. If you do not catch the refusal, it
-fails the outer close too. An outer `signal()` throws this message, which names your
-signal, not the outer one. With atomic acceptance nothing of either signal is kept, so
-the outer signal can be sent again with its own idempotency key; on a store without
-atomic acceptance the outer signal stays recorded, and needs a new key. An outer wait
-timeout or child outcome is skipped and retried by the next `swarm:recover` sweep,
-which refuses your nested signal again if your code sends it again.
-
-On a store without atomic acceptance (see above) the refused signal stays recorded:
-the message says so, and asks for a **new** idempotency key, or for your transaction to
-be rolled back to discard the recorded signal.
-
-A wait timeout or child outcome refused this way, because it was delivered from inside
-another close of the run, stays open, and the next `swarm:recover` sweep delivers it.
-A signal for a different run, or one that closes no wait, is not refused.
+- *was written again inside each of 11 attempts*: something in the same transaction (a
+  query listener, a `beforeExecuting` callback or a model hook) writes the run's context
+  on every query. Make it write once.
+- *the write matched no row although the row had not changed since it was read*: the
+  context table's `metadata` column does not compare as the package expects (an
+  unsupported database or column type), or a `DatabaseContextStore` or
+  `DatabaseDurableRunStore` subclass writes the row differently from how it reads it.
+  Report it with your database driver and version.
+- *lost its persisted context while it was being written*: something deleted the run's
+  context row inside the same transaction.
 
 ## Signals While Paused
 

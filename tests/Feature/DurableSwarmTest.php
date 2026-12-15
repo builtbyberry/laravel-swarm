@@ -1130,6 +1130,13 @@ test('durable hierarchical completion rolls back terminal scrub when terminal co
 
             throw new RuntimeException('Simulated terminal context persistence failure.');
         }
+
+        public function putIfMetadataUnchanged(RunContext $context, int $ttlSeconds, string $expectedMetadata): int
+        {
+            parent::putIfMetadataUnchanged($context, $ttlSeconds, $expectedMetadata);
+
+            throw new RuntimeException('Simulated terminal context persistence failure.');
+        }
     });
 
     app()->forgetInstance(DurableSwarmManager::class);

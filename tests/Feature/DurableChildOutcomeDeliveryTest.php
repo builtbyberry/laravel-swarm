@@ -208,7 +208,7 @@ test('a failed delivery does not write the database error to the log', function 
     $parentId = $this->parentId;
     $break = function () use ($parentId): void {
         DB::listen(function ($query) use ($parentId): void {
-            if (str_starts_with($query->sql, 'insert into "swarm_contexts"') && in_array($parentId, $query->bindings, true)) {
+            if (preg_match('/^(insert into|update) "swarm_contexts"/', $query->sql) === 1 && in_array($parentId, $query->bindings, true)) {
                 throw new RuntimeException('bound-secret');
             }
         });

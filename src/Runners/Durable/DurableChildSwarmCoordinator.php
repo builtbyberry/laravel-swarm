@@ -172,14 +172,15 @@ class DurableChildSwarmCoordinator
 
             // The parent context is read only now, with a locking read, once createWait()
             // holds the parent run: a signal, child outcome or fan-out committed before that
-            // lock is in the row this writes back (#650). Read earlier, or from an
-            // application transaction's older snapshot, the write-back would erase it.
-            $parentContext = $this->runs->loadContextForUpdate($parentRunId);
-            $dispatched = is_array($parentContext->metadata['durable_dispatched_child_swarms'] ?? null) ? $parentContext->metadata['durable_dispatched_child_swarms'] : [];
-            $dispatched[$dedupeKey ?? $childContext->runId] = true;
-            $parentContext->mergeMetadata(['durable_dispatched_child_swarms' => $dispatched]);
-
-            $this->contextStore->put($this->capture->activeContext($parentContext), $this->runs->ttlSeconds());
+            // lock is in the row this writes (#650). Read earlier, or from an application
+            // transaction's older snapshot, the write would erase it. Only the metadata is
+            // written, over the row as it is when the write lands, so a close of the parent
+            // nested in this transaction is kept too (#733).
+            $parentContext = $this->runs->writeContextMetadata($parentRunId, $this->contextStore, static function (RunContext $context) use ($dedupeKey, $childContext): void {
+                $dispatched = is_array($context->metadata['durable_dispatched_child_swarms'] ?? null) ? $context->metadata['durable_dispatched_child_swarms'] : [];
+                $dispatched[$dedupeKey ?? $childContext->runId] = true;
+                $context->mergeMetadata(['durable_dispatched_child_swarms' => $dispatched]);
+            }, fn (RunContext $context) => $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds()));
             $this->historyStore->syncDurableState($parentRunId, 'waiting', $this->capture->context($parentContext), $parentContext->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($parent));
         }, 3);
 
@@ -695,12 +696,11 @@ class DurableChildSwarmCoordinator
             try {
                 $released = $this->reconcileTerminalChild($parent, $child, $waitName);
             } catch (DurableWaitSetChangedException $changed) {
-                // Closing the child's wait was refused and nothing of it is kept: this
-                // transaction could not see every wait created on the parent, or another
-                // close of the parent was publishing in this transaction (#667; the message
-                // says which). The wait stays open and swarm:recover delivers the outcome on
-                // a later sweep; the parent's other children, and the rest of the sweep, go on.
-                $this->logger->warning('laravel-swarm: a durable child outcome was not delivered because closing the parent\'s wait was refused; swarm:recover retries it on the next sweep.', [
+                // The store refused to close the child's wait, writing nothing: this
+                // transaction could not see every wait created on the parent. The wait stays
+                // open and swarm:recover delivers the outcome on a later sweep; the parent's
+                // other children, and the rest of the sweep, go on.
+                $this->logger->warning('laravel-swarm: a durable child outcome was not delivered because the parent\'s waits changed; swarm:recover retries it on the next sweep.', [
                     'parent_run_id' => $parent['run_id'],
                     'child_run_id' => $child['child_run_id'],
                     'wait_name' => $waitName,
@@ -787,21 +787,16 @@ class DurableChildSwarmCoordinator
                     && $this->durableRuns instanceof DatabaseDurableRunStore
                     && $this->durableRuns->failedRequiredChild((string) $parent['run_id'], $waitName) !== null;
 
-                // Read and written back under the guard: another closer of the parent nested
-                // in that window, in this transaction, is refused rather than written over
-                // (#667). The parent row's run_id is the run's own spelling.
-                $context = DurableWaitPublishGuard::around((string) $parent['run_id'], function () use ($parent, $child): RunContext {
-                    $context = $this->runs->loadContextForUpdate($parent['run_id']);
+                // Only the context's metadata is written, over the row as it is when the write
+                // lands: another close of the parent nested in this transaction is kept (#733).
+                $context = $this->runs->writeContextMetadata($parent['run_id'], $this->contextStore, static function (RunContext $context) use ($child): void {
                     $children = is_array($context->metadata['durable_child_runs'] ?? null) ? $context->metadata['durable_child_runs'] : [];
                     $children[$child['child_run_id']] = [
                         'status' => $child['status'],
                         'child_swarm_class' => $child['child_swarm_class'],
                     ];
                     $context->mergeMetadata(['durable_child_runs' => $children]);
-                    $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
-
-                    return $context;
-                });
+                }, fn (RunContext $context) => $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds()));
 
                 // History follows the parent: it stays waiting while another wait is open or
                 // the parent is still at its branch boundary, and is written before any join

@@ -48,8 +48,9 @@ class DurableRunRecorder
             ], $context));
             // A wait closer may have committed since this context was loaded; merged in
             // under the run row markFailed() holds, so the terminal context keeps it (#652).
-            $this->runs->mergeCloserOutcomes($context);
-            $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
+            // Written conditionally (#733): a child's outcome can still be delivered inside
+            // this transaction, as no status gates it, and is kept.
+            $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
             // Not guarded by the history row's own lease (#720): it may be one a dead worker,
             // or a fan-out that began long ago, left to expire. markFailed() has checked the
             // durable lease, which decides who may end the run, and a history that has
@@ -83,9 +84,10 @@ class DurableRunRecorder
             $this->durableRuns->markCancelled($runId, $token);
             // A wait closer may have committed since this context was loaded; merged in
             // under the run row markCancelled() holds, so the terminal context and the
-            // history below keep it (#652).
-            $this->runs->mergeCloserOutcomes($context);
-            $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
+            // history below keep it (#652). Written conditionally (#733): a child's outcome
+            // can still be delivered inside this transaction, as no status gates it, and is
+            // kept.
+            $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
             $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), true);
         });
         $this->audit->emit('durable.cancelled', [
@@ -130,11 +132,12 @@ class DurableRunRecorder
             $this->lockOwnedRun($runId, $token);
             $this->assertNoRequiredChildOutstanding($runId);
             // A wait may have closed since the step loaded its context (#638).
-            $this->runs->mergeCloserOutcomes($context);
-            $capturedResponse = DurableCloserOutcomes::inResponse($capturedResponse, $context);
+            $metadataText = $this->runs->mergeCloserOutcomes($context);
             $this->persistStepArtifacts($runId, $step);
             $this->durableRuns->markCompleted($runId, $token);
-            $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
+            // A close nested in this transaction since that read is merged in too (#733).
+            $this->runs->putMergedContext($context, $metadataText, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
+            $capturedResponse = DurableCloserOutcomes::inResponse($capturedResponse, $context);
             $this->historyStore->complete($runId, $capturedResponse, $this->ttlSeconds(), $token, $stepLeaseSeconds);
             // Seal the final node (#678). The terminal step completes the run instead
             // of checkpointing it, so without this barrier its streamed events, and a
@@ -196,11 +199,12 @@ class DurableRunRecorder
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
                 ? 'checkpointHierarchicalStepWithNativeResult'
                 : 'checkpointHierarchicalStep';
+            $captured = $this->capture->activeContext($context);
             $this->durableRuns->{$method}(
                 runId: $runId,
                 executionToken: $token,
                 nextStepIndex: $nextStepIndex,
-                context: $this->capture->activeContext($context),
+                context: $captured,
                 ttlSeconds: $this->ttlSeconds(),
                 routeCursor: $result->routeCursor,
                 routePlan: $result->routePlan,
@@ -208,6 +212,11 @@ class DurableRunRecorder
                 totalSteps: $result->totalSteps,
                 clearBranchParentNodeIds: $result->clearBranchParentNodeIds,
             );
+            // The store merges into what it writes any close nested in this transaction since
+            // that read (#733); the history below carries it too.
+            if ($captured !== $context) {
+                DurableCloserOutcomes::mergeInto($context, $captured->metadata);
+            }
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
             $this->persistStepArtifacts($runId, $step);
             // Seal the just-committed node's streamed events in the SAME lease-fenced
@@ -251,11 +260,12 @@ class DurableRunRecorder
             $this->lockOwnedRun($runId, $token);
             $waitsUncounted = $this->waitsUncounted($runId);
             // A wait may have closed since the step loaded its context (#638).
-            $this->runs->mergeCloserOutcomes($context);
+            $metadataText = $this->runs->mergeCloserOutcomes($context);
             // The step's output becomes the next input in the transaction that moves the run
             // past the step. Saved any earlier, a step that runs again because its checkpoint
-            // did not commit would receive its own output (#726).
-            $this->contextStore->put($this->capture->activeContext($context), $this->ttlSeconds());
+            // did not commit would receive its own output (#726). A close nested in this
+            // transaction since that read is merged in too (#733).
+            $this->runs->putMergedContext($context, $metadataText, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->activeContext($context));
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
             $this->durableRuns->releaseForNextStep($runId, $token, $nextStepIndex);
             // Seal the just-committed node's streamed events in the SAME lease-fenced

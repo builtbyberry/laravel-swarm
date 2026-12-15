@@ -6,8 +6,6 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
-use BuiltByBerry\LaravelSwarm\Exceptions\DurableWaitSetChangedException;
-use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableSignalHandler;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
@@ -24,12 +22,11 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 
 /**
- * #667: a wait closer holds the run under the run row's own run_id. A wait row keeps the
- * run id as its creator spelled it, and MySQL's case-insensitive collation lets a
- * differently-cased id open a wait on the run; the wait-timeout closer must still hold
- * the run's own spelling, or a signal nested in its publish window is not refused and its
- * outcome is written over. Postgres compares case-sensitively, so a wait there always
- * carries the run's own spelling and the same refusal holds.
+ * #667, #733: a wait row keeps the run id as its creator spelled it, and MySQL's
+ * case-insensitive collation lets a differently-cased id open a wait on the run. The
+ * wait-timeout closer writes the run's context under that spelling, and a signal nested
+ * in its publish window must still be kept, not written over. Postgres compares
+ * case-sensitively, so a wait there always carries the run's own spelling.
  *
  * #665: the same collation lets a signal named `gate` close a wait opened as `Gate` on
  * MySQL. The signal is published under the wait's name as well as its own, so the wait's
@@ -54,7 +51,7 @@ beforeEach(function (): void {
     }
 });
 
-test('a wait timeout whose wait row spells the run id differently still holds the run (#667)', function (): void {
+test('a wait timeout whose wait row spells the run id differently keeps a signal nested in its publish (#733)', function (): void {
     $manager = app(DurableSwarmManager::class);
     $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-publish-spelling-667')->runId;
     $mysql = DB::connection()->getDriverName() === 'mysql';
@@ -72,8 +69,8 @@ test('a wait timeout whose wait row spells the run id differently still holds th
     DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['wait_timeout_at' => $past]);
 
     $fired = false;
-    $refusal = null;
-    DB::listen(static function (QueryExecuted $query) use ($runId, &$fired, &$refusal): void {
+    $nested = 'not sent';
+    DB::listen(static function (QueryExecuted $query) use ($runId, &$fired, &$nested): void {
         if ($fired
             || DB::transactionLevel() === 0
             || strcasecmp((string) ($query->bindings[0] ?? ''), $runId) !== 0
@@ -84,9 +81,9 @@ test('a wait timeout whose wait row spells the run id differently still holds th
         $fired = true;
 
         try {
-            app(DurableSwarmManager::class)->signal($runId, 'b', ['approved_by' => 'nested-667']);
+            $nested = app(DurableSwarmManager::class)->signal($runId, 'b', ['approved_by' => 'nested-667'])->accepted;
         } catch (Throwable $exception) {
-            $refusal = $exception;
+            $nested = $exception;
         }
     });
 
@@ -95,11 +92,10 @@ test('a wait timeout whose wait row spells the run id differently still holds th
     $outcomes = (array) (app(ContextStore::class)->find($runId)['metadata']['durable_wait_outcomes'] ?? []);
 
     expect($fired)->toBeTrue()
-        ->and($refusal)->toBeInstanceOf(SwarmException::class)
-        ->and($refusal?->getPrevious())->toBeInstanceOf(DurableWaitSetChangedException::class)
+        ->and($nested)->toBeTrue()
         ->and($outcomes['a']['status'] ?? null)->toBe('timed_out')
-        ->and($outcomes)->not->toHaveKey('b')
-        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'b')->value('status'))->toBe('waiting');
+        ->and($outcomes['b']['status'] ?? null)->toBe('signalled')
+        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'b')->value('status'))->toBe('signalled');
 });
 
 function spellingMetadata(string $runId): array

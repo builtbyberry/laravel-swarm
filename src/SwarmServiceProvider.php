@@ -129,7 +129,6 @@ use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableStepExecutionBuilder;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableSwarmOperator;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableSwarmStarter;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableTopLevelParallelAdvancer;
-use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableWaitPublishGuard;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\QueuedHierarchicalDurableCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
@@ -613,10 +612,9 @@ class SwarmServiceProvider extends ServiceProvider
     }
 
     /**
-     * Flush the process-local {@see ActiveRunContext} stack and
-     * {@see DurableWaitPublishGuard} holds on every Octane worker reset, so a
-     * stale frame or hold left by an abnormally-terminated run (hard timeout,
-     * fatal) never outlives the operation that produced it.
+     * Flush the process-local {@see ActiveRunContext} stack on every Octane
+     * worker reset, so a stale frame left by an abnormally-terminated run
+     * (hard timeout, fatal) never outlives the operation that produced it.
      *
      * Opt-in by presence: the listener is wired only when `laravel/octane`'s
      * {@see OperationTerminated} contract is loadable,
@@ -634,7 +632,6 @@ class SwarmServiceProvider extends ServiceProvider
 
         Event::listen($operationTerminated, static function (): void {
             ActiveRunContext::flush();
-            DurableWaitPublishGuard::flush();
         });
     }
 

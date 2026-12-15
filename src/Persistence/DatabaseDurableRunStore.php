@@ -7,6 +7,7 @@ namespace BuiltByBerry\LaravelSwarm\Persistence;
 use BuiltByBerry\LaravelSwarm\Contracts\AcceptsDurableSignals;
 use BuiltByBerry\LaravelSwarm\Contracts\ChecksCitationStorage;
 use BuiltByBerry\LaravelSwarm\Contracts\ChecksNativeStepResultStorage;
+use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\ReleasesWaitingRunForFailure;
 use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableCitationEvidence;
@@ -17,6 +18,7 @@ use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\Concerns\ConfirmsHeldLease;
 use BuiltByBerry\LaravelSwarm\Persistence\Concerns\InteractsWithJsonColumns;
+use BuiltByBerry\LaravelSwarm\Persistence\Concerns\WritesContextIfMetadataUnchanged;
 use BuiltByBerry\LaravelSwarm\Responses\CitationEvidence;
 use BuiltByBerry\LaravelSwarm\Responses\CitationEvidenceLimits;
 use BuiltByBerry\LaravelSwarm\Responses\NativeStepResult;
@@ -24,9 +26,11 @@ use BuiltByBerry\LaravelSwarm\Support\BranchWaitPayload;
 use BuiltByBerry\LaravelSwarm\Support\DatabaseTtl;
 use BuiltByBerry\LaravelSwarm\Support\DurableChildRecoveryInput;
 use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
+use BuiltByBerry\LaravelSwarm\Support\DurableContextWrite;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use DateTimeInterface;
+use Illuminate\Container\Container;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\Connection;
@@ -44,6 +48,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 {
     use ConfirmsHeldLease;
     use InteractsWithJsonColumns;
+    use WritesContextIfMetadataUnchanged;
 
     /**
      * Values of swarm_durable_child_runs.recovery_input. NULL means the intent was written
@@ -636,32 +641,15 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             // child outcome committed since is merged into the payload's context from a
             // locking read of the row, under the run row locked above, so the fan-out
             // does not write the older context over it (#652). The caller reads the
-            // merged closer keys back from $payload->context. The metadata column is
-            // read and decoded here as DatabaseContextStore::findMetadataForUpdate() reads
-            // it (plain JSON); a change to how context metadata is stored changes both.
-            $current = $this->contextTable()->where('run_id', $runId)->lockForUpdate()->first(['metadata']);
-            $currentMetadata = $current !== null ? $this->decodeJson($current->metadata, []) : [];
-            if (is_array($currentMetadata)) {
-                DurableCloserOutcomes::mergeInto($payload->context, $currentMetadata);
+            // merged closer keys back from $payload->context. The write lands only while
+            // the row's metadata is still what that read returned, so a close nested in
+            // this transaction since is merged in as well (#733).
+            $current = $this->lockedContextMetadata($runId);
+            if ($current !== null) {
+                DurableCloserOutcomes::mergeInto($payload->context, $current['metadata']);
             }
 
-            $contextPayload = $payload->context->toArray();
-
-            $contextRow = $this->contextRowWithNativeInputReference([
-                'run_id' => $contextPayload['run_id'],
-                'input' => $this->cipher->seal($contextPayload['input']),
-                'data' => $this->encodeJson($contextPayload['data']),
-                'metadata' => $this->encodeJson($contextPayload['metadata']),
-                'artifacts' => $this->encodeJson($contextPayload['artifacts']),
-                'created_at' => $timestamp,
-                'updated_at' => $timestamp,
-                'expires_at' => $expiresAt,
-            ], $contextPayload);
-            $this->contextTable()->upsert(
-                [$contextRow],
-                ['run_id'],
-                $this->contextUpdateColumns(array_key_exists('native_input_ref', $contextRow)),
-            );
+            $this->writeStepContext($runId, $payload->context, $current['metadata_text'] ?? null, $timestamp, $expiresAt);
 
             $run = $this->find($runId);
             $values = [
@@ -937,22 +925,16 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 ], ['run_id', 'node_id'], ['output', 'citation_evidence', 'native_result_status', 'native_result', 'updated_at', 'expires_at']);
             }
 
-            $contextPayload = $context->toArray();
-            $contextRow = $this->contextRowWithNativeInputReference([
-                'run_id' => $contextPayload['run_id'],
-                'input' => $this->cipher->seal($contextPayload['input']),
-                'data' => $this->encodeJson($contextPayload['data']),
-                'metadata' => $this->encodeJson($contextPayload['metadata']),
-                'artifacts' => $this->encodeJson($contextPayload['artifacts']),
-                'created_at' => $timestamp,
-                'updated_at' => $timestamp,
-                'expires_at' => $expiresAt,
-            ], $contextPayload);
-            $this->contextTable()->upsert(
-                [$contextRow],
-                ['run_id'],
-                $this->contextUpdateColumns(array_key_exists('native_input_ref', $contextRow)),
-            );
+            // What wait closers wrote to the row is merged into $context, as waitForBranches()
+            // merges it, and the write lands only while the row's metadata is still what that
+            // read returned: a close nested in this transaction is kept, and $context carries
+            // it back to the caller (#733).
+            $current = $this->lockedContextMetadata($runId);
+            if ($current !== null) {
+                DurableCloserOutcomes::mergeInto($context, $current['metadata']);
+            }
+
+            $this->writeStepContext($runId, $context, $current['metadata_text'] ?? null, $timestamp, $expiresAt);
 
             $values = [
                 'status' => 'pending',
@@ -4472,6 +4454,108 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     protected function contextTable(): Builder
     {
         return $this->connection->table((string) $this->config->get('swarm.tables.contexts', 'swarm_contexts'));
+    }
+
+    /**
+     * The run's context metadata, with a locking read, and the text the database returned,
+     * which writeStepContext() lands under. Read through the bound context store's
+     * findMetadataForWrite() when it is a DatabaseContextStore on this connection, so a
+     * subclass's findMetadataForUpdate() applies here as it does to the other durable
+     * writers (#733); otherwise decoded as DatabaseContextStore::findMetadataForUpdate()
+     * decodes it (plain JSON).
+     *
+     * @return array{metadata: array<string, mixed>, metadata_text: string}|null null when the run has no context row
+     */
+    protected function lockedContextMetadata(string $runId): ?array
+    {
+        $store = $this->boundDatabaseContextStore();
+
+        if ($store !== null) {
+            return $store->findMetadataForWrite($runId);
+        }
+
+        $current = $this->contextTable()->where('run_id', $runId)->lockForUpdate()->first(['metadata']);
+
+        if ($current === null) {
+            return null;
+        }
+
+        $metadata = $this->decodeJson($current->metadata, []);
+
+        return ['metadata' => is_array($metadata) ? $metadata : [], 'metadata_text' => (string) $current->metadata];
+    }
+
+    /**
+     * The bound context store, when it is a DatabaseContextStore writing through this
+     * store's connection; resolved on each call, as the binding may change after this
+     * store was built.
+     */
+    private function boundDatabaseContextStore(): ?DatabaseContextStore
+    {
+        $container = Container::getInstance();
+
+        return $container->bound(ContextStore::class) ? $this->databaseContextStoreOnThisConnection($container->make(ContextStore::class)) : null;
+    }
+
+    private function databaseContextStoreOnThisConnection(ContextStore $store): ?DatabaseContextStore
+    {
+        return $store instanceof DatabaseContextStore && $store->connection() === $this->connection ? $store : null;
+    }
+
+    /**
+     * Write a step's context row (#733). With $metadataText, the text a locking read of the
+     * row returned, the row is updated only while its metadata is still that text; if another
+     * write of the run ran inside this transaction since (a query listener or a hook that
+     * closed a wait), the row is read again, its closer keys are merged into $context, and
+     * $context is written over it (Support\DurableContextWrite). With no row read, the row is
+     * inserted, as before.
+     */
+    protected function writeStepContext(string $runId, RunContext $context, ?string $metadataText, DateTimeInterface $timestamp, DateTimeInterface $expiresAt): void
+    {
+        $row = function () use ($context, $timestamp, $expiresAt): array {
+            $contextPayload = $context->toArray();
+
+            return $this->contextRowWithNativeInputReference([
+                'run_id' => $contextPayload['run_id'],
+                'input' => $this->cipher->seal($contextPayload['input']),
+                'data' => $this->encodeJson($contextPayload['data']),
+                'metadata' => $this->encodeJson($contextPayload['metadata']),
+                'artifacts' => $this->encodeJson($contextPayload['artifacts']),
+                'created_at' => $timestamp,
+                'updated_at' => $timestamp,
+                'expires_at' => $expiresAt,
+            ], $contextPayload);
+        };
+
+        if ($metadataText === null) {
+            $contextRow = $row();
+            $this->contextTable()->upsert(
+                [$contextRow],
+                ['run_id'],
+                $this->contextUpdateColumns(array_key_exists('native_input_ref', $contextRow)),
+            );
+
+            return;
+        }
+
+        DurableContextWrite::write(
+            $this->connection,
+            $runId,
+            $metadataText,
+            $context->metadata,
+            function (string $expected) use ($runId, $row): int {
+                $contextRow = $row();
+                $values = array_intersect_key($contextRow, array_flip($this->contextUpdateColumns(array_key_exists('native_input_ref', $contextRow))));
+
+                return $this->whereContextMetadataIs($this->contextTable()->where('run_id', $runId), $expected)->update($values);
+            },
+            fn (): ?array => $this->lockedContextMetadata($runId),
+            static function (array $current) use ($context): array {
+                DurableCloserOutcomes::mergeInto($context, $current['metadata']);
+
+                return $context->metadata;
+            },
+        );
     }
 
     /**
