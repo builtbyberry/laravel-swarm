@@ -369,6 +369,26 @@ from `signalPayload()`, `waitOutcome()` or `durable_child_runs`, and a declared
 `#[DurableWait]` whose outcome has already arrived is not opened a second time
 (#652).
 
+### Signals sent while another wait of the run is closing
+
+A signal, wait timeout or child outcome writes its outcome by reading the run's
+context, adding to it, and writing the whole context back. A signal for another
+wait of the same run, sent between that read and that write in the same database
+transaction (from a `DB::listen` callback, a model event or a database hook), would
+be written over. It is refused instead, before it writes anything, and its wait
+stays open:
+
+```text
+Durable signal [<name>] for run [<run-id>] could not be accepted: another wait outcome of the run was being published in this database transaction, and accepting this signal there would have lost one of the two. Nothing was recorded; send the signal again with the same idempotency key after this transaction ends.
+```
+
+`previous` is `Exceptions\DurableWaitSetChangedException`. Send the signal again
+with the same idempotency key once the outer close is done, for example from
+`DB::afterCommit()` (a callback registered there is dropped if the transaction
+rolls back, and so is the outer close). A wait timeout or child outcome refused
+this way stays open, and the next `swarm:recover` sweep delivers it. A signal for
+a different run, or one that closes no wait, is not refused.
+
 Atomic acceptance is a capability of the bundled database store
 (`Contracts\AcceptsDurableSignals`). A custom `DurableRunStore` without it, or a
 decorating store that does not implement and forward it, records the signal

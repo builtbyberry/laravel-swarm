@@ -259,6 +259,22 @@ JOIN swarm_run_steps s ON s.run_id = r.run_id AND s.step_index = r.next_step_ind
 WHERE r.topology = 'sequential' AND r.finished_at IS NULL;
 ```
 
+### A second wait close inside another one is refused (#667)
+
+A wait closer (a signal, a wait timeout or a child's outcome) reads the run's stored
+context, adds its outcome and writes the whole context back. If your code closes another
+wait of the **same run** while that happens, in the same database transaction, for example
+from a `DB::listen` callback, a model event or a database hook, that close is now refused
+before it writes anything. Earlier versions accepted it and then lost its outcome when the
+first close wrote the context back, with no error.
+
+A refused `signal()` throws `SwarmException` with
+`Exceptions\DurableWaitSetChangedException` as `previous`, and its wait stays open. Send
+the signal again with the same idempotency key once the first close is done, for example
+from `DB::afterCommit()`. A wait timeout or child outcome refused this way stays open
+and the next `swarm:recover` sweep delivers it. A close of a different run, and a signal
+that closes no wait, are not affected. There is no migration and no setting.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0
