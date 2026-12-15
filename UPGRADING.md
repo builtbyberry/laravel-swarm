@@ -292,9 +292,12 @@ keeps them as they were until its context expires.
   overrides that instead of `put()`. `put()` is still used to write a row that does not
   exist yet. A hierarchical checkpoint and the other fan-outs write the row from
   `DatabaseDurableRunStore` (below).
-- The durable writers read the row through `findForWrite()` and `findMetadataForWrite()`.
-  An override of `findForUpdate()` or `findMetadataForUpdate()`, as the v0.29.0 notes
-  describe, still applies: those two read through it.
+- The durable writers read the row through `findForWrite()` and `findMetadataForWrite()`,
+  and so does `DatabaseDurableRunStore` for a hierarchical checkpoint and a fan-out, when
+  the bound context store is a `DatabaseContextStore` on the same connection. An override
+  of `findForUpdate()` or `findMetadataForUpdate()`, as the v0.29.0 notes describe, still
+  applies: those two read through it. An override that returns `null` for a row that
+  exists now fails with a `SwarmException` naming it.
 - A subclass that already declares a method named `findForWrite()`,
   `findMetadataForWrite()`, `putMetadataIfUnchanged()`, `putIfMetadataUnchanged()` or
   `contextRowValues()` must match the new signatures, or PHP refuses to load it.

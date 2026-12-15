@@ -110,9 +110,12 @@ class DatabaseContextStore implements ContextStore
         }
 
         $text = $this->lockedMetadataText($runId);
-        $payload = $text !== null ? $this->findForUpdate($runId) : null;
 
-        return $text !== null && $payload !== null ? ['payload' => $payload, 'metadata_text' => $text] : null;
+        if ($text === null) {
+            return null;
+        }
+
+        return ['payload' => $this->findForUpdate($runId) ?? $this->overrideReturnedNull($runId, 'findForUpdate'), 'metadata_text' => $text];
     }
 
     /**
@@ -150,9 +153,12 @@ class DatabaseContextStore implements ContextStore
         }
 
         $text = $this->lockedMetadataText($runId);
-        $metadata = $text !== null ? $this->findMetadataForUpdate($runId) : null;
 
-        return $text !== null && $metadata !== null ? ['metadata' => $metadata, 'metadata_text' => $text] : null;
+        if ($text === null) {
+            return null;
+        }
+
+        return ['metadata' => $this->findMetadataForUpdate($runId) ?? $this->overrideReturnedNull($runId, 'findMetadataForUpdate'), 'metadata_text' => $text];
     }
 
     /**
@@ -245,6 +251,20 @@ class DatabaseContextStore implements ContextStore
     /**
      * Whether a subclass declares its own $method, so the write paths read through it.
      */
+    /**
+     * A subclass's locking read returned nothing for a row that exists (#733): said here,
+     * rather than reported by the durable write as a context row deleted mid-write.
+     */
+    private function overrideReturnedNull(string $runId, string $method): never
+    {
+        throw new SwarmException(sprintf(
+            'Durable run [%s] has a context row, but %s::%s() returned null for it. A context store\'s locking read must return the row while it exists.',
+            $runId,
+            (new ReflectionMethod($this, $method))->getDeclaringClass()->getName(),
+            $method,
+        ));
+    }
+
     private function overrides(string $method): bool
     {
         return (new ReflectionMethod($this, $method))->getDeclaringClass()->getName() !== self::class;

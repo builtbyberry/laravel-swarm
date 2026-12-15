@@ -7,6 +7,7 @@ namespace BuiltByBerry\LaravelSwarm\Persistence;
 use BuiltByBerry\LaravelSwarm\Contracts\AcceptsDurableSignals;
 use BuiltByBerry\LaravelSwarm\Contracts\ChecksCitationStorage;
 use BuiltByBerry\LaravelSwarm\Contracts\ChecksNativeStepResultStorage;
+use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\ReleasesWaitingRunForFailure;
 use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableCitationEvidence;
@@ -29,6 +30,7 @@ use BuiltByBerry\LaravelSwarm\Support\DurableContextWrite;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use DateTimeInterface;
+use Illuminate\Container\Container;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\Connection;
@@ -4455,15 +4457,23 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
     }
 
     /**
-     * The run's context metadata, with a locking read: decoded as
-     * DatabaseContextStore::findMetadataForUpdate() decodes it (plain JSON), and as the
-     * database returned it, the text writeStepContext() lands under. A change to how context
-     * metadata is stored changes both.
+     * The run's context metadata, with a locking read, and the text the database returned,
+     * which writeStepContext() lands under. Read through the bound context store's
+     * findMetadataForWrite() when it is a DatabaseContextStore on this connection, so a
+     * subclass's findMetadataForUpdate() applies here as it does to the other durable
+     * writers (#733); otherwise decoded as DatabaseContextStore::findMetadataForUpdate()
+     * decodes it (plain JSON).
      *
      * @return array{metadata: array<string, mixed>, metadata_text: string}|null null when the run has no context row
      */
     protected function lockedContextMetadata(string $runId): ?array
     {
+        $store = $this->boundDatabaseContextStore();
+
+        if ($store !== null) {
+            return $store->findMetadataForWrite($runId);
+        }
+
         $current = $this->contextTable()->where('run_id', $runId)->lockForUpdate()->first(['metadata']);
 
         if ($current === null) {
@@ -4473,6 +4483,23 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         $metadata = $this->decodeJson($current->metadata, []);
 
         return ['metadata' => is_array($metadata) ? $metadata : [], 'metadata_text' => (string) $current->metadata];
+    }
+
+    /**
+     * The bound context store, when it is a DatabaseContextStore writing through this
+     * store's connection; resolved on each call, as the binding may change after this
+     * store was built.
+     */
+    private function boundDatabaseContextStore(): ?DatabaseContextStore
+    {
+        $container = Container::getInstance();
+
+        return $container->bound(ContextStore::class) ? $this->databaseContextStoreOnThisConnection($container->make(ContextStore::class)) : null;
+    }
+
+    private function databaseContextStoreOnThisConnection(ContextStore $store): ?DatabaseContextStore
+    {
+        return $store instanceof DatabaseContextStore && $store->connection() === $this->connection ? $store : null;
     }
 
     /**

@@ -6,13 +6,17 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
+use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseContextStore;
+use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence\LegacyKeyContextStore;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeParallelSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -78,4 +82,34 @@ test('a step checkpoint merges what a subclass\'s findMetadataForUpdate() return
     expect(app(DurableSwarmManager::class)->find($runId)['next_step_index'])->toBe(1)
         ->and(app(ContextStore::class)->overrideReads['findMetadataForUpdate'] ?? 0)->toBeGreaterThan(0)
         ->and(readOverrideStoredSignals($runId)['z']['payload'] ?? null)->toBe(['approved_by' => 'legacy-733']);
+});
+
+test('a fan-out reads the context\'s metadata through a subclass\'s findMetadataForUpdate() (#733)', function (): void {
+    $runId = FakeParallelSwarm::make()->dispatchDurable('read-override-fan-out-733')->runId;
+    readOverrideSeedLegacySignal($runId);
+
+    (new AdvanceDurableSwarm($runId, 0))->handle(app(DurableSwarmManager::class));
+
+    expect(app(ContextStore::class)->runStoreReads)->toContain('waitForBranches')
+        ->and(readOverrideStoredSignals($runId)['z']['payload'] ?? null)->toBe(['approved_by' => 'legacy-733']);
+});
+
+test('a subclass\'s locking read that returns null for an existing row is named in the error (#733)', function (): void {
+    foreach ([ContextStore::class, DurableRunStore::class, SwarmRunner::class, DurableSwarmManager::class] as $abstract) {
+        app()->forgetInstance($abstract);
+    }
+
+    app()->instance(ContextStore::class, new class(DB::connection(), config(), app(SwarmPersistenceCipher::class)) extends DatabaseContextStore
+    {
+        public function findForUpdate(string $runId): ?array
+        {
+            return null;
+        }
+    });
+
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('read-override-null-733')->runId;
+
+    // Opening the wait is the run's first locking read of its context.
+    expect(static fn () => app(DurableSwarmManager::class)->wait($runId, 'approval'))
+        ->toThrow(SwarmException::class, '::findForUpdate() returned null for it');
 });

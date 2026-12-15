@@ -82,9 +82,9 @@ class DurableRunContext
 
     /**
      * The context a caller writes back or publishes from: read with a locking read
-     * (DatabaseContextStore::findForUpdate()), so it is the latest committed row and not
-     * an application transaction's older MySQL snapshot. Call it inside the caller's
-     * transaction, once the run row is locked.
+     * (DatabaseContextStore::findForWrite(), through a subclass's findForUpdate()), so it
+     * is the latest committed row and not an application transaction's older MySQL
+     * snapshot. Call it inside the caller's transaction, once the run row is locked.
      *
      * Durable dispatch requires a DatabaseContextStore
      * (DispatchValidator::ensureDatabaseDurableInfrastructure()), so every durable run
@@ -96,7 +96,7 @@ class DurableRunContext
     public function loadContextForUpdate(string $runId): RunContext
     {
         return $this->contextFromPayload($runId, $this->contextStore instanceof DatabaseContextStore
-            ? $this->contextStore->findForUpdate($runId)
+            ? $this->contextStore->findForWrite($runId)['payload'] ?? null
             : $this->contextStore->find($runId));
     }
 

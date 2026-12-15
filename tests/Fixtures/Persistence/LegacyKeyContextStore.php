@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace BuiltByBerry\LaravelSwarm\Tests\Fixtures\Persistence;
 
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseContextStore;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 
 /**
  * A subclass written to the v0.29.0 upgrade notes: it maps an older metadata key
@@ -15,6 +16,9 @@ final class LegacyKeyContextStore extends DatabaseContextStore
 {
     /** @var array<string, int> */
     public array $overrideReads = [];
+
+    /** @var list<string> the DatabaseDurableRunStore methods findMetadataForUpdate() was read from */
+    public array $runStoreReads = [];
 
     public function findForUpdate(string $runId): ?array
     {
@@ -31,6 +35,12 @@ final class LegacyKeyContextStore extends DatabaseContextStore
     public function findMetadataForUpdate(string $runId): ?array
     {
         $this->overrideReads['findMetadataForUpdate'] = ($this->overrideReads['findMetadataForUpdate'] ?? 0) + 1;
+
+        foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
+            if (($frame['class'] ?? null) === DatabaseDurableRunStore::class) {
+                $this->runStoreReads[] = $frame['function'];
+            }
+        }
         $metadata = parent::findMetadataForUpdate($runId);
 
         return $metadata !== null ? self::mapLegacy($metadata) : null;
