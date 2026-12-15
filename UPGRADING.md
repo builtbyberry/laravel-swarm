@@ -259,28 +259,36 @@ JOIN swarm_run_steps s ON s.run_id = r.run_id AND s.step_index = r.next_step_ind
 WHERE r.topology = 'sequential' AND r.finished_at IS NULL;
 ```
 
-### A second wait close inside another one is refused (#667)
+### A context write nested inside another one is kept (#667, #733)
 
-A wait closer (a signal, a wait timeout or a child's outcome) reads the run's stored
-context, adds its outcome and writes the whole context back. If your code closes another
-wait of the **same run** while that happens, in the same database transaction, for example
-from a `DB::listen` callback or a database hook, that close is now refused: its wait stays
-open and nothing of it is kept. Earlier versions accepted it and then lost its outcome when
-the first close wrote the context back, with no error.
+Every writer of a durable run's stored context (a signal, a wait timeout, a child's
+outcome, a child's dispatch record, a step's usage, a step checkpoint, a fan-out and the
+run's completion) reads the context with a locking read, changes it and writes it back.
+Earlier versions lost a write of the **same run** that your code made in between, in the
+same database transaction, for example from a `DB::listen` callback, a `beforeExecuting`
+hook or a model hook: the outer write put the older context back with no error. Now the
+outer write lands only while the row's metadata is still what it read. If it is not, it
+reads the row again, applies only its own change to it and writes that, so both writes are
+kept. A signal, wait timeout or child outcome sent this way is accepted like any other.
+There is no migration and no setting.
 
-A refused `signal()` throws `SwarmException` with
-`Exceptions\DurableWaitSetChangedException` as `previous`. Catch it and send the signal
-again once the first close is done, for example from `DB::afterCommit()`, with the same
-idempotency key. On a custom store without atomic acceptance the refused signal stays
-recorded, so use a new key, as the message says. **If you do not catch the refusal, the
-first close fails with it**: a first `signal()` throws, and a first wait timeout or child
-outcome is retried by the next `swarm:recover` sweep. See
-[Signals sent while another wait of the run is closing](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing)
-for an example.
+**Capture.** A wait closer, a child's dispatch record and a step's usage now write only the
+context's metadata. If `swarm.capture.active_context` is turned off while a run is open,
+they no longer replace the context data stored before with the redacted form; the run's
+next step checkpoint (or its completion) does.
 
-A wait timeout or child outcome refused this way stays open and the next `swarm:recover`
-sweep delivers it. A close of a different run, and a signal that closes no wait, are not
-affected. There is no migration and no setting.
+**Custom context stores.** On a row that exists, the durable writers above no longer write
+through `DatabaseContextStore::put()`: a closer, a dispatch record and a step's usage use
+`putMetadataIfUnchanged()`, and a step checkpoint and the completion use
+`putIfMetadataUnchanged()`, which write the same columns `put()` writes. A subclass that
+overrides `put()` to change how a row is written should override those two the same way.
+`put()` is still used to write a row that does not exist yet.
+
+**Custom durable run stores.** A subclass of `DatabaseDurableRunStore` that replaces
+`waitForBranches()` or `checkpointHierarchicalStep()` should keep their context write:
+merge what wait closers wrote from a locking read of the row into the context, then write
+only while the row's metadata is still what that read returned, reading it again and
+merging again otherwise.
 
 ### A wait closed inside another close no longer leaves the run waiting (#729)
 
@@ -292,10 +300,6 @@ wait, its `open_wait_count` read 0 (or `NULL`), and nothing moved it again. That
 releases the run, and the next step runs once. Its job may be queued twice, once by each
 close; the second finds the step already taken and does nothing. Nothing changes for a run
 with another wait still open, or for closes that are not nested this way.
-
-This is not the close #667 refuses. A close nested while the outer close publishes its
-outcome to the run context is still refused, as described above. One nested earlier, while
-the outer close closes its wait and describes the run from its open waits, is accepted.
 
 **Custom stores.** A subclass of the bundled store that replaces `syncRunWaitSummary()`, or a
 custom store with its own write of the run's wait summary after a close, should make that

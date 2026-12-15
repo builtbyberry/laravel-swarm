@@ -7,6 +7,7 @@ namespace BuiltByBerry\LaravelSwarm\Persistence;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\Concerns\InteractsWithJsonColumns;
+use BuiltByBerry\LaravelSwarm\Persistence\Concerns\WritesContextIfMetadataUnchanged;
 use BuiltByBerry\LaravelSwarm\Support\DatabaseTtl;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
@@ -20,12 +21,21 @@ use Illuminate\Database\Query\Builder;
 class DatabaseContextStore implements ContextStore
 {
     use InteractsWithJsonColumns;
+    use WritesContextIfMetadataUnchanged;
 
     public function __construct(
         protected Connection $connection,
         protected ConfigRepository $config,
         protected SwarmPersistenceCipher $cipher,
     ) {}
+
+    /**
+     * The connection the store writes through, for Support\DurableContextWrite.
+     */
+    public function connection(): Connection
+    {
+        return $this->connection;
+    }
 
     public function put(RunContext $context, int $ttlSeconds): void
     {
@@ -94,10 +104,25 @@ class DatabaseContextStore implements ContextStore
      */
     public function findForUpdate(string $runId): ?array
     {
-        /** @var object|null $record */
-        $record = $this->table()->where('run_id', $runId)->lockForUpdate()->first();
+        $record = $this->lockedRow($runId);
 
         return $record !== null ? $this->hydrateContextRow($record, $runId) : null;
+    }
+
+    /**
+     * findForUpdate(), with the row's metadata exactly as the database returned it: the
+     * text a durable write made from this read lands under (putMetadataIfUnchanged(),
+     * putIfMetadataUnchanged(), #733). Same locking read, same decoding.
+     *
+     * @return array{payload: array<string, mixed>, metadata_text: string}|null
+     */
+    public function findForWrite(string $runId): ?array
+    {
+        $record = $this->lockedRow($runId);
+
+        return $record !== null
+            ? ['payload' => $this->hydrateContextRow($record, $runId), 'metadata_text' => (string) $record->metadata]
+            : null;
     }
 
     /**
@@ -112,8 +137,18 @@ class DatabaseContextStore implements ContextStore
      */
     public function findMetadataForUpdate(string $runId): ?array
     {
-        /** @var object|null $record */
-        $record = $this->table()->where('run_id', $runId)->lockForUpdate()->first(['metadata']);
+        return $this->findMetadataForWrite($runId)['metadata'] ?? null;
+    }
+
+    /**
+     * findMetadataForUpdate(), with the metadata exactly as the database returned it (see
+     * findForWrite()).
+     *
+     * @return array{metadata: array<string, mixed>, metadata_text: string}|null null when the run has no context row
+     */
+    public function findMetadataForWrite(string $runId): ?array
+    {
+        $record = $this->lockedRow($runId, ['metadata']);
 
         if ($record === null) {
             return null;
@@ -121,7 +156,70 @@ class DatabaseContextStore implements ContextStore
 
         $metadata = $this->decodeJson($record->metadata, []);
 
-        return is_array($metadata) ? $metadata : [];
+        return ['metadata' => is_array($metadata) ? $metadata : [], 'metadata_text' => (string) $record->metadata];
+    }
+
+    /**
+     * Write only the row's metadata (and its updated_at and expires_at), while the metadata
+     * is still $expectedMetadata, the text a locking read returned (#733). A wait closer,
+     * a child's dispatch record and a step's usage change nothing else of the row. Returns
+     * the rows the database reports changed: 0 when the row was written since it was read,
+     * and on MySQL and MariaDB also when every value equals the stored one (see
+     * Support\DurableContextWrite).
+     *
+     * @param  array<string, mixed>  $metadata
+     */
+    public function putMetadataIfUnchanged(string $runId, array $metadata, int $ttlSeconds, string $expectedMetadata): int
+    {
+        return $this->whereContextMetadataIs($this->table()->where('run_id', $runId), $expectedMetadata)->update([
+            'metadata' => $this->encodeJson($metadata),
+            'updated_at' => now(),
+            'expires_at' => DatabaseTtl::expiresAt($ttlSeconds),
+        ]);
+    }
+
+    /**
+     * put(), as an update of the existing row that lands only while its metadata is still
+     * $expectedMetadata, the text a locking read returned (#733). A durable step writes its
+     * context this way: the columns and their encoding are put()'s. Returns the rows the
+     * database reports changed, as putMetadataIfUnchanged() does. A subclass that changes how
+     * put() writes a row changes this the same way.
+     */
+    public function putIfMetadataUnchanged(RunContext $context, int $ttlSeconds, string $expectedMetadata): int
+    {
+        $contextPayload = $context->toArray();
+        $values = [
+            'input' => $this->cipher->seal($contextPayload['input']),
+            'data' => $this->encodeJson($contextPayload['data']),
+            'metadata' => $this->encodeJson($contextPayload['metadata']),
+            'artifacts' => $this->encodeJson($contextPayload['artifacts']),
+            'updated_at' => now(),
+            'expires_at' => DatabaseTtl::expiresAt($ttlSeconds),
+        ];
+
+        if (isset($contextPayload['native_input_ref'])) {
+            if (! $this->hasNativeInputReferenceColumn()) {
+                throw new SwarmException('Native input persistence requires the [native_input_ref] context column. Run migrations before enabling native inputs.');
+            }
+
+            $values['native_input_ref'] = $contextPayload['native_input_ref'];
+        }
+
+        return $this->whereContextMetadataIs($this->table()->where('run_id', $contextPayload['run_id']), $expectedMetadata)->update($values);
+    }
+
+    /**
+     * The locking read behind findForUpdate(), findMetadataForUpdate() and their ForWrite
+     * twins: it holds the row until the caller's transaction ends.
+     *
+     * @param  list<string>  $columns
+     */
+    protected function lockedRow(string $runId, array $columns = ['*']): ?object
+    {
+        /** @var object|null $record */
+        $record = $this->table()->where('run_id', $runId)->lockForUpdate()->first($columns);
+
+        return $record;
     }
 
     /**

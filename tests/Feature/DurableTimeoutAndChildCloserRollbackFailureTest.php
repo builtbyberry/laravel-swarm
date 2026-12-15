@@ -72,13 +72,26 @@ function closerRollbackFailureBind(string $runId): RecordingLogger
 
         public function put(RunContext $context, int $ttlSeconds): void
         {
-            if ($context->runId === $this->failFor && $this->connection->transactionLevel() > 1) {
+            $this->failIfClosing($context->runId);
+
+            parent::put($context, $ttlSeconds);
+        }
+
+        public function putMetadataIfUnchanged(string $runId, array $metadata, int $ttlSeconds, string $expectedMetadata): int
+        {
+            // A wait closer writes the context's metadata alone (#733).
+            $this->failIfClosing($runId);
+
+            return parent::putMetadataIfUnchanged($runId, $metadata, $ttlSeconds, $expectedMetadata);
+        }
+
+        private function failIfClosing(string $runId): void
+        {
+            if ($runId === $this->failFor && $this->connection->transactionLevel() > 1) {
                 $this->connection->getPdo()->rollBack();
 
                 throw new PDOException(CLOSER_ROLLBACK_FAILURE_DEADLOCK);
             }
-
-            parent::put($context, $ttlSeconds);
         }
     });
 

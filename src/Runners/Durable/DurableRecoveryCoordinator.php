@@ -596,20 +596,16 @@ class DurableRecoveryCoordinator
                     return null;
                 }
 
-                $updated = $this->runs->requireRun($wait['run_id']);
-                // Read and written back under the guard: another closer of this run nested
-                // in that window, in this transaction, is refused rather than written over
-                // (#667). Keyed by the run row's run_id: a wait row keeps the spelling its
-                // creator passed, which a case-insensitive database can match to the run.
-                $context = DurableWaitPublishGuard::around((string) $updated['run_id'], function () use ($wait, $waitName): RunContext {
-                    $context = $this->runs->loadContextForUpdate($wait['run_id']);
+                // Only the context's metadata is written, over the row as it is when the write
+                // lands: another close of the run nested in this transaction is kept (#733).
+                $context = $this->runs->writeContextMetadata($wait['run_id'], $this->contextStore, static function (RunContext $context) use ($waitName): void {
                     $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
                     $outcomes[$waitName] = ['status' => 'timed_out', 'payload' => null, 'timed_out' => true];
                     $context->mergeMetadata(['durable_wait_outcomes' => $outcomes]);
-                    $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
-
-                    return $context;
-                });
+                }, fn (RunContext $context) => $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds()));
+                // The run as it is after the publish: a close nested in it may have released
+                // the run, and the history and the caller follow that.
+                $updated = $this->runs->requireRun($wait['run_id']);
                 $this->historyStore->syncDurableState($wait['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($updated));
 
                 return $updated;

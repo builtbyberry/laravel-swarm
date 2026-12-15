@@ -48,6 +48,11 @@ interface DurableRunStore
      * Callers read the merged keys back from `$payload->context` for the history and the
      * boundary decision that follow (#652). An implementation that writes the older
      * context instead erases them.
+     *
+     * A close of the run can also run inside this call, in the same transaction, between
+     * that read and the write (a query listener or a hook). The write must keep it: the
+     * database store writes only while the row's metadata is still what it read, and
+     * otherwise reads the row again and merges that in too (#733).
      */
     public function waitForBranches(string $runId, BranchWaitPayload $payload): void;
 
@@ -71,6 +76,11 @@ interface DurableRunStore
     public function storeHierarchicalNodeOutput(string $runId, string $nodeId, string $output, int $ttlSeconds): void;
 
     /**
+     * Before it writes `$context`, it merges what wait closers wrote to the context row
+     * into it, in place, as waitForBranches() does, and keeps a close of the run that runs
+     * inside this call in the same transaction (#733). The caller reads the merged keys
+     * back from `$context`.
+     *
      * @param  array<string, mixed>  $routeCursor
      * @param  array<string, mixed>|null  $routePlan
      * @param  array{node_id: string, output: string}|null  $nodeOutput

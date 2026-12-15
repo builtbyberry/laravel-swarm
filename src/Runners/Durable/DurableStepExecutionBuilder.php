@@ -108,8 +108,9 @@ class DurableStepExecutionBuilder
      * fences a lost lease, holds the run row before the context row, the wait closers'
      * order, and takes SQLite's write lock before the read), then a locking read of the
      * context row, so what a closer committed while the step ran stays in it (#652), then
-     * the write. Sequential steps only: a hierarchical step saves its context at its
-     * checkpoint.
+     * a write of the metadata alone, made only if the row's metadata is still what was
+     * read: a close of the run nested in this transaction is kept (#733). Sequential steps
+     * only: a hierarchical step saves its context at its checkpoint.
      */
     protected function persistStepContext(string $runId, string $token, RunContext $context): null
     {
@@ -122,13 +123,18 @@ class DurableStepExecutionBuilder
                 $this->durableRuns->assertOwned($runId, $token);
             }
 
-            $stored = $this->runs->loadContextForUpdate($runId);
+            $metadata = $context->metadata;
 
-            if (array_key_exists('usage', $context->metadata)) {
-                $stored->mergeMetadata(['usage' => $context->metadata['usage']]);
-            }
-
-            $this->contextStore->put($this->capture->activeContext($stored), $this->runs->ttlSeconds());
+            $this->runs->writeContextMetadata(
+                $runId,
+                $this->contextStore,
+                static function (RunContext $stored) use ($metadata): void {
+                    if (array_key_exists('usage', $metadata)) {
+                        $stored->mergeMetadata(['usage' => $metadata['usage']]);
+                    }
+                },
+                fn (RunContext $stored) => $this->contextStore->put($this->capture->activeContext($stored), $this->runs->ttlSeconds()),
+            );
         });
 
         return null;

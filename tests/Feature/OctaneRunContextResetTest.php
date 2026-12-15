@@ -26,8 +26,6 @@ namespace Laravel\Octane\Events {
 
 namespace {
 
-    use BuiltByBerry\LaravelSwarm\Exceptions\NestedWaitPublishRefusedException;
-    use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableWaitPublishGuard;
     use BuiltByBerry\LaravelSwarm\Support\ActiveRunContext;
     use BuiltByBerry\LaravelSwarm\Support\RunContext;
     use Illuminate\Contracts\Events\Dispatcher;
@@ -35,7 +33,6 @@ namespace {
 
     afterEach(function () {
         ActiveRunContext::flush();
-        DurableWaitPublishGuard::flush();
     });
 
     test('a simulated Octane worker reset flushes stale ActiveRunContext frames', function () {
@@ -50,20 +47,6 @@ namespace {
         $this->app->make(Dispatcher::class)->dispatch(new RequestTerminated);
 
         expect(ActiveRunContext::current())->toBeNull();
-    });
-
-    test('a simulated Octane worker reset drops a stranded wait publish hold (#667)', function () {
-        // Strand a hold, as a hard timeout inside a wait closer's publish would: the
-        // finally that releases it never runs.
-        $strand = new ReflectionProperty(DurableWaitPublishGuard::class, 'publishing');
-        $strand->setValue(null, ['stale-run' => true]);
-
-        expect(fn () => DurableWaitPublishGuard::around('stale-run', fn () => null))
-            ->toThrow(NestedWaitPublishRefusedException::class);
-
-        $this->app->make(Dispatcher::class)->dispatch(new RequestTerminated);
-
-        expect(DurableWaitPublishGuard::around('stale-run', fn () => 'published'))->toBe('published');
     });
 
     test('the worker-reset listener is registered for the OperationTerminated contract', function () {

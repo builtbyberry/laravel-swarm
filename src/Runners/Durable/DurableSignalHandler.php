@@ -11,7 +11,6 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Events\SwarmSignalled;
 use BuiltByBerry\LaravelSwarm\Events\SwarmWaiting;
 use BuiltByBerry\LaravelSwarm\Exceptions\DurableWaitSetChangedException;
-use BuiltByBerry\LaravelSwarm\Exceptions\NestedWaitPublishRefusedException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableSignalResult;
@@ -210,11 +209,7 @@ class DurableSignalHandler
      */
     protected function waitSetChanged(string $runId, string $name, string $retry, DurableWaitSetChangedException $changed): SwarmException
     {
-        $reason = $changed instanceof NestedWaitPublishRefusedException
-            ? 'another wait outcome of the run was being published in this database transaction, and accepting this signal there would have lost one of the two'
-            : 'a wait was opened on the run after this database transaction first read it';
-
-        return new SwarmException("Durable signal [{$name}] for run [{$runId}] could not be accepted: {$reason}. {$retry}", previous: $changed);
+        return new SwarmException("Durable signal [{$name}] for run [{$runId}] could not be accepted: a wait was opened on the run after this database transaction first read it. {$retry}", previous: $changed);
     }
 
     /**
@@ -236,9 +231,9 @@ class DurableSignalHandler
      * Publish an accepted signal to the context and history and move the run on. Runs
      * inside the acceptance transaction.
      *
-     * The context is read and written back under DurableWaitPublishGuard, keyed by the
-     * run row's own id ($run['run_id']): another closer of the run nested in that window,
-     * in this transaction, is refused rather than written over (#667).
+     * Only the context's metadata is written, over the row as it is when the write lands:
+     * another close of the run nested in this transaction (a query listener or a hook) is
+     * kept, and both outcomes are published (#733).
      *
      * The payload and outcome are published under each name in publishedNames() (#665).
      *
@@ -248,8 +243,7 @@ class DurableSignalHandler
     {
         $names = $this->publishedNames($runId, $name, $signalId);
 
-        $context = DurableWaitPublishGuard::around((string) $run['run_id'], function () use ($runId, $names, $signalId, $capturedPayload): RunContext {
-            $context = $this->runs->loadContextForUpdate($runId);
+        $context = $this->runs->writeContextMetadata($runId, $this->contextStore, static function (RunContext $context) use ($names, $signalId, $capturedPayload): void {
             $signals = is_array($context->metadata['durable_signals'] ?? null) ? $context->metadata['durable_signals'] : [];
             $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
 
@@ -262,10 +256,7 @@ class DurableSignalHandler
                 'durable_signals' => $signals,
                 'durable_wait_outcomes' => $outcomes,
             ]);
-            $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
-
-            return $context;
-        });
+        }, fn (RunContext $context) => $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds()));
 
         // History follows the run: it stays waiting while another wait is open or the
         // run is still at its branch boundary — which is what a queued-hierarchical
