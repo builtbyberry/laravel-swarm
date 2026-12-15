@@ -47,8 +47,9 @@ beforeEach(function (): void {
 });
 
 /**
- * Server variables for a signed request. The signature is always the correct HMAC of
- * `$timestamp.'.'.$body` under `$secret`, so a refusal can only come from the check under test.
+ * Server variables for a signed request. The signature is the correct HMAC of
+ * `$timestamp.'.'.$body` under `$secret` (or of `$signedTimestamp` when given, for a request
+ * sent without the timestamp header), so a refusal can only come from the check under test.
  *
  * @param  array<string, string>  $extra
  * @return array<string, string>
