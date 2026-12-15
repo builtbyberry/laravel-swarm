@@ -8,7 +8,6 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
-use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
@@ -19,7 +18,6 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use Closure;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Queue;
 use stdClass;
 
 /**
@@ -36,17 +34,20 @@ use stdClass;
  */
 final class NestedCloseScenarios
 {
-    /** The store's read of the run's newest open wait (latestOpenWait()). */
+    /**
+     * The store's read of the run's newest open wait (latestOpenWait()). Change it with
+     * that query: a probe that no longer matches fails as 'nested close ran'.
+     */
     public const LATEST_OPEN_WAIT = '/^select \* from [`"]?swarm_durable_waits[`"]? where [`"]?run_id[`"]? = \? and [`"]?status[`"]? = \? order by [`"]?id[`"]? desc limit 1$/i';
 
-    /** The store's read of the run's next timed open wait. */
+    /**
+     * The store's read of the run's next timed open wait, inline in syncRunWaitSummary().
+     * Change it with that query: a probe that no longer matches fails as 'nested close ran'.
+     */
     public const NEXT_TIMED_WAIT = '/^select \* from [`"]?swarm_durable_waits[`"]? where [`"]?run_id[`"]? = \? and [`"]?status[`"]? = \? and [`"]?timeout_at[`"]? is not null order by [`"]?timeout_at[`"]? asc limit 1$/i';
 
     /** @var array<class-string, int> */
     private static array $calls = [];
-
-    /** @var array<string, int> */
-    private static array $deliveredPushes = [];
 
     public static function setUp(bool $eager = false): void
     {
@@ -57,7 +58,6 @@ final class NestedCloseScenarios
         }
 
         self::$calls = [];
-        self::$deliveredPushes = [];
 
         foreach ([FakeResearcher::class, FakeWriter::class, FakeEditor::class] as $agent) {
             $agent::fake(static function () use ($agent): string {
@@ -101,10 +101,10 @@ final class NestedCloseScenarios
             $manager->wait($runId, 'a', timeoutSeconds: $outer === 'timeout' ? 3600 : null);
         }
 
-        $manager->wait($runId, 'b');
+        $manager->wait($runId, 'b', 'Waiting on b (#729)');
 
         if ($thirdWait) {
-            $manager->wait($runId, 'c');
+            $manager->wait($runId, 'c', 'Waiting on c (#729)');
         }
 
         if ($outer === 'timeout') {
@@ -118,6 +118,13 @@ final class NestedCloseScenarios
         }
 
         expect(self::runRow($runId)['status'])->toBe('waiting', 'run before the close');
+
+        // The dispatch's own job for the first step finds the run waiting and does nothing;
+        // delivering it now leaves only the jobs the closes queue to be counted.
+        $drained = 0;
+        InStepWaitRetryScenarios::deliver($runId, 0, $drained);
+
+        expect(self::$calls)->toBe([], 'no agent runs while the run waits');
 
         return ['runId' => $runId, 'waitA' => $waitA, 'childRunId' => $childRunId];
     }
@@ -141,16 +148,17 @@ final class NestedCloseScenarios
             expect((int) self::runRow($runId)['open_wait_count'])->toBe(0, 'open_wait_count');
         }
 
-        self::expectMovesOnOnce($runId);
+        // Each close queued the step: the step lease runs it once.
+        self::expectMovesOnOnce($runId, closerJobs: 2);
     }
 
     /**
      * A third wait `c` stays open: the run keeps waiting on it, as it does today, and
      * closing `c` moves it on once.
      */
-    public static function thirdWaitOpen(string $outer): void
+    public static function thirdWaitOpen(string $outer, bool $counted = true): void
     {
-        ['runId' => $runId, 'waitA' => $waitA, 'childRunId' => $childRunId] = self::run($outer, thirdWait: true);
+        ['runId' => $runId, 'waitA' => $waitA, 'childRunId' => $childRunId] = self::run($outer, thirdWait: true, counted: $counted);
         $probe = self::signalBNested($runId, $waitA);
 
         self::closeA($outer, $runId);
@@ -158,10 +166,10 @@ final class NestedCloseScenarios
         self::expectFiredAfterOuterClose($probe);
         expect($probe->nested->accepted)->toBeTrue('nested signal accepted');
         self::expectBothOutcomes($runId, $outer, $childRunId);
-        self::expectWaitingOnC($runId);
+        self::expectWaitingOnC($runId, $counted);
 
         self::signalC($runId);
-        self::expectMovesOnOnce($runId);
+        self::expectMovesOnOnce($runId, closerJobs: 1);
     }
 
     /**
@@ -179,7 +187,7 @@ final class NestedCloseScenarios
 
         self::expectFiredAfterOuterClose($probe);
         expect(self::runRow($runId)['open_wait_count'])->toBeNull('open_wait_count');
-        self::expectMovesOnOnce($runId);
+        self::expectMovesOnOnce($runId, closerJobs: 1);
     }
 
     /**
@@ -195,7 +203,7 @@ final class NestedCloseScenarios
 
         self::expectFiredAfterOuterClose($probe);
         expect($probe->nested->accepted)->toBeTrue('nested signal accepted');
-        self::expectMovesOnOnce($runId);
+        self::expectMovesOnOnce($runId, closerJobs: 2);
     }
 
     /**
@@ -282,10 +290,11 @@ final class NestedCloseScenarios
     }
 
     /**
-     * The run is pending with no open wait; every job made for its first step runs that
-     * step once between them, and the run then completes, each agent called once.
+     * The run is pending with no open wait; every job the closes made for its first step
+     * (at least $closerJobs of them) runs that step once between them, and the run then
+     * completes, each agent called once.
      */
-    public static function expectMovesOnOnce(string $runId): void
+    public static function expectMovesOnOnce(string $runId, int $closerJobs): void
     {
         $run = self::runRow($runId);
 
@@ -294,11 +303,11 @@ final class NestedCloseScenarios
             ->and($run['wait_reason'])->toBeNull('wait_reason')
             ->and($run['waiting_since'])->toBeNull('waiting_since');
 
-        // The dispatch's own entry, the nested closer's and the outer closer's: the step
-        // lease lets exactly one of them run the step.
-        self::deliverStep($runId, 0);
+        $delivered = 0;
+        InStepWaitRetryScenarios::deliver($runId, 0, $delivered);
 
-        expect(self::$calls[FakeResearcher::class] ?? 0)->toBe(1, 'first step agent calls');
+        expect($delivered)->toBeGreaterThanOrEqual($closerJobs, 'jobs the closes queued for the first step')
+            ->and(self::$calls[FakeResearcher::class] ?? 0)->toBe(1, 'first step agent calls');
 
         InStepWaitRetryScenarios::finish($runId, 1);
 
@@ -310,20 +319,22 @@ final class NestedCloseScenarios
      * Still waiting on `c`, exactly as when `b` is closed on its own: the count says one
      * open wait and the summary describes `c`.
      */
-    public static function expectWaitingOnC(string $runId): void
+    public static function expectWaitingOnC(string $runId, bool $counted = true): void
     {
         $run = self::runRow($runId);
         $c = (array) DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'c')->first();
 
         expect($run['status'])->toBe('waiting', 'run status')
-            ->and((int) $run['open_wait_count'])->toBe(1, 'open_wait_count')
+            ->and($run['open_wait_count'] === null ? null : (int) $run['open_wait_count'])->toBe($counted ? 1 : null, 'open_wait_count')
             ->and($c['status'])->toBe('waiting', 'c')
+            ->and($c['reason'])->toBe('Waiting on c (#729)', 'c reason')
             ->and($run['wait_reason'])->toBe($c['reason'], 'wait_reason')
             ->and((string) $run['waiting_since'])->toBe((string) $c['created_at'], 'waiting_since')
             ->and($run['wait_timeout_at'])->toBeNull('wait_timeout_at')
             ->and(self::$calls)->toBe([], 'no agent ran while waiting');
 
-        self::deliverStep($runId, 0);
+        $delivered = 0;
+        InStepWaitRetryScenarios::deliver($runId, 0, $delivered);
 
         expect(self::$calls)->toBe([], 'no agent runs while c is open');
     }
@@ -334,37 +345,10 @@ final class NestedCloseScenarios
     }
 
     /**
-     * Deliver every job made for this run's step: each outbox entry (removed as the relay
-     * removes what it pushes) and each direct push without one (recovery's).
-     */
-    public static function deliverStep(string $runId, int $step): void
-    {
-        $manager = app(DurableSwarmManager::class);
-        $entries = DB::table('swarm_durable_outbox')->where('run_id', $runId)->where('dispatch_type', 'step')->get(['id', 'payload']);
-
-        foreach ($entries as $entry) {
-            if ((int) (json_decode((string) $entry->payload, true)['step_index'] ?? -1) !== $step) {
-                continue;
-            }
-
-            DB::table('swarm_durable_outbox')->where('id', $entry->id)->delete();
-            (new AdvanceDurableSwarm($runId, $step))->handle($manager);
-        }
-
-        $pushes = Queue::pushed(AdvanceDurableSwarm::class, static fn (AdvanceDurableSwarm $job): bool => $job->runId === $runId && $job->stepIndex === $step && $job->outboxEntryId === null);
-
-        foreach ($pushes->slice(self::$deliveredPushes[$runId.':'.$step] ?? 0) as $job) {
-            $job->handle($manager);
-        }
-
-        self::$deliveredPushes[$runId.':'.$step] = $pushes->count();
-    }
-
-    /**
      * @return array<string, mixed>
      */
     public static function runRow(string $runId): array
     {
-        return (array) DB::table('swarm_durable_runs')->where('run_id', $runId)->first();
+        return InStepWaitRetryScenarios::run($runId);
     }
 }

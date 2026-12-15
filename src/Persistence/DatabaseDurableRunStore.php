@@ -3866,7 +3866,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
         // A paused run stays paused while its waits change (a child finishing releases one of
         // several waits): resume() is what returns it to waiting.
-        $summary = $this->table()
+        $runQuery = $this->table()
             ->where('run_id', $runId)
             ->whereNull('finished_at');
 
@@ -3878,13 +3878,16 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         // still count an open wait, an uncounted one must still have the status it was
         // locked with. When it does not, the nested close's decision stands and nothing is
         // written. Without such a close the row is as locked, and the write is as before.
-        if ($run !== null) {
-            ($run->open_wait_count ?? null) !== null
-                ? $summary->where('open_wait_count', '>', 0)
-                : $summary->where('status', $run->status);
+        // An uncounted run whose status the nested close left as it was (paused, or waiting
+        // at a branch boundary) is written as before: its status is unchanged, and only its
+        // summary columns may describe a wait that has just closed.
+        if ($run !== null && ($run->open_wait_count ?? null) !== null) {
+            $runQuery->where('open_wait_count', '>', 0);
+        } elseif ($run !== null) {
+            $runQuery->where('status', $run->status);
         }
 
-        $summary->update([
+        $runQuery->update([
             'status' => $this->connection->raw("CASE WHEN status = 'paused' THEN status ELSE 'waiting' END"),
             'wait_reason' => $latestOpenWait->reason ?? null,
             'waiting_since' => $latestOpenWait->created_at,

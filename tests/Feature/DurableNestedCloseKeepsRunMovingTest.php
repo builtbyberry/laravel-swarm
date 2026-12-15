@@ -25,9 +25,9 @@ test('a run that does not count its waits moves on too (#729)', function (string
     NestedCloseScenarios::lastOpenWait($outer, counted: false);
 })->with(NestedCloseScenarios::closers());
 
-test('with a third wait open the run keeps waiting on it, as before (#729)', function (string $outer): void {
-    NestedCloseScenarios::thirdWaitOpen($outer);
-})->with(NestedCloseScenarios::closers());
+test('with a third wait open the run keeps waiting on it, as before (#729)', function (string $outer, bool $counted): void {
+    NestedCloseScenarios::thirdWaitOpen($outer, $counted);
+})->with(NestedCloseScenarios::closers())->with(['counted' => true, 'not counted' => false]);
 
 test('a nested close that stops the run counting its waits moves the run on (#729)', function (): void {
     NestedCloseScenarios::nestedCloseStopsTheCount();

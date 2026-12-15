@@ -30,9 +30,9 @@ test('real engine: a run that does not count its waits moves on too (#729)', fun
     NestedCloseScenarios::lastOpenWait($outer, counted: false);
 })->with(NestedCloseScenarios::closers());
 
-test('real engine: with a third wait open the run keeps waiting on it, as before (#729)', function (string $outer): void {
-    NestedCloseScenarios::thirdWaitOpen($outer);
-})->with(NestedCloseScenarios::closers());
+test('real engine: with a third wait open the run keeps waiting on it, as before (#729)', function (string $outer, bool $counted): void {
+    NestedCloseScenarios::thirdWaitOpen($outer, $counted);
+})->with(NestedCloseScenarios::closers())->with(['counted' => true, 'not counted' => false]);
 
 test('real engine: a nested close that stops the run counting its waits moves the run on (#729)', function (): void {
     NestedCloseScenarios::nestedCloseStopsTheCount();
