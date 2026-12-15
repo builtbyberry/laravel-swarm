@@ -265,3 +265,20 @@ test('on SQLite a signal spelled differently from the open wait closes nothing a
         ->and($metadata['durable_wait_outcomes'] ?? [])->toBe([])
         ->and($metadata['durable_signals'] ?? [])->toBe([]);
 });
+
+test('a later signal leaves the outcome of a wait an earlier signal closed as it was (#665)', function (): void {
+    $manager = app(DurableSwarmManager::class);
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('signal-later-665')->runId;
+    $manager->wait($runId, 'first');
+    $manager->wait($runId, 'second');
+
+    expect($manager->signal($runId, 'first', ['v' => 1])->accepted)->toBeTrue()
+        ->and($manager->signal($runId, 'second', ['v' => 2])->accepted)->toBeTrue();
+
+    $metadata = (array) (app(ContextStore::class)->find($runId)['metadata'] ?? []);
+
+    expect($metadata['durable_signals']['first']['payload'] ?? null)->toBe(['v' => 1])
+        ->and($metadata['durable_wait_outcomes']['first']['payload'] ?? null)->toBe(['v' => 1])
+        ->and($metadata['durable_signals']['second']['payload'] ?? null)->toBe(['v' => 2])
+        ->and($metadata['durable_wait_outcomes']['second']['payload'] ?? null)->toBe(['v' => 2]);
+});
