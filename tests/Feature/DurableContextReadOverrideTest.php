@@ -113,3 +113,23 @@ test('a subclass\'s locking read that returns null for an existing row is named 
     expect(static fn () => app(DurableSwarmManager::class)->wait($runId, 'approval'))
         ->toThrow(SwarmException::class, '::findForUpdate() returned null for it');
 });
+
+test('a subclass\'s metadata locking read that returns null for an existing row is named in the error (#733)', function (): void {
+    foreach ([ContextStore::class, DurableRunStore::class, SwarmRunner::class, DurableSwarmManager::class] as $abstract) {
+        app()->forgetInstance($abstract);
+    }
+
+    app()->instance(ContextStore::class, new class(DB::connection(), config(), app(SwarmPersistenceCipher::class)) extends DatabaseContextStore
+    {
+        public function findMetadataForUpdate(string $runId): ?array
+        {
+            return null;
+        }
+    });
+
+    $runId = FakeParallelSwarm::make()->dispatchDurable('read-override-null-meta-733')->runId;
+
+    // The fan-out's context write is the first metadata read of the run.
+    expect(static fn () => (new AdvanceDurableSwarm($runId, 0))->handle(app(DurableSwarmManager::class)))
+        ->toThrow(SwarmException::class, '::findMetadataForUpdate() returned null for it');
+});

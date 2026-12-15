@@ -249,9 +249,6 @@ class DatabaseContextStore implements ContextStore
     }
 
     /**
-     * Whether a subclass declares its own $method, so the write paths read through it.
-     */
-    /**
      * A subclass's locking read returned nothing for a row that exists (#733): said here,
      * rather than reported by the durable write as a context row deleted mid-write.
      */
@@ -265,6 +262,9 @@ class DatabaseContextStore implements ContextStore
         ));
     }
 
+    /**
+     * Whether a subclass declares its own $method, so the write paths read through it.
+     */
     private function overrides(string $method): bool
     {
         return (new ReflectionMethod($this, $method))->getDeclaringClass()->getName() !== self::class;
