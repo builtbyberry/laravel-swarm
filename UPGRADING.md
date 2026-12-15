@@ -282,6 +282,48 @@ A wait timeout or child outcome refused this way stays open and the next `swarm:
 sweep delivers it. A close of a different run, and a signal that closes no wait, are not
 affected. There is no migration and no setting.
 
+### A wait closed inside another close no longer leaves the run waiting (#729)
+
+A wait closer (a signal, a wait timeout or a child's outcome) closes its wait and then
+describes the run from its open waits. Earlier versions could leave a run stuck when your
+code closed the run's **last** other open wait in the same database transaction right after
+that read, for example from a `DB::listen` callback: the run stayed `waiting` with no open
+wait, its `open_wait_count` read 0 (or `NULL`), and nothing moved it again. That close now
+releases the run, and the next step runs once. Its job may be queued twice, once by each
+close; the second finds the step already taken and does nothing. Nothing changes for a run
+with another wait still open, or for closes that are not nested this way.
+
+This is not the close #667 refuses. A close nested while the outer close publishes its
+outcome to the run context is still refused, as described above. One nested earlier, while
+the outer close closes its wait and describes the run from its open waits, is accepted.
+
+**Custom stores.** A subclass of the bundled store that replaces `syncRunWaitSummary()`, or a
+custom store with its own write of the run's wait summary after a close, should make that
+last write conditional on the run row as it is then: for a run that counts its waits, that
+`open_wait_count` is still above 0; for one that does not, that its status is still the one
+it was locked with. Otherwise a close nested before that write can leave the run waiting.
+
+**Runs already stuck this way.** The upgrade does not release them. This lists every
+unfinished run that is `waiting` with no open wait and no branch at its node, which is how
+such a run looks (adjust the table names to your configuration):
+
+```sql
+SELECT runs.run_id, runs.open_wait_count, runs.current_node_id, runs.updated_at
+FROM swarm_durable_runs AS runs
+WHERE runs.status = 'waiting'
+  AND runs.finished_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM swarm_durable_waits AS waits
+                  WHERE waits.run_id = runs.run_id AND waits.status = 'waiting')
+  AND NOT EXISTS (SELECT 1 FROM swarm_durable_branches AS branches
+                  WHERE branches.run_id = runs.run_id
+                    AND branches.parent_node_id = runs.current_node_id);
+```
+
+It has the same conditions as the query for the runs [an earlier version left stranded](#the-last-wait-close-always-continues-the-run-656),
+so it lists those too. Decide for each one whether to cancel it (`swarm:cancel`) or start
+it again from your application. The package has no supported command that releases such a
+run. There is no migration and no setting.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0
