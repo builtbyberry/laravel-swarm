@@ -369,17 +369,18 @@ on. After a MySQL deadlock that was wrong: MySQL had already rolled your whole t
 back, so every wait recovery closed after it was written outside any transaction, and your
 transaction's own writes were gone. Now, when a close fails and its savepoint cannot be
 rolled back, `recover()` stops and rethrows the failure (for a MySQL deadlock, Laravel's
-`DeadlockException`). Let it propagate: `DB::transaction(..., attempts: 3)` retries your
-transaction, and the retry closes the waits. If you begin and commit the transaction
-yourself, catch it, roll back, and retry or leave the waits to the next `swarm:recover`.
-Work done for an earlier wait in the failed attempt may happen again on the retry: its
-`SwarmWaitTimedOut` may be dispatched twice, and so may the run's next step job. A queued
-duplicate finds the step already taken and does nothing; on the `sync` queue the step runs
-inside your transaction, is rolled back with it, and runs again on the retry.
+`DeadlockException`). For a deadlock, let it propagate: `DB::transaction(..., attempts: 3)`
+retries your transaction, and the retry closes the waits. Any other failure propagates as
+raised, with no retry. If you begin and commit the transaction yourself, catch it, roll
+back, and retry or leave the waits to the next `swarm:recover`. On a retry, anything the
+failed attempt did that rolling back your transaction does not undo, such as events already
+dispatched and jobs already pushed or run, can happen again; a double dispatch is safe (see
+the [Operator Control Contract](docs/durable-execution.md#operator-control-contract)).
 
 **Logs.** In this case one warning is logged, starting "laravel-swarm: could not roll a failed
-durable wait timeout back to its savepoint" as before; its text now ends "recovery stops and rethrows the
-failure: do not commit that transaction.", and it carries the error the close failed with as
+durable wait timeout back to its savepoint" as before; its text now ends "recovery stops and
+rethrows the failure: do not commit that transaction.", and it carries the error the close
+failed with as
 `cause_exception` and `cause_message`. The "skipping a timed-out durable wait during
 recovery" warning, which earlier versions also logged here, is not. Adjust a log alert that
 matched either full message.
@@ -389,8 +390,9 @@ it rolls back is still logged and skipped, as before: a lock-wait timeout under 
 default `innodb_rollback_on_timeout=OFF`, or any deadlock on Postgres (where rolling back to
 the savepoint keeps your transaction usable). With `innodb_rollback_on_timeout=ON` a
 lock-wait timeout ends your whole transaction, so it is rethrown too, as is a failure whose
-savepoint your own code removed (for example by rolling back to an older savepoint). The join phases of the sweep, which run before the wait timeouts, do not stop
-this way yet (#739). There is no migration and no setting.
+savepoint your own code removed (for example by rolling back to an older savepoint). Outside a
+transaction nothing changes. The join phases of the sweep, which run before the wait
+timeouts, do not stop this way yet (#739). There is no migration and no setting.
 
 ## Upgrading to v0.29.0
 

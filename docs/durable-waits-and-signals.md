@@ -522,20 +522,18 @@ its own savepoint. If the close fails and that savepoint cannot be rolled back,
 `recover()` stops and rethrows the failure instead (#670). This happens after a
 MySQL deadlock: MySQL has already rolled your whole transaction back, the
 savepoint with it, and anything written after that would commit on its own. The
-exception is the one the close failed with (for a MySQL deadlock, Laravel's
-`DeadlockException`), so `DB::transaction(..., attempts: 3)` can retry your
-transaction. One warning is logged for it, starting "laravel-swarm: could not
-roll a failed durable wait timeout back to its savepoint", naming the run and
-the wait. It
+exception is the one the close failed with. For a MySQL deadlock that is
+Laravel's `DeadlockException`, so `DB::transaction(..., attempts: 3)` can retry
+your transaction; any other failure propagates as raised, with no retry. One
+warning is logged for it, starting "laravel-swarm: could not roll a failed
+durable wait timeout back to its savepoint", naming the run and the wait. It
 carries the savepoint's own error (`exception`, `message`) and the error the
 close failed with (`cause_exception`, `cause_message`). The "skipping a
 timed-out durable wait" warning is not logged in this case. Do not commit that
-transaction. If you retry, work done for an earlier wait in the failed attempt
-may happen again: its `SwarmWaitTimedOut` may be dispatched twice, and so may
-the run's next step job. A queued duplicate finds the step already taken and
-does nothing. On the `sync` queue, though, the step runs inside your
-transaction; its writes are rolled back with it, and the retry runs the step
-again.
+transaction. If you retry, anything the failed attempt did that rolling back
+your transaction does not undo, such as events already dispatched and jobs
+already pushed or run, can happen again; a double dispatch is safe (see the
+[Operator Control Contract](durable-execution.md#operator-control-contract)).
 
 The rule is whether the close's own savepoint can still be rolled back, not
 what failed. A failure after which that savepoint rolls back is still logged
