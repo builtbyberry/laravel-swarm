@@ -366,8 +366,8 @@ run. There is no migration and no setting.
 deleted the row as soon as the callback was registered, and the job usually ran only when
 the command completed successfully: at daemon exit, never after a failing one-shot run,
 and not at all if the process was killed. Stored connection names are now read as Laravel
-reads them, by the relay and by `swarm:health`: `''` and `'0'` mean `queue.default`,
-`'null'` is the null driver, and a connection the queue manager has already resolved is
+reads them, by the relay and by `swarm:health`: `''` and `'0'` mean no connection (Laravel's
+queue routes, then `queue.default`), `'null'` is the null driver, and a connection the queue manager has already resolved is
 used after its configuration is removed. With `swarm.durable.eager_dispatch` on, steps
 and branches on `deferred` (or a failover chain that can reach it before a terminal
 member) are no longer pushed eagerly; the relay delivers them, so its cadence governs

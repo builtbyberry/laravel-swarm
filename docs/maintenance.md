@@ -498,8 +498,9 @@ keeps the connection it was stored with, so changing
 `deferred` instead, change the connection each row actually uses to a
 worker-backed driver before restarting: for a row with a stored name, that
 name's `queue.connections.<name>` entry; for a row stored with no name (`NULL`,
-`''` or `'0'`), the route Laravel applies to the job, which is a matching
-`Queue::route()` entry or else `queue.default`. For queued resumes, check any
+`''` or `'0'`), the connection Laravel routes the job to: a `Queue::route()`
+entry for its class, else a `Queue::forward()` entry for its queue (the row's
+`queue_name`), else `queue.default`. For queued resumes, check any
 `swarm.queue.hierarchical_parallel.resume.connection` override first. Meanwhile drain the other
 lanes on their own with `swarm:relay --type=audit --type=callback`.
 

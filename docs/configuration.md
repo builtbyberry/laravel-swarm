@@ -452,7 +452,9 @@ worker still leases or that has already advanced. A step that outlives its
 execution lease can run again.
 
 The relay reads a stored queue connection name as Laravel does: `''` and `'0'`
-mean `queue.default`, `'null'` is the null driver, and a connection the queue
+mean no connection, so Laravel's queue routes (`Queue::route()`, then
+`Queue::forward()` for the job's queue) and then `queue.default` apply, `'null'`
+is the null driver, and a connection the queue
 manager has already resolved is used even after its configuration is removed.
 Only a name the relay can neither configure nor find already connected is
 reported, skipped and deleted. A dotted name is followed through
