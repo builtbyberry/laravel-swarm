@@ -8,27 +8,36 @@ use BuiltByBerry\LaravelSwarm\Responses\DrainResult;
 use LogicException;
 
 /**
- * Thrown by the durable outbox drain when it cannot safely identify or isolate a
- * deferred delivery on the installed Laravel. The drain stops: the affected row and
- * every later claimed row keep their reservations and can be reclaimed after the
- * reservation timeout, and earlier successful rows were cleaned up under their
- * reservation fence. $result carries what the drain did before it stopped.
+ * Thrown by DurableOutbox::drain() when it cannot safely identify or isolate a
+ * deferred delivery on the installed Laravel. The drain stops without running the
+ * job: the affected row and every later claimed row keep their reservations and can
+ * be reclaimed after the reservation timeout, and earlier successful rows were
+ * cleaned up under their reservation fence.
  *
- * @internal
+ * $result carries what the drain did before it stopped, $entryId the outbox entry it
+ * stopped at, and $connection the queue connection Laravel sent that entry's job to,
+ * read from the queue that accepted the push (null when the push does not show it).
+ * Construct it only in the outbox; the constructor is not part of the public surface.
  */
 final class DeferredIsolationUnsupportedException extends LogicException
 {
     public function __construct(
         public readonly DrainResult $result,
-        int|string $entryId,
+        public readonly int|string $entryId,
         string $reason,
         string $laravelVersion,
+        public readonly ?string $connection = null,
     ) {
+        $route = $connection === null
+            ? 'The queue connection Laravel sent this job to could not be read from the push; find it as described under "When the relay stops on a deferred row" in docs/maintenance.md, and point it at a worker-backed driver.'
+            : "Laravel sent this job to queue connection [{$connection}] (driver deferred); point [{$connection}] at a worker-backed driver.";
+
         parent::__construct(sprintf(
-            'swarm:relay cannot safely deliver deferred outbox entry [%s] on Laravel [%s]: %s. The relay stopped the batch; the entry and the rest of the batch keep their reservations and can be reclaimed after swarm.durable.relay.reservation_timeout_seconds. It stops again on the next deferred row until the cause is removed: run a laravel/framework version the relay supports (pin or upgrade it) or remove a custom DeferredCallbackCollection binding or subclass; to move rows already written off deferred, point the connection each row actually uses (its stored name, or for a row stored without one the connection Laravel routes the job to: a Queue::route() for its class, a Queue::forward() for its queue, or queue.default, after any queued-resume connection override) at a worker-backed driver, since changing swarm.durable.queue.connection routes only new runs. Meanwhile drain the other lanes with swarm:relay --type=audit --type=callback.',
+            'swarm:relay cannot safely deliver deferred outbox entry [%s] on Laravel [%s]: %s. The relay did not run the job and stopped the batch; the entry and the rest of the batch keep their reservations and can be reclaimed after swarm.durable.relay.reservation_timeout_seconds. %s Or remove the cause: run a laravel/framework version the relay supports, or remove a custom DeferredCallbackCollection binding or subclass. Until then the relay stops at every deferred row. Changing swarm.durable.queue.connection routes only new runs.',
             $entryId,
             $laravelVersion,
             $reason,
+            $route,
         ));
     }
 }

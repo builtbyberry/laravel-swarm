@@ -14,15 +14,18 @@ use BuiltByBerry\LaravelSwarm\Support\DeferredIsolationProbe;
 use BuiltByBerry\LaravelSwarm\Support\IsolatedDeferredCallback;
 use BuiltByBerry\LaravelSwarm\Support\QueueConnectionName;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
+use Closure;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Foundation\Application;
+use Illuminate\Queue\DeferredQueue;
 use Illuminate\Queue\QueueManager;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Defer\DeferredCallback;
 use Illuminate\Support\Defer\DeferredCallbackCollection;
+use ReflectionFunction;
 use RuntimeException;
 use Throwable;
 use UnexpectedValueException;
@@ -231,7 +234,7 @@ class DatabaseDurableOutbox implements DurableOutbox
                 };
 
                 if ($refusal !== null) {
-                    $this->stopForDeferredDelivery($entry, $refusal, $dispatchedIds, $now, new DrainResult($dispatched, $skipped, $failed, $claimed, $reclaimed, $reclaimedDirect));
+                    $this->stopForDeferredDelivery($entry, $result, $refusal, $dispatchedIds, $now, new DrainResult($dispatched, $skipped, $failed, $claimed, $reclaimed, $reclaimedDirect));
                 }
 
                 try {
@@ -249,7 +252,7 @@ class DatabaseDurableOutbox implements DurableOutbox
                 // the job ran, so the row is not acknowledged. A collection that runs a
                 // callback on insertion (testbench's withoutDefer()) has run it already.
                 if (! $ran && DeferredIsolationProbe::storesOnInsertion($collection)) {
-                    $this->stopForDeferredDelivery($entry, 'the deferred callback returned by the push is not in the DeferredCallbackCollection ['.$collection::class.']', $dispatchedIds, $now, new DrainResult($dispatched, $skipped, $failed, $claimed, $reclaimed, $reclaimedDirect));
+                    $this->stopForDeferredDelivery($entry, $result, 'the deferred callback returned by the push is not in the DeferredCallbackCollection ['.$collection::class.']', $dispatchedIds, $now, new DrainResult($dispatched, $skipped, $failed, $claimed, $reclaimed, $reclaimedDirect));
                 }
             }
 
@@ -276,14 +279,28 @@ class DatabaseDurableOutbox implements DurableOutbox
     }
 
     /**
-     * Stop the drain at a deferred delivery the relay cannot safely run: the earlier
-     * successes are cleaned up under their reservation fence, and this row and the
-     * later claimed rows keep their reservations for the stale reclaim.
+     * Stop the drain at a deferred delivery the relay cannot safely run: the job is
+     * not run, the earlier successes are cleaned up under their reservation fence,
+     * and this row and the later claimed rows keep their reservations for the stale
+     * reclaim.
+     *
+     * The handle the push returned is disarmed first: its callback is replaced with
+     * one that does nothing, so whichever collection holds it, a later flush cannot
+     * run the job while its row stays reserved: not Laravel's JobAttempted or
+     * CommandFinished listener (a callback delivery on a sync-driver connection not
+     * named sync fires the first while the relay drains its other lanes), and not the
+     * end of an outer request that called the command. The job runs once, from the
+     * reclaimed row.
      *
      * @param  list<mixed>  $dispatchedIds
      */
-    private function stopForDeferredDelivery(object $entry, string $reason, array $dispatchedIds, Carbon $now, DrainResult $result): never
+    private function stopForDeferredDelivery(object $entry, DeferredCallback $handle, string $reason, array $dispatchedIds, Carbon $now, DrainResult $result): never
     {
+        $connection = self::acceptingConnection($handle);
+
+        $handle->callback = static function (): void {};
+        $handle->always = false;
+
         $this->deleteDispatched($dispatchedIds, $now);
 
         throw new DeferredIsolationUnsupportedException(
@@ -291,7 +308,36 @@ class DatabaseDurableOutbox implements DurableOutbox
             $entry->id,
             $reason,
             class_exists(Application::class) ? Application::VERSION : 'unknown',
+            $connection,
         );
+    }
+
+    /**
+     * The name of the deferred queue connection that accepted the push, read from the
+     * queue instance itself: DeferredQueue::push() returns the defer() handle of a
+     * closure bound to that queue, so a failover chain names the member that took the
+     * job, not the failover connection. Null when the handle does not show it; never
+     * throws, so the stop is reported whatever the handle holds.
+     */
+    private static function acceptingConnection(DeferredCallback $handle): ?string
+    {
+        try {
+            if (! $handle->callback instanceof Closure) {
+                return null;
+            }
+
+            $queue = (new ReflectionFunction($handle->callback))->getClosureThis();
+
+            if (! $queue instanceof DeferredQueue) {
+                return null;
+            }
+
+            $name = $queue->getConnectionName();
+
+            return is_string($name) && $name !== '' ? $name : null;
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     /**

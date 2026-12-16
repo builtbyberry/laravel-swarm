@@ -365,16 +365,18 @@ run. There is no migration and no setting.
 `defer()` callbacks, and deletes the outbox row only after the job has run. Before, it
 deleted the row as soon as the callback was registered, and the job usually ran only when
 the command completed successfully: at daemon exit, never after a failing one-shot run,
-and not at all if the process was killed. Stored connection names are now read as Laravel
-reads them, by the relay and by `swarm:health`: `''` and `'0'` mean no connection (Laravel's
-queue routes, then `queue.default`), `'null'` is the null driver, and a connection the queue manager has already resolved is
-used after its configuration is removed. With `swarm.durable.eager_dispatch` on, steps
-and branches on `deferred` (or a failover chain that can reach it before a terminal
-member) are no longer pushed eagerly; the relay delivers them, so its cadence governs
-delivery there. The `background` driver is unchanged (#738).
+and not at all if the process was killed. The relay and `swarm:health` now read stored
+connection names as Laravel reads them: `''` and `'0'` store no name (Laravel routes such a
+job when the relay pushes it), `'null'` is the null driver, and a connection the queue
+manager has already resolved is used after its configuration is removed. The `background`
+driver is unchanged (#738).
 
-**If you use eager dispatch on `deferred`.** Your later steps and branches there now wait for
-the next relay run instead of running after the response. For sub-minute delivery, run
+**Eager dispatch no longer pushes steps and branches on `deferred`.** With
+`swarm.durable.eager_dispatch` on, steps and branches on a `deferred` connection (or a
+failover chain that can reach it before a terminal member) now wait for `swarm:relay`
+instead of being pushed when their transaction commits. This is part of the fix, not a
+setting: an eager push there ran the job only at the end of the pushing process, and not at all if that process failed or was killed.
+If you use eager dispatch on `deferred` and need sub-minute delivery, run
 `swarm:relay --daemon` under a supervisor (see
 [Daemon relay](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay)) or move durable steps to a
 worker-backed connection. The relay runs each `deferred` step inside its drain, so keep
@@ -382,12 +384,14 @@ worker-backed connection. The relay runs each `deferred` step inside its drain, 
 the slowest step, or lower `--limit`.
 
 If the installed `DeferredCallbackCollection` does not keep its callbacks the way the
-relay isolates them with, the relay stops the batch with
-`DeferredIsolationUnsupportedException`, naming the framework version. Earlier successes of
-the batch are deleted while the relay still owns their reservations (an earlier
-transient failure stays reserved, as usual); the affected and later rows are reclaimed after
-`swarm.durable.relay.reservation_timeout_seconds`, and the relay stops again on the same
-row until the cause is removed. See
+relay isolates them with, the relay stops the batch without running the job and throws
+`DeferredIsolationUnsupportedException`, naming the framework version and the queue
+connection Laravel sent the job to. The run drains the other selected lanes before it fails.
+Earlier successes of the batch are deleted while the relay still owns their reservations
+(an earlier transient failure stays reserved, as usual); the affected and later rows are
+reclaimed after `swarm.durable.relay.reservation_timeout_seconds`, and the relay stops again
+on the same row until the cause is removed. The exception is public: catch it around
+`DurableOutbox::drain()` to read `result`, `entryId` and `connection`. See
 [When the relay stops on a deferred row](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#when-the-relay-stops-on-a-deferred-row) for the
 recovery steps.
 

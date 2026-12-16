@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 use BuiltByBerry\LaravelSwarm\Audit\SwarmAuditDispatcher;
 use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
+use BuiltByBerry\LaravelSwarm\Contracts\CallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
+use BuiltByBerry\LaravelSwarm\Enums\CallbackSlot;
 use BuiltByBerry\LaravelSwarm\Enums\DurableDispatchType;
 use BuiltByBerry\LaravelSwarm\Enums\RelayLane;
 use BuiltByBerry\LaravelSwarm\Exceptions\DeferredIsolationUnsupportedException;
@@ -22,6 +24,7 @@ use BuiltByBerry\LaravelSwarm\Jobs\ResumeNativeAgentSettingsQueuedHierarchicalSw
 use BuiltByBerry\LaravelSwarm\Jobs\ResumeNativeInputQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\ResumeQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableOutbox;
+use BuiltByBerry\LaravelSwarm\Responses\SwarmTerminalContext;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableJobDispatcher;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\QueuedHierarchicalCoordinator;
@@ -59,6 +62,8 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Sleep;
+use Laravel\SerializableClosure\SerializableClosure;
+use Laravel\SerializableClosure\Serializers\Signed;
 use Symfony\Component\Console\Input\ArrayInput;
 use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Console\Output\NullOutput;
@@ -1181,6 +1186,73 @@ test('without supported isolation the daemon reports one error cycle, stops with
         ->and($leaseFree)->toBeTrue()
         ->and(relayDeferredRowExists($rows['affected'][1]))->toBeTrue();
 })->skip(! extension_loaded('pcntl'), 'swarm:relay --daemon requires the pcntl extension.');
+
+test('without supported isolation the exception names the queue connection Laravel sent the job to, read from the push', function (Closure $route, ?string $stored, string $expected): void {
+    config()->set('queue.connections.relay-routed-deferred', ['driver' => 'deferred']);
+    config()->set('queue.connections.relay-forwarded-deferred', ['driver' => 'deferred']);
+    config()->set('queue.connections.relay-member-deferred', ['driver' => 'deferred']);
+    config()->set('queue.connections.relay-chain', ['driver' => 'failover', 'connections' => ['relay-member-deferred']]);
+    $route();
+    relayDeferredUnsupportedOutbox();
+    [$runId, $rowId] = relayDeferredStepRow($stored);
+
+    try {
+        app(DurableOutbox::class)->drain([], 100);
+        $this->fail('The drain should have stopped.');
+    } catch (DeferredIsolationUnsupportedException $exception) {
+        expect($exception->connection)->toBe($expected)
+            ->and($exception->entryId)->toBe($rowId)
+            ->and($exception->getMessage())->toContain("Laravel sent this job to queue connection [{$expected}] (driver deferred); point [{$expected}] at a worker-backed driver.");
+    }
+})->with([
+    // No stored connection: a class route on a parent of the job names the connection.
+    'class route' => [static fn () => Queue::route(AdvanceDurableSwarm::class, connection: 'relay-routed-deferred'), null, 'relay-routed-deferred'],
+    // No stored connection and no class route: the forward for the job's queue (the row's queue_name) names it.
+    'queue forward' => [static fn () => Queue::forward('swarm-durable', connection: 'relay-forwarded-deferred'), null, 'relay-forwarded-deferred'],
+    // A failover connection is named by the deferred member that took the job.
+    'failover member' => [static fn () => null, 'relay-chain', 'relay-member-deferred'],
+]);
+
+test('after a deferred stop the relay drains the callback lane, then fails, and the stopped job cannot run from any later flush', function (): void {
+    $signer = Signed::$signer;
+    SerializableClosure::setSecretKey('relay-deferred-test-key');
+
+    try {
+        // Delivered inline on a sync-driver connection not named sync: Laravel's
+        // JobAttempted listener flushes the defer() collection after each delivery.
+        config()->set('queue.connections.relay-inline-callbacks', ['driver' => 'sync']);
+        config()->set('swarm.callbacks.enabled', true);
+        config()->set('swarm.callbacks.queue.connection', 'relay-inline-callbacks');
+        app()->forgetInstance(CallbackDeliveryOutbox::class);
+
+        $callbacks = app(CallbackDeliveryOutbox::class);
+        $callbacks->register('relay-lanes-run', CallbackSlot::Then, static function (): void {
+            cache()->forever('relay-lanes:delivered', true);
+        });
+        $callbacks->settle('relay-lanes-run', new SwarmTerminalContext('relay-lanes-run', CallbackSlot::Then, 'App\\Swarms\\S'));
+
+        relayDeferredUnsupportedOutbox();
+        // On the connection named deferred, so the stopped job, if it ran, would not
+        // re-enter the flush that ran it (Laravel exempts that name).
+        [$runId, $rowId] = relayDeferredStepRow('deferred');
+        $seen = relayDeferredWatch($runId, $rowId);
+
+        expect(fn () => Artisan::call('swarm:relay', ['--type' => ['step', 'callback']]))
+            ->toThrow(DeferredIsolationUnsupportedException::class);
+
+        expect(cache()->get('relay-lanes:delivered'))->toBeTrue()
+            ->and(DB::table('swarm_callback_deliveries')->where('run_id', 'relay-lanes-run')->exists())->toBeFalse();
+
+        // Any later flush (the end of an outer request, a successful command end).
+        relayDeferredCollection()->invoke();
+
+        expect($seen->events)->toBe([])
+            ->and(relayDeferredNextStep($runId))->toBe(1)
+            ->and(DB::table('swarm_durable_outbox')->where('id', $rowId)->value('reserved_at'))->not->toBeNull();
+    } finally {
+        Signed::$signer = $signer;
+    }
+});
 
 test('a row left by a stopped drain is reclaimed and delivered by a supported relay after the reservation timeout', function (): void {
     config()->set('swarm.durable.relay.reservation_timeout_seconds', 60);

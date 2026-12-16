@@ -452,10 +452,10 @@ worker still leases or that has already advanced. A step that outlives its
 execution lease can run again.
 
 The relay reads a stored queue connection name as Laravel does: `''` and `'0'`
-mean no connection, so Laravel's queue routes (`Queue::route()`, then
-`Queue::forward()` for the job's queue) and then `queue.default` apply, `'null'`
-is the null driver, and a connection the queue
-manager has already resolved is used even after its configuration is removed.
+store no name, so the job goes where Laravel routes it at dispatch (see
+[Which connection a stored row's job goes to](maintenance.md#which-connection-a-stored-rows-job-goes-to)),
+`'null'` is the null driver, and a connection the queue manager has already
+resolved is used even after its configuration is removed.
 Only a name the relay can neither configure nor find already connected is
 reported, skipped and deleted. A dotted name is followed through
 `queue.connections` as Laravel does, and is treated as unknown unless it leads
@@ -463,7 +463,7 @@ to a connection's configuration (an array with a `driver` key): a stored
 `redis.driver` (a driver string) or `failover.connections` (a list of names) is
 unknown; `tenant.fast` under a `tenant` group is a connection.
 
-If the relay cannot safely identify or isolate a deferred delivery, it stops the batch and reports the framework version. Earlier successful rows are cleaned up under their reservation fence. The affected and unprocessed rows can be reclaimed after the reservation timeout. Restore a supported collection before restarting the relay. The relay throws `DeferredIsolationUnsupportedException` (its `result` carries the partial counts) and stops again on the same row after each reservation timeout until the cause is removed; see [When the relay stops on a deferred row](maintenance.md#when-the-relay-stops-on-a-deferred-row) for the recovery steps and how to keep the audit and callback lanes draining meanwhile.
+If the relay cannot safely identify or isolate a deferred delivery, it stops the batch without running the job and throws `DeferredIsolationUnsupportedException`, which names the framework version and the queue connection Laravel sent the job to. Earlier successful rows are cleaned up under their reservation fence, and the run drains the other selected lanes before it fails. The affected and unprocessed rows are reclaimed after the reservation timeout, and the relay stops again on the same row until the cause is removed. See [When the relay stops on a deferred row](maintenance.md#when-the-relay-stops-on-a-deferred-row) for the recovery steps.
 
 | Key | Type | Default | Env Var | Description |
 |-----|------|---------|---------|-------------|

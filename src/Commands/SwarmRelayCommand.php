@@ -17,6 +17,7 @@ use BuiltByBerry\LaravelSwarm\Exceptions\DeferredIsolationUnsupportedException;
 use BuiltByBerry\LaravelSwarm\Responses\AuditDrainResult;
 use BuiltByBerry\LaravelSwarm\Responses\CallbackDrainResult;
 use BuiltByBerry\LaravelSwarm\Responses\DrainResult;
+use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use Closure;
 use Illuminate\Console\Command;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
@@ -37,6 +38,7 @@ class SwarmRelayCommand extends Command
     // --release-lease asks before releasing; with no terminal to answer it the
     // question takes its default (no) instead of waiting on stdin.
     use DetachesUnanswerableStdin;
+    use SafeReporting;
 
     /**
      * The hint swarm:health and swarm:recover append when relay work is aging. The
@@ -729,23 +731,45 @@ class SwarmRelayCommand extends Command
      */
     private function drainBatch(array $drainers, CommandOverlapGuard $overlap, array &$batch, Closure $onContended, int $leaseSeconds): void
     {
+        $stopped = null;
+
         foreach ($drainers as $laneValue => $drain) {
             $lane = RelayLane::from($laneValue);
             $startedAt = Carbon::now();
 
-            $result = $overlap->run($lane->leaseKey(), static function () use ($drain, $laneValue, &$batch): int {
-                try {
-                    $batch['results'][$laneValue] = $drain();
-                } catch (DeferredIsolationUnsupportedException $exception) {
-                    // The drain stopped at a deferred delivery it could not run safely;
-                    // keep what it did before stopping for the error evidence.
-                    $batch['results'][$laneValue] = $exception->result;
+            try {
+                $result = $overlap->run($lane->leaseKey(), static function () use ($drain, $laneValue, &$batch): int {
+                    try {
+                        $batch['results'][$laneValue] = $drain();
+                    } catch (DeferredIsolationUnsupportedException $exception) {
+                        // The drain stopped at a deferred delivery it could not run safely;
+                        // keep what it did before stopping for the error evidence.
+                        $batch['results'][$laneValue] = $exception->result;
 
+                        throw $exception;
+                    }
+
+                    return self::SUCCESS;
+                });
+            } catch (DeferredIsolationUnsupportedException $exception) {
+                // The durable lane stopped (its lease is released). Drain the other
+                // selected lanes before rethrowing, so a deferred row cannot starve
+                // audit replay or callback delivery. The stopped job cannot run while
+                // they drain: the outbox disarmed its deferred handle.
+                $stopped = $exception;
+
+                continue;
+            } catch (Throwable $exception) {
+                if ($stopped === null) {
                     throw $exception;
                 }
 
-                return self::SUCCESS;
-            });
+                // A later lane failed after the durable stop: report it, and keep the
+                // stop as the run's error so its cause is not lost.
+                $this->safeReport($exception);
+
+                continue;
+            }
 
             if ($result === null) {
                 $batch['contended'][] = $laneValue;
@@ -755,6 +779,10 @@ class SwarmRelayCommand extends Command
             }
 
             $this->warnIfBatchNearedLease($lane, (int) floor($startedAt->diffInSeconds(Carbon::now(), true)), $leaseSeconds);
+        }
+
+        if ($stopped !== null) {
+            throw $stopped;
         }
     }
 

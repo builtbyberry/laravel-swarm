@@ -476,33 +476,58 @@ expect those exits if you alert on the scheduled command's exit code.
 On a `deferred` durable connection the relay runs each step inside its own drain,
 apart from the application's other `defer()` callbacks. If the installed
 `laravel/framework`, or a custom `DeferredCallbackCollection` binding or
-subclass, does not let it do that safely, it stops instead of delivering the
-row: the command exits 1 (a daemon stops with reason `error`) and reports
-`DeferredIsolationUnsupportedException`, whose message starts `swarm:relay cannot
+subclass, does not let it do that safely, the relay stops instead of delivering
+the row, and it does not run the job. It reports
+`DeferredIsolationUnsupportedException`. The message starts `swarm:relay cannot
 safely deliver deferred outbox entry` and names the framework version, the
-reason and, where one is involved, the collection class. Earlier successes of
-that batch were deleted while the relay still owned their reservations; earlier
-skips and transient failures are reported in the exception's `result` as usual.
-The affected row and the rest of the batch stay reserved. After
-`swarm.durable.relay.reservation_timeout_seconds` a later run reclaims them and
-stops again on the same row, so continuations on that connection stay stalled.
-The run that meets the row stops before the lanes after the durable one, so a
-bare `swarm:relay` run that stops this way does not reach the audit and callback
-lanes in that run.
+reason (with the collection class where one is involved) and the queue
+connection Laravel sent the job to. That name is read from the queue that
+accepted the push, so for a failover connection it is the member that took the
+job. The exception's `connection` property carries the same name, `entryId` the
+row and `result` what the drain did before it stopped.
 
-To recover the rows already written, remove the cause and restart the relay: run
-a `laravel/framework` version the relay supports (pin back or upgrade it), or
-remove the custom `DeferredCallbackCollection` binding or subclass. Each row
-keeps the connection it was stored with, so changing
-`swarm.durable.queue.connection` only routes new runs. To move a backlog off
-`deferred` instead, change the connection each row actually uses to a
-worker-backed driver before restarting: for a row with a stored name, that
-name's `queue.connections.<name>` entry; for a row stored with no name (`NULL`,
-`''` or `'0'`), the connection Laravel routes the job to: a `Queue::route()`
-entry for its class, else a `Queue::forward()` entry for its queue (the row's
-`queue_name`), else `queue.default`. For queued resumes, check any
-`swarm.queue.hierarchical_parallel.resume.connection` override first. Meanwhile drain the other
-lanes on their own with `swarm:relay --type=audit --type=callback`.
+The run still drains the other selected lanes (audit and callback) once, then
+fails: a one-shot run exits 1, and a daemon stops with reason `error` at the end
+of that cycle. Earlier successes of the stopped batch were deleted while the
+relay still owned their reservations. Earlier skips and transient failures are
+counted in the exception's `result`. The affected row and the rest of the batch
+stay reserved. After `swarm.durable.relay.reservation_timeout_seconds` a later
+run reclaims them and stops again on the same row, so continuations on that
+connection stay stalled until the cause is removed. Because each run then drains
+the audit and callback lanes only once, `--drain-until-empty` does not clear a
+backlog in those lanes; run `swarm:relay --type=audit --type=callback
+--drain-until-empty` for that.
+
+To recover, do one of these and restart the relay:
+
+- Remove the cause: run a `laravel/framework` version the relay supports (pin
+  back or upgrade it), or remove the custom `DeferredCallbackCollection` binding
+  or subclass.
+- Point the connection the exception names at a worker-backed driver. Changing
+  `swarm.durable.queue.connection` routes only new runs, because each row keeps
+  the connection it was stored with.
+
+##### Which connection a stored row's job goes to
+
+This is the one place these docs describe the routing. Use it when you have
+rows on `deferred` but no exception naming their connection. Laravel picks the
+connection when the relay pushes the job, in this order:
+
+1. For a queued resume, a non-empty
+   `swarm.queue.hierarchical_parallel.resume.connection` replaces the row's
+   stored connection, and a non-empty `swarm.queue.hierarchical_parallel.resume.name`
+   replaces its stored queue name.
+2. A stored connection name (other than `''` or `'0'`, which store no name) is
+   the job's own connection, and Laravel uses it.
+3. Otherwise the job has no connection of its own. If a `Queue::route()` entry
+   matches the job, by its class, a parent class, an interface it implements or a
+   trait it uses, Laravel uses the connection that route names, or `queue.default`
+   when the route names only a queue. A forward is not consulted.
+4. If no class route matches, Laravel looks up a `Queue::forward()` entry for the
+   queue set on the job: the row's `queue_name`, or for a queued resume the
+   effective queue from step 1. An empty queue name leaves the job's queue unset,
+   so no forward applies. When the forward names a connection, Laravel uses it.
+5. Otherwise Laravel uses `queue.default`.
 
 #### Rolling deploys
 

@@ -338,7 +338,7 @@ class SwarmHealthCommand extends Command
 
         $eagerDetails = match (true) {
             $eager => "on (swarm.durable.eager_dispatch) — durable steps and branches on queue connection [{$connectionName}] are pushed when the transaction that makes them runnable commits",
-            $flag => "inactive — Eager dispatch is inactive for queue connection [{$connectionName}]. Steps and branches routed through this connection wait for swarm:relay.",
+            $flag => "inactive — queue connection [{$connectionName}] runs steps and branches in the pushing process (sync or deferred, or a failover chain reaching one), so they wait for swarm:relay; see docs/configuration.md#durable-eager-dispatch",
             default => 'off (swarm.durable.eager_dispatch) — each durable step and branch reaches the queue when swarm:relay drains its outbox row',
         };
 
@@ -851,18 +851,13 @@ class SwarmHealthCommand extends Command
             $queues = $laravel->bound('queue') ? $laravel->make('queue') : null;
             $queues = $queues instanceof QueueManager ? $queues : null;
 
-            // Each stored name is read as the relay reads it (QueueConnectionName),
-            // compared in PHP so a case-insensitive collation cannot merge two names.
-            /** @var array<string, bool> $unresolvable */
-            $unresolvable = [];
+            // Each distinct stored name is read once as the relay reads it
+            // (QueueConnectionName) and its rows are counted together.
             $unknownCount = 0;
 
-            foreach ($connection->table($outboxTable)->select('queue_connection')->whereNotNull('queue_connection')->cursor() as $row) {
-                $name = (string) $row->queue_connection;
-                $unresolvable[$name] ??= QueueConnectionName::unresolvable($name, $config, $queues);
-
-                if ($unresolvable[$name]) {
-                    $unknownCount++;
+            foreach ($this->storedConnectionCounts($connection, $outboxTable) as $name => $rows) {
+                if (QueueConnectionName::unresolvable((string) $name, $config, $queues)) {
+                    $unknownCount += $rows;
                 }
             }
 
@@ -892,6 +887,50 @@ class SwarmHealthCommand extends Command
                 'details' => $exception->getMessage(),
             ];
         }
+    }
+
+    /**
+     * The outbox's stored queue connection names with their row counts, compared
+     * byte for byte so a case-insensitive collation cannot merge two names
+     * ('Worker' and 'worker' are different connections to Laravel). Grouped in the
+     * database under a binary comparison on MySQL, MariaDB, PostgreSQL and SQLite;
+     * on any other driver the names are streamed and counted here.
+     *
+     * @return array<string, int>
+     */
+    protected function storedConnectionCounts(Connection $connection, string $outboxTable): array
+    {
+        $expression = match ($connection->getDriverName()) {
+            'mysql', 'mariadb' => 'CAST(`queue_connection` AS BINARY)',
+            'pgsql' => '"queue_connection" COLLATE "C"',
+            'sqlite' => '"queue_connection" COLLATE BINARY',
+            default => null,
+        };
+
+        /** @var array<string, int> $counts */
+        $counts = [];
+
+        if ($expression === null) {
+            foreach ($connection->table($outboxTable)->select('queue_connection')->whereNotNull('queue_connection')->cursor() as $row) {
+                $name = (string) $row->queue_connection;
+                $counts[$name] = ($counts[$name] ?? 0) + 1;
+            }
+
+            return $counts;
+        }
+
+        $rows = $connection->table($outboxTable)
+            ->selectRaw($expression.' AS stored_name, COUNT(*) AS stored_rows')
+            ->whereNotNull('queue_connection')
+            ->groupByRaw($expression)
+            ->get();
+
+        foreach ($rows as $row) {
+            $name = (string) $row->stored_name;
+            $counts[$name] = ($counts[$name] ?? 0) + (int) $row->stored_rows;
+        }
+
+        return $counts;
     }
 
     /**
