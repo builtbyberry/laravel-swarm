@@ -457,9 +457,9 @@ manager has already resolved is used even after its configuration is removed.
 Only a name the relay can neither configure nor find already connected is
 reported, skipped and deleted. A dotted name is followed through
 `queue.connections` as Laravel does, and is treated as unknown unless it leads
-to a connection's configuration: a stored `redis.driver`, which reaches the
-driver string inside the `redis` entry, is unknown; `tenant.fast` under a
-`tenant` group is a connection.
+to a connection's configuration (an array with a `driver` key): a stored
+`redis.driver` (a driver string) or `failover.connections` (a list of names) is
+unknown; `tenant.fast` under a `tenant` group is a connection.
 
 If the relay cannot safely identify or isolate a deferred delivery, it stops the batch and reports the framework version. Earlier successful rows are cleaned up under their reservation fence. The affected and unprocessed rows can be reclaimed after the reservation timeout. Restore a supported collection before restarting the relay. The relay throws `DeferredIsolationUnsupportedException` (its `result` carries the partial counts) and stops again on the same row after each reservation timeout until the cause is removed; see [When the relay stops on a deferred row](maintenance.md#when-the-relay-stops-on-a-deferred-row) for the recovery steps and how to keep the audit and callback lanes draining meanwhile.
 

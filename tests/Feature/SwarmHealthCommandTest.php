@@ -921,6 +921,7 @@ describe('queue routing check', function (): void {
         config()->set('queue.connections.worker', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
         config()->set('queue.connections.1', ['driver' => 'sync']);
         config()->set('queue.connections.relay-health-group', ['fast' => ['driver' => 'sync']]);
+        config()->set('queue.connections.relay-health-failover', ['driver' => 'failover', 'connections' => ['worker']]);
         config()->set('queue.connections.relay-health-warm', ['driver' => 'sync']);
         app('queue')->connection('relay-health-warm');
         // Warmed, then gone from queue.connections: the manager still uses it.
@@ -941,15 +942,16 @@ describe('queue routing check', function (): void {
             $insert($resolvable);
         }
 
-        // A dotted name reaches config only by walking nested keys ('worker.driver'
-        // finds the string 'database'): it is not a connection, so it counts.
-        $unknown = [$insert('Worker'), $insert('Worker'), $insert('worker.driver')];
+        // A dotted name that does not lead to a connection config is not a
+        // connection ('worker.driver' finds the string 'database', and
+        // 'relay-health-failover.connections' a list of names), so it counts.
+        $unknown = [$insert('Worker'), $insert('Worker'), $insert('worker.driver'), $insert('relay-health-failover.connections')];
 
         Artisan::call('swarm:health', ['--durable' => true, '--json' => true]);
         $routing = collect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['checks'])->firstWhere('component', 'Outbox queue routing');
 
         expect($routing['status'])->toBe('warning')
-            ->and($routing['details'])->toStartWith('3 row(s) reference an unknown queue_connection in this process.');
+            ->and($routing['details'])->toStartWith('4 row(s) reference an unknown queue_connection in this process.');
 
         DB::table('swarm_durable_outbox')->whereIn('id', $unknown)->delete();
 

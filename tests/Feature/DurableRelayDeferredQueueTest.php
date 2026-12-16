@@ -767,22 +767,25 @@ test('control: a cold name with no config is skipped, reported and deleted', fun
         ->and(relayDeferredRowExists($rowId))->toBeFalse();
 });
 
-test('a dotted stored name that reaches config only through nested keys is skipped, reported and deleted', function (): void {
+test('a dotted stored name that does not lead to a connection config is skipped, reported and deleted', function (string $stored): void {
     Exceptions::fake();
     config()->set('queue.connections.relay-dotted', ['driver' => 'sync']);
-    // queue.connections.relay-dotted.driver is the string 'sync', not a connection.
-    [$runId, $rowId] = relayDeferredStepRow('relay-dotted.driver');
+    config()->set('queue.connections.relay-failover', ['driver' => 'failover', 'connections' => ['relay-dotted']]);
+    [$runId, $rowId] = relayDeferredStepRow($stored);
     $seen = relayDeferredWatch($runId, $rowId);
 
     $result = app(DurableOutbox::class)->drain([], 100);
 
-    Exceptions::assertReported(fn (UnexpectedValueException $e): bool => str_contains($e->getMessage(), 'Unknown queue_connection [relay-dotted.driver]'));
+    Exceptions::assertReported(fn (UnexpectedValueException $e): bool => str_contains($e->getMessage(), "Unknown queue_connection [{$stored}]"));
     expect($result->skipped)->toBe(1)
         ->and($result->dispatched)->toBe(0)
         ->and($result->failed)->toBe(0)
         ->and($seen->events)->toBe([])
         ->and(relayDeferredRowExists($rowId))->toBeFalse();
-});
+})->with([
+    'a driver string' => ['relay-dotted.driver'],
+    'a list of connection names' => ['relay-failover.connections'],
+]);
 
 test('a dotted stored name that leads to a connection config is delivered on a cold relay, as Laravel resolves it', function (): void {
     Exceptions::fake();

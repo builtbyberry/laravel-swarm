@@ -383,8 +383,9 @@ the slowest step, or lower `--limit`.
 
 If the installed `DeferredCallbackCollection` does not keep its callbacks the way the
 relay isolates them with, the relay stops the batch with
-`DeferredIsolationUnsupportedException`, naming the framework version. Earlier rows of
-the batch are cleaned up; the affected and later rows are reclaimed after
+`DeferredIsolationUnsupportedException`, naming the framework version. Earlier successes of
+the batch are deleted while the relay still owns their reservations (an earlier
+transient failure stays reserved, as usual); the affected and later rows are reclaimed after
 `swarm.durable.relay.reservation_timeout_seconds`, and the relay stops again on the same
 row until the cause is removed. See
 [When the relay stops on a deferred row](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#when-the-relay-stops-on-a-deferred-row) for the

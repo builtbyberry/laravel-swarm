@@ -493,12 +493,14 @@ lanes in that run.
 To recover the rows already written, remove the cause and restart the relay: run
 a `laravel/framework` version the relay supports (pin back or upgrade it), or
 remove the custom `DeferredCallbackCollection` binding or subclass. Each row
-keeps the connection name it was stored with, so changing
-`swarm.durable.queue.connection` only routes new runs; to move a backlog off
-`deferred` instead, point the stored connection name itself
-(`queue.connections.<name>`, and any
-`swarm.queue.hierarchical_parallel.resume.connection` override for queued
-resumes) at a worker-backed driver before restarting. Meanwhile drain the other
+keeps the connection it was stored with, so changing
+`swarm.durable.queue.connection` only routes new runs. To move a backlog off
+`deferred` instead, change the connection each row actually uses to a
+worker-backed driver before restarting: for a row with a stored name, that
+name's `queue.connections.<name>` entry; for a row stored with no name (`NULL`,
+`''` or `'0'`), the route Laravel applies to the job, which is a matching
+`Queue::route()` entry or else `queue.default`. For queued resumes, check any
+`swarm.queue.hierarchical_parallel.resume.connection` override first. Meanwhile drain the other
 lanes on their own with `swarm:relay --type=audit --type=callback`.
 
 #### Rolling deploys
