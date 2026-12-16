@@ -358,6 +358,27 @@ so it lists those too. Decide for each one whether to cancel it (`swarm:cancel`)
 it again from your application. The package has no supported command that releases such a
 run. There is no migration and no setting.
 
+### `recover()` inside your own transaction can throw after a deadlock (#670)
+
+This affects you only if your application calls `recover()` (on `SwarmOperator` or
+`DurableSwarmManager`) inside its own database transaction. `swarm:recover` runs outside
+any transaction and is unchanged.
+
+Before, when closing a timed-out wait failed, `recover()` always logged a warning and went
+on. After a MySQL deadlock that was wrong: MySQL had already rolled your whole transaction
+back, so every wait recovery closed after it was written outside any transaction, and your
+transaction's own writes were gone. Now, when a close fails and its savepoint cannot be
+rolled back, `recover()` stops and rethrows the failure (for a MySQL deadlock, Laravel's
+`DeadlockException`). Let it propagate: `DB::transaction(..., attempts: 3)` retries your
+transaction, and the retry closes the waits. If you begin and commit the transaction
+yourself, catch it, roll back, and retry or leave the waits to the next `swarm:recover`. A
+`SwarmWaitTimedOut` dispatched in the failed attempt may be dispatched again by the retry.
+
+An ordinary lock-wait timeout, and any deadlock on Postgres (where rolling back to the
+savepoint keeps your transaction usable), are still logged and skipped, as before. The
+join phases of the sweep, which run before the wait timeouts, do not stop this way yet
+(#739). There is no migration and no setting.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0

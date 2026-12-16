@@ -513,6 +513,26 @@ Schedule::command('swarm:recover')->everyFiveMinutes()->withoutOverlapping(max(1
 When recovery observes that a wait timeout elapsed, it releases the wait with a
 timeout outcome and dispatches the next durable step when the run can continue.
 
+If closing a timed-out wait fails (for example on a lock-wait timeout), the
+close is undone, a warning is logged, and the next sweep times the wait out
+again. `recover()` goes on to the other waits and returns normally.
+
+When you call `recover()` inside your own database transaction, each close takes
+its own savepoint. If the close fails and that savepoint cannot be rolled back,
+`recover()` stops and rethrows the failure instead (#670). This happens after a
+MySQL deadlock: MySQL has already rolled your whole transaction back, the
+savepoint with it, and anything written after that would commit on its own. The
+exception is the one the close failed with (for a MySQL deadlock, Laravel's
+`DeadlockException`), so `DB::transaction(..., attempts: 3)` can retry your
+transaction. A warning naming the run and the wait is also logged; do not
+commit that transaction. If you retry, a `SwarmWaitTimedOut` already dispatched
+for an earlier wait in the failed attempt may be dispatched again. An ordinary
+lock-wait timeout, and any deadlock on Postgres (where rolling back to the
+savepoint keeps your transaction usable), are still logged and skipped.
+
+This covers the wait-timeout part of the sweep. The join phases that run before
+it still log such a failure and continue; that is tracked in #739.
+
 ## Edge Cases
 
 - A signal delivered while the run is paused is accepted when the run has an

@@ -80,7 +80,15 @@ interface SwarmOperator
      * single `runId` or a `swarmClass`. Idempotent: recovery is lease-guarded,
      * so a double dispatch is safe.
      *
+     * Inside an application transaction, a wait-timeout close that fails and whose
+     * savepoint cannot be rolled back (after a MySQL deadlock the database has already
+     * rolled that transaction back) is rethrown and the sweep stops, so the transaction
+     * can be retried. Other failed closes are logged and left for the next sweep.
+     *
      * @return array<int, string> the run ids that were redispatched
+     *
+     * @throws \Throwable when a wait-timeout close fails inside an application transaction
+     *                    and its savepoint cannot be rolled back
      */
     public function recover(?string $runId = null, ?string $swarmClass = null, int $limit = 50): array;
 }
