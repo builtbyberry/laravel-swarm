@@ -373,21 +373,23 @@ rolled back, `recover()` stops and rethrows the failure (for a MySQL deadlock, L
 transaction, and the retry closes the waits. If you begin and commit the transaction
 yourself, catch it, roll back, and retry or leave the waits to the next `swarm:recover`.
 Work done for an earlier wait in the failed attempt may happen again on the retry: its
-`SwarmWaitTimedOut` may be dispatched twice, and so may the run's next step job (the second
-job finds the step already taken and does nothing).
+`SwarmWaitTimedOut` may be dispatched twice, and so may the run's next step job. A queued
+duplicate finds the step already taken and does nothing; on the `sync` queue the step runs
+inside your transaction, is rolled back with it, and runs again on the retry.
 
-**Logs.** In this case one warning is logged, starting "could not roll a failed durable wait
-timeout back to its savepoint" as before; its text now ends "recovery stops and rethrows the
+**Logs.** In this case one warning is logged, starting "laravel-swarm: could not roll a failed
+durable wait timeout back to its savepoint" as before; its text now ends "recovery stops and rethrows the
 failure: do not commit that transaction.", and it carries the error the close failed with as
 `cause_exception` and `cause_message`. The "skipping a timed-out durable wait during
 recovery" warning, which earlier versions also logged here, is not. Adjust a log alert that
 matched either full message.
 
-A failure that leaves your transaction usable is still logged and skipped, as before: a
-lock-wait timeout under MySQL's default `innodb_rollback_on_timeout=OFF`, or any deadlock on
-Postgres (where rolling back to the savepoint keeps your transaction usable). With
-`innodb_rollback_on_timeout=ON` a lock-wait timeout ends your whole transaction, so it is
-rethrown too. The join phases of the sweep, which run before the wait timeouts, do not stop
+The rule is whether the close's own savepoint can still be rolled back. A failure after which
+it rolls back is still logged and skipped, as before: a lock-wait timeout under MySQL's
+default `innodb_rollback_on_timeout=OFF`, or any deadlock on Postgres (where rolling back to
+the savepoint keeps your transaction usable). With `innodb_rollback_on_timeout=ON` a
+lock-wait timeout ends your whole transaction, so it is rethrown too, as is a failure whose
+savepoint your own code removed (for example by rolling back to an older savepoint). The join phases of the sweep, which run before the wait timeouts, do not stop
 this way yet (#739). There is no migration and no setting.
 
 ## Upgrading to v0.29.0
