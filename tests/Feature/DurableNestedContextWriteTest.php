@@ -42,16 +42,17 @@ use Illuminate\Support\Facades\DB;
  * The write now lands only while the row's metadata is as the writer read it; otherwise it
  * reads the row again and writes only its own change over it.
  *
- * Each case: a step opens wait `b` on its own run, and a probe gated to one writer (its
- * class::method on the stack) signals `b`. The signal is accepted, and its outcome is in
- * the context and the history the writer leaves. Every agent is faked.
+ * Each #733 case here: a step opens wait `b` on its own run, and a probe gated to one
+ * writer (its class::method on the stack) signals `b`. The signal is accepted, and its
+ * outcome is in the context and the history the writer leaves. Every agent is faked.
+ *
+ * The per-writer matrix (#730) at the end of the file runs NestedStepWriterScenarios,
+ * shared with the real-DB suite: each writer at its read and before its UPDATE, a close of
+ * another run as a control, a child's outcome for the terminal writers, a write committed
+ * straight to the row inside a queued fan-out, and a signal that is only recorded there.
  */
 beforeEach(function (): void {
-    InStepWaitRetryScenarios::setUp();
-
-    foreach ([ContextStore::class, ArtifactRepository::class, SwarmRunner::class] as $abstract) {
-        app()->forgetInstance($abstract);
-    }
+    NestedStepWriterScenarios::setUp();
 });
 
 /**
@@ -120,6 +121,9 @@ function nestedWriteGated(array $gates): bool
 }
 
 /**
+ * The probe of the #733 cases in this file. A new probe point, for the matrix and later
+ * parts, goes in NestedStepWriterScenarios::probe() instead.
+ *
  * Run each of $nested once, in order, at the next matching query for $runId inside a
  * transaction while every class::method in $gates is on the stack: at the locking read
  * of the context row (`read`, after it ran), or just before the UPDATE of the row runs
@@ -458,13 +462,9 @@ test('a queued hierarchical fan-out with active-context capture off keeps a clos
 
 // #730: the per-writer matrix, shared with the real-DB suite (NestedStepWriterScenarios).
 test('a step writer keeps a close nested in its own context write (#730)', function (string $writer, string $point, string $target): void {
-    NestedStepWriterScenarios::setUp();
-
     NestedStepWriterScenarios::run($writer, $point, $target);
 })->with(NestedStepWriterScenarios::cases());
 
 test('a queued fan-out past its waits only records a signal nested in it (#730)', function (): void {
-    NestedStepWriterScenarios::setUp();
-
     NestedStepWriterScenarios::queuedSignalOnlyRecorded();
 });

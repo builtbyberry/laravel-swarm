@@ -94,7 +94,10 @@ final class NestedStepWriterScenarios
 
     private const CONTEXT_UPDATE = '/^update [`"]?swarm_contexts[`"]? /i';
 
-    /** Hierarchical worker nodes: [the node the step runs, the next node, its output]. */
+    /**
+     * Hierarchical worker nodes: [the node the step runs, the next node, its output]. Keyed
+     * by, and must match, the plans of StepCloserOutcomes::topologies().
+     */
     private const HIERARCHICAL_NODES = [
         'dynamic hierarchical worker node (G3)' => ['writer_node', 'editor_node', 'FakeWriter-out'],
         'static hierarchical worker node (G4)' => ['researcher_node', 'writer_node', 'FakeResearcher-out'],
@@ -147,11 +150,11 @@ final class NestedStepWriterScenarios
             'static hierarchical worker node (G4)' => [self::READ, self::WRITE],
             'hierarchical fan-out' => [self::READ, self::WRITE],
             'top-level parallel fan-out' => [self::READ, self::WRITE],
-            'queued fan-out, branch write' => [self::READ],
-            'queued fan-out, coordinator write' => [self::READ],
-            'failure' => [self::READ],
-            'cancellation' => [self::READ],
-            'immediate cancellation' => [self::READ],
+            'queued fan-out, branch write' => [self::READ, self::WRITE],
+            'queued fan-out, coordinator write' => [self::READ, self::WRITE],
+            'failure' => [self::READ, self::WRITE],
+            'cancellation' => [self::READ, self::WRITE],
+            'immediate cancellation' => [self::READ, self::WRITE],
         ];
     }
 
@@ -168,7 +171,7 @@ final class NestedStepWriterScenarios
             'top-level parallel fan-out' => self::parallelFanOut($point, $target),
             'queued fan-out, branch write',
             'queued fan-out, coordinator write' => self::queuedFanOut($writer, $point, $target),
-            'failure', 'cancellation', 'immediate cancellation' => self::terminal($writer, $target),
+            'failure', 'cancellation', 'immediate cancellation' => self::terminal($writer, $point, $target),
             default => throw new RuntimeException("No #730 writer [{$writer}]."),
         };
     }
@@ -430,9 +433,14 @@ final class NestedStepWriterScenarios
             DB::table('swarm_contexts')->where('run_id', $runId)->update(['metadata' => json_encode($metadata)]);
         };
 
+        // The coordinator write's read is in mergeCloserOutcomes(), its UPDATE in
+        // putMergedContext(); both after waitForBranches() has returned.
         $probe = $writer === 'queued fan-out, branch write'
             ? self::probe($runId, $point, [[DatabaseDurableRunStore::class, 'waitForBranches'], [QueuedHierarchicalDurableCoordinator::class, 'enter']], $nested)
-            : self::probe($runId, $point, [[QueuedHierarchicalDurableCoordinator::class, 'enter'], [DurableRunContext::class, 'mergeCloserOutcomes']], $nested, [[DatabaseDurableRunStore::class, 'waitForBranches']]);
+            : self::probe($runId, $point, [
+                [QueuedHierarchicalDurableCoordinator::class, 'enter'],
+                [DurableRunContext::class, $point === self::READ ? 'mergeCloserOutcomes' : 'putMergedContext'],
+            ], $nested, [[DatabaseDurableRunStore::class, 'waitForBranches']]);
 
         try {
             (new ResumeQueuedHierarchicalSwarm($runId))->handle(app(QueuedHierarchicalCoordinator::class));
@@ -464,10 +472,11 @@ final class NestedStepWriterScenarios
      * DurableRunRecorder::fail() / cancel(), and DurableLifecycleController::cancel() for a
      * run no step holds: the context written as the run settles. A signal is only recorded
      * once the run is terminal, but a child's outcome is delivered whatever the parent's
-     * status, so the nested close is a child's outcome. The immediate cancel's probe is at
-     * the conditional write's read, not at the full-context load before it.
+     * status, so the nested close is a child's outcome. The probe is in the conditional
+     * write: at its read in mergeCloserOutcomes() (for the immediate cancel, not the
+     * full-context load before it), or before its UPDATE in putMergedContext().
      */
-    private static function terminal(string $writer, string $target): void
+    private static function terminal(string $writer, string $point, string $target): void
     {
         self::fakeAgents();
         $manager = app(DurableSwarmManager::class);
@@ -478,12 +487,12 @@ final class NestedStepWriterScenarios
         $parent = $target === self::SAME_RUN ? $runId : FakeSequentialSwarm::make()->dispatchDurable('nested-step-writer-other-730')->runId;
         $childRunId = $manager->dispatchChildSwarm($parent, FakeSequentialSwarm::class, 'nested-step-writer-child-730')->childRunId;
 
-        $probe = self::probe($runId, self::READ, match ($writer) {
-            'failure' => [[DurableRunRecorder::class, 'fail']],
-            'cancellation' => [[DurableRunRecorder::class, 'cancel']],
-            'immediate cancellation' => [[DurableLifecycleController::class, 'cancel'], [DurableRunContext::class, 'mergeCloserOutcomes']],
+        $probe = self::probe($runId, $point, [match ($writer) {
+            'failure' => [DurableRunRecorder::class, 'fail'],
+            'cancellation' => [DurableRunRecorder::class, 'cancel'],
+            'immediate cancellation' => [DurableLifecycleController::class, 'cancel'],
             default => throw new RuntimeException("No #730 terminal writer [{$writer}]."),
-        }, static function (stdClass $probe) use ($parent, $childRunId): void {
+        }, [DurableRunContext::class, $point === self::READ ? 'mergeCloserOutcomes' : 'putMergedContext']], static function (stdClass $probe) use ($parent, $childRunId): void {
             $probe->waitId = DB::table('swarm_durable_waits')->where('run_id', $parent)->where('name', 'child:'.$childRunId)->where('status', 'waiting')->value('id');
             app(DurableChildSwarmCoordinator::class)->markChildTerminalIfNeeded($childRunId, 'completed', 'child-out', null);
         });
@@ -540,7 +549,7 @@ final class NestedStepWriterScenarios
 
         // Pass 2's gather (the third researcher call) tries to open `b`.
         $calls = 0;
-        FakeResearcher::fake(static function () use (&$calls, $refused, $runId): string {
+        self::queuedRunAtJoin($runId, static function () use (&$calls, $refused, $runId): string {
             if (++$calls === 3) {
                 try {
                     self::openB($runId);
@@ -551,8 +560,6 @@ final class NestedStepWriterScenarios
 
             return 'researcher-out';
         });
-
-        self::queuedRunAtJoin($runId);
 
         $probe = self::probe($runId, self::READ, [[DatabaseDurableRunStore::class, 'waitForBranches'], [QueuedHierarchicalDurableCoordinator::class, 'enter']], static function (stdClass $probe) use ($runId): void {
             $probe->accepted = app(DurableSwarmManager::class)->signal($runId, 'b', self::PAYLOAD)->accepted;
@@ -641,10 +648,10 @@ final class NestedStepWriterScenarios
     /**
      * A queued multi-worker hierarchical run whose plan loops once through a parallel
      * node, past pass 1's branches and ready for its join (ResumeQueuedHierarchicalSwarm),
-     * which loops back and fans out again (pass 2). Given a run id, the caller has faked
-     * the researcher.
+     * which loops back and fans out again (pass 2). $researcher, when given, is the
+     * researcher's fake (it answers "researcher-out" otherwise).
      */
-    private static function queuedRunAtJoin(?string $runId = null): string
+    private static function queuedRunAtJoin(?string $runId = null, ?Closure $researcher = null): string
     {
         config()->set('queue.default', 'null');
         config()->set('swarm.queue.hierarchical_parallel.coordination', 'multi_worker');
@@ -665,10 +672,7 @@ final class NestedStepWriterScenarios
             ],
         ]]);
 
-        if ($runId === null) {
-            FakeResearcher::fake(static fn (): string => 'researcher-out');
-        }
-
+        FakeResearcher::fake($researcher ?? static fn (): string => 'researcher-out');
         FakeWriter::fake(static fn (): string => 'writer-out');
         FakeEditor::fake(static fn (): string => 'editor-out');
 

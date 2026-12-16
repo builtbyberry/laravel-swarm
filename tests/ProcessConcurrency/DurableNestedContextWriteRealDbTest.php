@@ -9,18 +9,18 @@ use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRunContext;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
-use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
 use BuiltByBerry\LaravelSwarm\Tests\Support\NestedStepWriterScenarios;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
 /**
- * #733 on the real engines. A durable context write lands only while the row's metadata
+ * #733 and #730 on the real engines. A durable context write lands only while the row's metadata
  * is still the text its locking read returned, and the condition is written per engine:
  * MySQL compares its JSON column as JSON, Postgres compares the `json` column's text.
  * MySQL also reports changed rows, not matched ones, so a write that changes nothing
- * reports 0 and must still count as landed.
+ * reports 0 and must still count as landed. The #730 per-writer matrix
+ * (NestedStepWriterScenarios, shared with the sqlite suite) runs on both engines too.
  *
  * The database is shared and not refreshed: every query is scoped to the run a case
  * creates.
@@ -29,11 +29,10 @@ pest()->group('process-concurrency', 'skip-locked-real-db');
 
 beforeEach(function (): void {
     if (! in_array(DB::connection()->getDriverName(), ['mysql', 'pgsql'], true)) {
-        $this->markTestSkipped('#733 real-engine cases require a shared mysql/pgsql connection; current driver: '.DB::connection()->getDriverName().'.');
+        $this->markTestSkipped('#733 and #730 real-engine cases require a shared mysql/pgsql connection; current driver: '.DB::connection()->getDriverName().'.');
     }
 
-    InStepWaitRetryScenarios::setUp();
-    app()->forgetInstance(ContextStore::class);
+    NestedStepWriterScenarios::setUp();
 });
 
 afterEach(function (): void {
@@ -143,13 +142,9 @@ test('real engine: a signal nested in another signal\'s publish is kept (#733)',
 
 // #730: the per-writer matrix (NestedStepWriterScenarios), on the real engines.
 test('real engine: a step writer keeps a close nested in its own context write (#730)', function (string $writer, string $point, string $target): void {
-    NestedStepWriterScenarios::setUp();
-
     NestedStepWriterScenarios::run($writer, $point, $target);
 })->with(NestedStepWriterScenarios::cases());
 
 test('real engine: a queued fan-out past its waits only records a signal nested in it (#730)', function (): void {
-    NestedStepWriterScenarios::setUp();
-
     NestedStepWriterScenarios::queuedSignalOnlyRecorded();
 });

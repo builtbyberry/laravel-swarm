@@ -395,9 +395,8 @@ outcomes are kept: the outer write lands only while the row is still as it read 
 otherwise reads the row again and adds its outcome to that (#733). A close nested in a
 step's usage write, a child's dispatch record, a step's checkpoint, a fan-out, the run's
 completion or its failure or cancellation, which write the context too, is kept the same
-way. Once the run has completed, failed or been
-cancelled, a signal is recorded but not accepted, as before; a child's outcome is still
-delivered and kept.
+way. Once the run has completed, failed or been cancelled, a signal is recorded but not
+accepted, as before; a child's outcome is still delivered and kept.
 
 A write that keeps missing does not write over the newer row. It fails with a
 `SwarmException` naming the run, and the transaction it ran in rolls back (a signal's
