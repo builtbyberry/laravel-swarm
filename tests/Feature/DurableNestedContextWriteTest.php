@@ -36,6 +36,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeParallelSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetryChildSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
+use BuiltByBerry\LaravelSwarm\Tests\Support\NestedStepWriterScenarios;
 use BuiltByBerry\LaravelSwarm\Tests\Support\StepCloserOutcomes;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\DB;
@@ -657,3 +658,16 @@ test('a run\'s failure or cancellation keeps a child outcome delivered inside it
         ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'child:'.$childRunId)->value('status'))->toBe('child_completed')
         ->and(nestedWriteContextMetadata($runId)['durable_child_runs'][$childRunId]['status'] ?? null)->toBe('completed');
 })->with(['fail' => 'fail', 'cancel' => 'cancel', 'immediate cancel' => 'immediate cancel']);
+
+// #730: the per-writer matrix, shared with the real-DB suite (NestedStepWriterScenarios).
+test('a step writer keeps a close nested in its own context write (#730)', function (string $writer, string $point, string $target): void {
+    NestedStepWriterScenarios::setUp();
+
+    NestedStepWriterScenarios::run($writer, $point, $target);
+})->with(NestedStepWriterScenarios::cases());
+
+test('a queued fan-out past its waits only records a signal nested in it (#730)', function (): void {
+    NestedStepWriterScenarios::setUp();
+
+    NestedStepWriterScenarios::queuedSignalOnlyRecorded();
+});

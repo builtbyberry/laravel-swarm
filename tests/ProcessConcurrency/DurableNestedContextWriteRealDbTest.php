@@ -14,6 +14,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
+use BuiltByBerry\LaravelSwarm\Tests\Support\NestedStepWriterScenarios;
 use BuiltByBerry\LaravelSwarm\Tests\Support\StepCloserOutcomes;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Carbon;
@@ -197,3 +198,16 @@ test('real engine: a step checkpoint keeps a signal nested in it (#733)', functi
         expect(realDbNestedMetadata($runId, $from)['durable_wait_outcomes']['b']['status'] ?? null)->toBe('signalled', $from);
     }
 })->with(array_keys(StepCloserOutcomes::topologies()));
+
+// #730: the per-writer matrix (NestedStepWriterScenarios), on the real engines.
+test('real engine: a step writer keeps a close nested in its own context write (#730)', function (string $writer, string $point, string $target): void {
+    NestedStepWriterScenarios::setUp();
+
+    NestedStepWriterScenarios::run($writer, $point, $target);
+})->with(NestedStepWriterScenarios::cases());
+
+test('real engine: a queued fan-out past its waits only records a signal nested in it (#730)', function (): void {
+    NestedStepWriterScenarios::setUp();
+
+    NestedStepWriterScenarios::queuedSignalOnlyRecorded();
+});
