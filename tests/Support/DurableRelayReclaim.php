@@ -13,7 +13,6 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Database\Query\Builder;
-use Illuminate\Foundation\Bus\PendingDispatch;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
@@ -88,7 +87,7 @@ final class DurableRelayReclaim
             }
             $second = self::outbox($runId, new class(config()) extends DurableJobDispatcher
             {
-                public function dispatchStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): PendingDispatch
+                public function pushStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): mixed
                 {
                     throw new RuntimeException('second queue unavailable');
                 }

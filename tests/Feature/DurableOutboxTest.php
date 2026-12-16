@@ -21,7 +21,6 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Support\DurableRelayReclaim;
 use Illuminate\Contracts\Config\Repository;
-use Illuminate\Foundation\Bus\PendingDispatch;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Exceptions;
@@ -518,7 +517,7 @@ test('swarm:health --durable reports ok when outbox is healthy', function (): vo
 
 /**
  * Helper: bind a DurableJobDispatcher that throws the given exception on every
- * dispatch call, then clear the DurableOutbox singleton so the next resolve
+ * relay push, then clear the DurableOutbox singleton so the next resolve
  * gets a fresh instance backed by the throwing dispatcher.
  */
 function outboxBindThrowingDispatcher(Throwable $exception): void
@@ -527,17 +526,17 @@ function outboxBindThrowingDispatcher(Throwable $exception): void
     {
         public function __construct(private readonly Throwable $error) {}
 
-        public function dispatchStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): PendingDispatch
+        public function pushStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): mixed
         {
             throw $this->error;
         }
 
-        public function dispatchBranch(string $runId, string $branchId, ?string $connection = null, ?string $queue = null): PendingDispatch
+        public function pushBranch(string $runId, string $branchId, ?string $connection = null, ?string $queue = null): mixed
         {
             throw $this->error;
         }
 
-        public function dispatchQueuedResumeById(string $runId, ?string $connection = null, ?string $queue = null): void
+        public function pushQueuedResumeById(string $runId, ?string $connection = null, ?string $queue = null): mixed
         {
             throw $this->error;
         }
@@ -610,7 +609,7 @@ test('drain counts mixed outcomes correctly across dispatched, skipped, and fail
     {
         public int $calls = 0;
 
-        public function dispatchStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): PendingDispatch
+        public function pushStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): mixed
         {
             $this->calls++;
 
@@ -618,10 +617,8 @@ test('drain counts mixed outcomes correctly across dispatched, skipped, and fail
                 throw new RuntimeException('Queue driver unavailable on second call');
             }
 
-            // Return a no-op PendingDispatch so the first call "succeeds"
-            $job = new AdvanceDurableSwarm($runId, $stepIndex);
-
-            return new PendingDispatch($job);
+            // Push nothing so the first call "succeeds"
+            return null;
         }
     };
 
