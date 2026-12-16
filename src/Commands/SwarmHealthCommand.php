@@ -338,7 +338,7 @@ class SwarmHealthCommand extends Command
 
         $eagerDetails = match (true) {
             $eager => "on (swarm.durable.eager_dispatch) — durable steps and branches on queue connection [{$connectionName}] are pushed when the transaction that makes them runnable commits",
-            $flag => "inactive — queue connection [{$connectionName}] runs steps and branches in the pushing process (sync or deferred, or a failover chain reaching one), so they wait for swarm:relay; see docs/configuration.md#durable-eager-dispatch",
+            $flag => "inactive — queue connection [{$connectionName}] can run a job in the pushing process, directly or through failover. Steps and branches using this connection wait for swarm:relay. See docs/configuration.md#durable-eager-dispatch",
             default => 'off (swarm.durable.eager_dispatch) — each durable step and branch reaches the queue when swarm:relay drains its outbox row',
         };
 

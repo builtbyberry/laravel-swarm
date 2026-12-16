@@ -773,7 +773,7 @@ describe('relay scheduling note', function (): void {
 
         expect($eager['status'])->toBe('note')
             ->and($eager['details'])->toStartWith('inactive')
-            ->and($eager['details'])->toContain('queue connection [eager-health-failover] runs steps and branches in the pushing process', 'so they wait for swarm:relay')
+            ->and($eager['details'])->toContain('queue connection [eager-health-failover] can run a job in the pushing process, directly or through failover', 'Steps and branches using this connection wait for swarm:relay')
             ->and($relay['details'])->toContain('[eager-health-failover] advance only through swarm:relay', 'queued hierarchical resume');
     });
 
@@ -819,7 +819,7 @@ describe('relay scheduling note', function (): void {
         $eager = $checks->firstWhere('component', 'Eager dispatch');
         $relay = $checks->firstWhere('component', 'Relay scheduling');
 
-        expect($eager['details'])->toBe('inactive — queue connection [eager-health-deferred] runs steps and branches in the pushing process (sync or deferred, or a failover chain reaching one), so they wait for swarm:relay; see docs/configuration.md#durable-eager-dispatch')
+        expect($eager['details'])->toBe('inactive — queue connection [eager-health-deferred] can run a job in the pushing process, directly or through failover. Steps and branches using this connection wait for swarm:relay. See docs/configuration.md#durable-eager-dispatch')
             ->and($relay['details'])->toStartWith('Steps and branches routed through queue connection [eager-health-deferred] advance only through swarm:relay, which also drives queued hierarchical resume jobs')
             ->and($eager['details'].$relay['details'])->not->toContain('eager-health-redis', 'every step and branch', 'nothing is pushed eagerly');
     });

@@ -374,8 +374,7 @@ driver is unchanged (#738).
 **Eager dispatch no longer pushes steps and branches on `deferred`.** With
 `swarm.durable.eager_dispatch` on, steps and branches on a `deferred` connection (or a
 failover chain that can reach it before a terminal member) now wait for `swarm:relay`
-instead of being pushed when their transaction commits. This is part of the fix, not a
-setting: an eager push there ran the job only at the end of the pushing process, and not at all if that process failed or was killed.
+instead of being pushed when their transaction commits. There is no setting to restore the eager push. It registered a process-local callback whose execution depended on a later Laravel flush. If the process exited before an eligible flush, the callback was lost.
 If you use eager dispatch on `deferred` and need sub-minute delivery, run
 `swarm:relay --daemon` under a supervisor (see
 [Daemon relay](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay)) or move durable steps to a
@@ -385,8 +384,8 @@ the slowest step, or lower `--limit`.
 
 If the installed `DeferredCallbackCollection` does not keep its callbacks the way the
 relay isolates them with, the relay stops the batch without running the job's deferred callback and throws
-`DeferredIsolationUnsupportedException`, naming the framework version and the queue
-connection Laravel sent the job to. The run drains the other selected lanes before it fails.
+`DeferredIsolationUnsupportedException`, which names the framework version and
+identifies the accepting queue connection when the push exposes it. The run drains the other selected lanes before it fails.
 Earlier successes of the batch are deleted while the relay still owns their reservations
 (an earlier transient failure stays reserved, as usual); the affected and later rows are
 reclaimed after `swarm.durable.relay.reservation_timeout_seconds`, and the relay stops again

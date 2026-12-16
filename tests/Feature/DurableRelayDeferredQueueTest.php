@@ -97,6 +97,11 @@ final class RelayDeferredRaw extends DeferredCallbackCollection
 }
 
 /** What JobProcessing saw for the jobs of one run. */
+enum RelayDeferredConnectionNumber: int
+{
+    case One = 1;
+}
+
 final class RelayDeferredSeen
 {
     /** @var list<array{connection: string, row: ?object, job: object}> */
@@ -880,6 +885,25 @@ test('control: a worker connection gets one job with its connection and queue, a
     'database' => ['relay-database', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']],
 ]);
 
+test('control: a worker connection is pushed and its row acknowledged when the DeferredCallbackCollection binding cannot be resolved', function (): void {
+    config()->set('queue.connections.relay-redis', ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default']);
+    [$runId, $rowId] = relayDeferredStepRow('relay-redis');
+    app()->bind(DeferredCallbackCollection::class, static function (): never {
+        throw new RuntimeException('The DeferredCallbackCollection factory failed.');
+    });
+    Queue::fake();
+
+    $result = app(DurableOutbox::class)->drain([], 100);
+    $pushed = Queue::pushedJobs()[AdvanceDurableSwarm::class] ?? [];
+
+    expect($result->dispatched)->toBe(1)
+        ->and($result->failed)->toBe(0)
+        ->and($pushed)->toHaveCount(1)
+        ->and($pushed[0]['job']->runId)->toBe($runId)
+        ->and($pushed[0]['job']->connection)->toBe('relay-redis')
+        ->and(relayDeferredRowExists($rowId))->toBeFalse();
+});
+
 test('control: under withoutDefer() a deferred step runs once and its row is deleted', function (): void {
     $this->withoutDefer();
     [$runId, $rowId] = relayDeferredStepRow('swarm-deferred');
@@ -1211,6 +1235,11 @@ test('without supported isolation the exception names the queue connection Larav
     'queue forward' => [static fn () => Queue::forward('swarm-durable', connection: 'relay-forwarded-deferred'), null, 'relay-forwarded-deferred'],
     // A failover connection is named by the deferred member that took the job.
     'failover member' => [static fn () => null, 'relay-chain', 'relay-member-deferred'],
+    // No stored connection and a cold default set from an int-backed enum: the queue's own name is the int 1.
+    'cold int-backed default' => [static function (): void {
+        config()->set('queue.connections.1', ['driver' => 'deferred']);
+        app('queue')->setDefaultDriver(RelayDeferredConnectionNumber::One);
+    }, null, '1'],
 ]);
 
 test('after a deferred stop the relay drains the callback lane, then fails, and the stopped job cannot run from any later flush', function (): void {

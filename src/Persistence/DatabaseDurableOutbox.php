@@ -198,9 +198,12 @@ class DatabaseDurableOutbox implements DurableOutbox
         // transaction, and the row would be deleted before it ran, as a sync push in that
         // situation would be today (the drain precondition in docs/configuration.md).
         foreach ($entries as $entry) {
-            // The application and its defer() collection as the push will see them.
+            // The application and its defer() collection as the push will see them,
+            // resolved best-effort: a push to a worker-backed queue does not depend on
+            // the collection, so a binding that fails to resolve only matters if the
+            // push returns a deferred callback (which then cannot be identified).
             $app = Container::getInstance();
-            $collection = $app->make(DeferredCallbackCollection::class);
+            $collection = self::resolveCollection($app);
 
             try {
                 $result = $this->dispatchEntry($entry, $jobs, $queues);
@@ -227,9 +230,10 @@ class DatabaseDurableOutbox implements DurableOutbox
             // deferred callbacks, so the job takes its lease before its row is deleted.
             if ($result instanceof DeferredCallback) {
                 $refusal = match (true) {
+                    $collection === null => 'the DeferredCallbackCollection could not be resolved before the push, so the deferred callback it returned cannot be identified',
                     ! $this->deferredIsolationSupported() => 'the installed DeferredCallbackCollection does not declare the callback storage the relay isolates deferred deliveries with',
                     ! DeferredIsolationProbe::slotUsable($collection) => 'the bound DeferredCallbackCollection ['.$collection::class.'] does not use Laravel\'s own callback storage',
-                    Container::getInstance() !== $app || $app->make(DeferredCallbackCollection::class) !== $collection => 'the application or its DeferredCallbackCollection changed during the push',
+                    Container::getInstance() !== $app || self::resolveCollection($app) !== $collection => 'the application or its DeferredCallbackCollection changed during the push',
                     default => null,
                 };
 
@@ -279,18 +283,11 @@ class DatabaseDurableOutbox implements DurableOutbox
     }
 
     /**
-     * Stop the drain at a deferred delivery the relay cannot safely run: the job is
-     * not run, the earlier successes are cleaned up under their reservation fence,
-     * and this row and the later claimed rows keep their reservations for the stale
-     * reclaim.
-     *
-     * The handle the push returned is disarmed first: its callback is replaced with
-     * one that does nothing, so whichever collection holds it, a later flush cannot
-     * run the job while its row stays reserved: not Laravel's JobAttempted or
-     * CommandFinished listener (a callback delivery on a sync-driver connection not
-     * named sync fires the first while the relay drains its other lanes), and not the
-     * end of an outer request that called the command. The job runs once, from the
-     * reclaimed row.
+     * Disarm the handle returned by the push before cleaning up earlier successes
+     * under their reservation fence. A later flush of this handle cannot execute the
+     * job. A collection that invokes callbacks on insertion may already have executed
+     * it during the push. The affected and later claimed rows remain eligible for
+     * stale reclaim.
      *
      * @param  list<mixed>  $dispatchedIds
      */
@@ -310,6 +307,20 @@ class DatabaseDurableOutbox implements DurableOutbox
             class_exists(Application::class) ? Application::VERSION : 'unknown',
             $connection,
         );
+    }
+
+    /**
+     * The application's DeferredCallbackCollection, or null when resolving it throws.
+     */
+    private static function resolveCollection(Container $app): ?DeferredCallbackCollection
+    {
+        try {
+            $collection = $app->make(DeferredCallbackCollection::class);
+        } catch (Throwable) {
+            return null;
+        }
+
+        return $collection instanceof DeferredCallbackCollection ? $collection : null;
     }
 
     /**
@@ -333,6 +344,10 @@ class DatabaseDurableOutbox implements DurableOutbox
             }
 
             $name = $queue->getConnectionName();
+
+            if (is_int($name)) {
+                return (string) $name;
+            }
 
             return is_string($name) && $name !== '' ? $name : null;
         } catch (Throwable) {

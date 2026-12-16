@@ -72,7 +72,18 @@ function relayDeferredKilledDaemon(string $root, string $runId): Closure
                 return;
             }
 
-            file_put_contents($root.'/in-job', json_encode(['pid' => getmypid(), 'connection' => $event->connectionName]));
+            // Publish the barrier whole: write a temporary file, then rename it into
+            // place, so the controller never reads a partly written record.
+            $record = json_encode(['pid' => getmypid(), 'connection' => $event->connectionName], JSON_THROW_ON_ERROR);
+
+            if (file_put_contents($root.'/in-job.tmp', $record) !== strlen($record)) {
+                throw new RuntimeException("Could not write the deferred job barrier [{$root}/in-job.tmp].");
+            }
+
+            if (! rename($root.'/in-job.tmp', $root.'/in-job')) {
+                throw new RuntimeException("Could not publish the deferred job barrier [{$root}/in-job].");
+            }
+
             $deadline = microtime(true) + 25.0;
 
             while (microtime(true) < $deadline) {
@@ -105,7 +116,13 @@ function relayDeferredKilledController(string $root, int $rowId, string $runId):
             usleep(10_000);
         }
 
-        $seen = json_decode((string) file_get_contents($root.'/in-job'), true);
+        $seen = json_decode((string) file_get_contents($root.'/in-job'), true, 512, JSON_THROW_ON_ERROR);
+        $pid = is_array($seen) ? ($seen['pid'] ?? null) : null;
+
+        if (! is_int($pid) || $pid <= 1 || $pid === getmypid()) {
+            throw new RuntimeException('The deferred job barrier holds no usable daemon pid: '.var_export($pid, true).'.');
+        }
+
         $row = DB::table('swarm_durable_outbox')->where('id', $rowId)->first();
         $run = DB::table('swarm_durable_runs')->where('run_id', $runId)->first(['execution_token', 'leased_until', 'next_step_index']);
 
@@ -115,7 +132,9 @@ function relayDeferredKilledController(string $root, int $rowId, string $runId):
         ];
         // The killed daemon fails the pool, so the parent reads this from the file.
         file_put_contents($root.'/observed', json_encode($observed));
-        posix_kill((int) $seen['pid'], SIGKILL);
+        if (! posix_kill($pid, SIGKILL)) {
+            throw new RuntimeException("Could not kill the relay daemon [{$pid}]: ".posix_strerror(posix_get_last_error()).'.');
+        }
 
         return $observed;
     };

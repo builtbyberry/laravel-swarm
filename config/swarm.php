@@ -928,8 +928,10 @@ return [
          *
          * Nothing is pushed eagerly on the sync or deferred drivers, or on a
          * failover connection whose push can reach either before a terminal
-         * member. Those rows stay with the relay, which runs each step inside its
-         * own cycle, so there the relay cadence governs delivery. Connection names
+         * member. These rows wait for the relay to push them. When a sync or
+         * deferred member accepts the push, the job runs inside the relay's drain.
+         * When a worker-backed member accepts it, a worker runs the job. There the
+         * relay cadence governs delivery. Connection names
          * are read as Laravel reads them ('' and '0' mean queue.default). The
          * background driver is still pushed eagerly.
          */

@@ -411,7 +411,7 @@ for what a reader of the table sees, and when.
 
 | Key | Type | Default | Env Var | Description |
 |-----|------|---------|---------|-------------|
-| `swarm.durable.queue.connection` | string\|null | `null` | `SWARM_DURABLE_QUEUE_CONNECTION` | Queue connection for durable advance jobs. `null` uses the application's default queue connection. |
+| `swarm.durable.queue.connection` | string\|null | `null` | `SWARM_DURABLE_QUEUE_CONNECTION` | Queue connection for durable advance jobs. `null` leaves the job's connection unset. See [Which connection a stored row's job goes to](maintenance.md#which-connection-a-stored-rows-job-goes-to). |
 | `swarm.durable.queue.name` | string\|null | `null` | `SWARM_DURABLE_QUEUE` | Queue name for durable advance jobs. |
 
 ### Durable Recovery
@@ -463,7 +463,7 @@ to a connection's configuration (an array with a `driver` key): a stored
 `redis.driver` (a driver string) or `failover.connections` (a list of names) is
 unknown; `tenant.fast` under a `tenant` group is a connection.
 
-If the relay cannot safely identify or isolate a deferred delivery, it stops the batch without running the job's deferred callback and throws `DeferredIsolationUnsupportedException`, which names the framework version and the queue connection Laravel sent the job to. Earlier successful rows are cleaned up under their reservation fence, and the run drains the other selected lanes before it fails. The affected and unprocessed rows are reclaimed after the reservation timeout, and the relay stops again on the same row until the cause is removed. See [When the relay stops on a deferred row](maintenance.md#when-the-relay-stops-on-a-deferred-row) for the recovery steps.
+If the relay cannot safely identify or isolate a deferred delivery, it stops the batch without running the job's deferred callback and throws `DeferredIsolationUnsupportedException`, which names the framework version and identifies the accepting queue connection when the push exposes it. Earlier successful rows are cleaned up under their reservation fence, and the run drains the other selected lanes before it fails. The affected and unprocessed rows are reclaimed after the reservation timeout, and the relay stops again on the same row until the cause is removed. See [When the relay stops on a deferred row](maintenance.md#when-the-relay-stops-on-a-deferred-row) for the recovery steps.
 
 | Key | Type | Default | Env Var | Description |
 |-----|------|---------|---------|-------------|
@@ -568,9 +568,11 @@ With the flag on:
 - Nothing is pushed eagerly on the `sync` or `deferred` queue drivers, or on a
   `failover` connection whose push can reach either of them: on `sync` a push
   would run the whole run inline, one step inside the next, and on `deferred` it
-  would wait for the end of the request or command. Those rows stay with the
-  relay, which runs each step inside its own cycle, so on these connections the
-  relay cadence governs delivery even with eager dispatch on. Size the
+  would wait for the end of the request or command. These rows wait for the
+  relay to push them. When a sync or deferred member accepts the push, the job
+  runs inside the relay's drain. When a worker-backed member accepts it, a
+  worker runs the job. On these connections the relay cadence governs delivery
+  even with eager dispatch on. Size the
   reservation timeout for the whole inline batch. A duplicate skips a step that
   another worker still leases or that has already advanced. A step that outlives
   its execution lease can run again.

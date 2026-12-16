@@ -744,34 +744,32 @@ class SwarmRelayCommand extends Command
             $startedAt = Carbon::now();
 
             try {
-                $result = $overlap->run($lane->leaseKey(), static function () use ($drain, $laneValue, &$batch): int {
+                $result = $overlap->run($lane->leaseKey(), static function () use ($drain, $laneValue, &$batch, &$stopped): int {
                     try {
                         $batch['results'][$laneValue] = $drain();
                     } catch (DeferredIsolationUnsupportedException $exception) {
-                        // The drain stopped at a deferred delivery it could not run safely;
-                        // keep what it did before stopping for the error evidence.
-                        $batch['results'][$laneValue] = $exception->result;
+                        if ($laneValue !== RelayLane::Durable->value) {
+                            throw $exception;
+                        }
 
-                        throw $exception;
+                        // The durable drain stopped at a deferred delivery it could not
+                        // run safely: keep what it did and the stop itself, and return
+                        // normally so the lane's lease is released as usual. The stopped
+                        // job cannot run while the other lanes drain: the outbox
+                        // disarmed its deferred handle.
+                        $batch['results'][$laneValue] = $exception->result;
+                        $stopped = $exception;
                     }
 
                     return self::SUCCESS;
                 });
-            } catch (DeferredIsolationUnsupportedException $exception) {
-                // The durable lane stopped (its lease is released). Drain the other
-                // selected lanes before rethrowing, so a deferred row cannot starve
-                // audit replay or callback delivery. The stopped job cannot run while
-                // they drain: the outbox disarmed its deferred handle.
-                $stopped = $exception;
-
-                continue;
             } catch (Throwable $exception) {
                 if ($stopped === null) {
                     throw $exception;
                 }
 
-                // A later lane failed after the durable stop: report it, and keep the
-                // stop as the run's error so its cause is not lost.
+                // A failure after the durable stop (a lease release, or a later lane):
+                // report it, and keep the stop as the run's error so its cause is not lost.
                 $this->safeReport($exception);
 
                 continue;
