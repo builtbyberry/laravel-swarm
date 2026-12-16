@@ -725,6 +725,12 @@ class SwarmRelayCommand extends Command
      * in-process deadline cannot interrupt a drain that hangs, so a batch that
      * outlives half its lease, or all of it, is reported instead (RDM-LEASE-RENEWAL).
      *
+     * A durable drain that stops at a deferred delivery it cannot run safely
+     * (DeferredIsolationUnsupportedException) keeps its partial result, releases its
+     * lease and lets the remaining lanes drain; the stop is rethrown after the last
+     * lane. A later lane that throws after the stop is reported, and the stop stays
+     * the error the caller sees.
+     *
      * @param  array<string, Closure(): (DrainResult|AuditDrainResult|CallbackDrainResult)>  $drainers
      * @param  RelayBatch  $batch
      * @param  Closure(RelayLane): void  $onContended

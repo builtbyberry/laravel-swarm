@@ -71,7 +71,7 @@ interface DurableOutbox
      * The bundled DatabaseDurableOutbox runs a step pushed to a `deferred` queue
      * connection inside the drain. When it cannot safely identify or isolate that
      * delivery on the installed Laravel, it stops instead of returning, without
-     * running that job: earlier successful rows are deleted under their reservation
+     * running that job's deferred callback (it disarms it): earlier successful rows are deleted under their reservation
      * fence, the affected row and every later claimed row keep their reservations
      * (reclaimable after the reservation timeout), and the exception carries the
      * partial counters (`result`), the entry (`entryId`) and the queue connection

@@ -384,7 +384,7 @@ worker-backed connection. The relay runs each `deferred` step inside its drain, 
 the slowest step, or lower `--limit`.
 
 If the installed `DeferredCallbackCollection` does not keep its callbacks the way the
-relay isolates them with, the relay stops the batch without running the job and throws
+relay isolates them with, the relay stops the batch without running the job's deferred callback and throws
 `DeferredIsolationUnsupportedException`, naming the framework version and the queue
 connection Laravel sent the job to. The run drains the other selected lanes before it fails.
 Earlier successes of the batch are deleted while the relay still owns their reservations

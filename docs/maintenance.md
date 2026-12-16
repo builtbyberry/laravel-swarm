@@ -477,7 +477,8 @@ On a `deferred` durable connection the relay runs each step inside its own drain
 apart from the application's other `defer()` callbacks. If the installed
 `laravel/framework`, or a custom `DeferredCallbackCollection` binding or
 subclass, does not let it do that safely, the relay stops instead of delivering
-the row, and it does not run the job. It reports
+the row. It does not run the job's deferred callback, and it disarms that
+callback so nothing later in the process runs it either. It reports
 `DeferredIsolationUnsupportedException`. The message starts `swarm:relay cannot
 safely deliver deferred outbox entry` and names the framework version, the
 reason (with the collection class where one is involved) and the queue
@@ -513,11 +514,12 @@ This is the one place these docs describe the routing. Use it when you have
 rows on `deferred` but no exception naming their connection. Laravel picks the
 connection when the relay pushes the job, in this order:
 
-1. For a queued resume, a non-empty
-   `swarm.queue.hierarchical_parallel.resume.connection` replaces the row's
-   stored connection, and a non-empty `swarm.queue.hierarchical_parallel.resume.name`
-   replaces its stored queue name.
-2. A stored connection name (other than `''` or `'0'`, which store no name) is
+1. For a queued resume, any `swarm.queue.hierarchical_parallel.resume.connection`
+   other than `null` replaces the row's stored connection, and any
+   `swarm.queue.hierarchical_parallel.resume.name` other than `null` replaces its
+   stored queue name. An empty override (`''` or `'0'`) replaces the stored value
+   with none.
+2. The effective connection name (other than `''` or `'0'`, which mean none) is
    the job's own connection, and Laravel uses it.
 3. Otherwise the job has no connection of its own. If a `Queue::route()` entry
    matches the job, by its class, a parent class, an interface it implements or a
@@ -528,6 +530,9 @@ connection when the relay pushes the job, in this order:
    effective queue from step 1. An empty queue name leaves the job's queue unset,
    so no forward applies. When the forward names a connection, Laravel uses it.
 5. Otherwise Laravel uses `queue.default`.
+6. If the connection from steps 2 to 5 is a failover connection, the job goes
+   to the first of its members whose push does not throw. That member is the
+   `deferred` connection to repoint.
 
 #### Rolling deploys
 

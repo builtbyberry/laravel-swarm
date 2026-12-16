@@ -463,7 +463,7 @@ to a connection's configuration (an array with a `driver` key): a stored
 `redis.driver` (a driver string) or `failover.connections` (a list of names) is
 unknown; `tenant.fast` under a `tenant` group is a connection.
 
-If the relay cannot safely identify or isolate a deferred delivery, it stops the batch without running the job and throws `DeferredIsolationUnsupportedException`, which names the framework version and the queue connection Laravel sent the job to. Earlier successful rows are cleaned up under their reservation fence, and the run drains the other selected lanes before it fails. The affected and unprocessed rows are reclaimed after the reservation timeout, and the relay stops again on the same row until the cause is removed. See [When the relay stops on a deferred row](maintenance.md#when-the-relay-stops-on-a-deferred-row) for the recovery steps.
+If the relay cannot safely identify or isolate a deferred delivery, it stops the batch without running the job's deferred callback and throws `DeferredIsolationUnsupportedException`, which names the framework version and the queue connection Laravel sent the job to. Earlier successful rows are cleaned up under their reservation fence, and the run drains the other selected lanes before it fails. The affected and unprocessed rows are reclaimed after the reservation timeout, and the relay stops again on the same row until the cause is removed. See [When the relay stops on a deferred row](maintenance.md#when-the-relay-stops-on-a-deferred-row) for the recovery steps.
 
 | Key | Type | Default | Env Var | Description |
 |-----|------|---------|---------|-------------|
