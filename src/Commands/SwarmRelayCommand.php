@@ -13,6 +13,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\CallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
 use BuiltByBerry\LaravelSwarm\Enums\DurableDispatchType;
 use BuiltByBerry\LaravelSwarm\Enums\RelayLane;
+use BuiltByBerry\LaravelSwarm\Exceptions\DeferredIsolationUnsupportedException;
 use BuiltByBerry\LaravelSwarm\Responses\AuditDrainResult;
 use BuiltByBerry\LaravelSwarm\Responses\CallbackDrainResult;
 use BuiltByBerry\LaravelSwarm\Responses\DrainResult;
@@ -173,9 +174,12 @@ class SwarmRelayCommand extends Command
           shorten the sleep. A held lane is skipped for that cycle only.
 
           Prefer a daemon when you want sub-minute polling without a framework boot
-          per tick. With eager dispatch on, a schedule entry every minute is
-          usually enough and needs no process supervisor. Do not also schedule
-          swarm:relay for the same lanes beside a daemon.
+          per tick. With eager dispatch on, on connections that eagerly push steps
+          and branches, a schedule entry every minute is usually enough and needs
+          no process supervisor. The relay still delivers every continuation on a
+          sync or deferred connection (it runs each one inside its drain) and every
+          queued hierarchical resume, so there its cadence governs delivery. Do not
+          also schedule swarm:relay for the same lanes beside a daemon.
 
           Stopping. SIGTERM or SIGINT lets the current cycle finish (every
           remaining selected lane's batch and its reporting), then exits 0; a stop
@@ -730,7 +734,15 @@ class SwarmRelayCommand extends Command
             $startedAt = Carbon::now();
 
             $result = $overlap->run($lane->leaseKey(), static function () use ($drain, $laneValue, &$batch): int {
-                $batch['results'][$laneValue] = $drain();
+                try {
+                    $batch['results'][$laneValue] = $drain();
+                } catch (DeferredIsolationUnsupportedException $exception) {
+                    // The drain stopped at a deferred delivery it could not run safely;
+                    // keep what it did before stopping for the error evidence.
+                    $batch['results'][$laneValue] = $exception->result;
+
+                    throw $exception;
+                }
 
                 return self::SUCCESS;
             });

@@ -17,6 +17,7 @@ use BuiltByBerry\LaravelSwarm\Jobs\ResumeNativeInputQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\ResumeQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Support\NativeInputManifest;
 use Illuminate\Container\Container;
+use Illuminate\Contracts\Bus\Dispatcher as BusDispatcher;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Foundation\Bus\PendingDispatch;
 
@@ -80,10 +81,66 @@ class DurableJobDispatcher
 
     public function dispatchQueuedResumeById(string $runId, ?string $connection = null, ?string $queue = null): void
     {
-        $connection = $this->config->get('swarm.queue.hierarchical_parallel.resume.connection') ?? $connection;
-        $queue = $this->config->get('swarm.queue.hierarchical_parallel.resume.name') ?? $queue;
+        [$connection, $queue] = $this->queuedResumeRoute($connection, $queue);
         $dispatch = new PendingDispatch($this->makeQueuedResumeJob($runId, $connection, $queue));
         unset($dispatch);
+    }
+
+    /**
+     * Push a step job for the database relay and return what the accepting queue's
+     * push() returned: the job is built exactly as dispatchStep() builds it. On the
+     * deferred driver that result is the DeferredCallback Laravel registered, which
+     * the relay runs inside its own cycle before it deletes the row. Ordinary direct
+     * recovery still uses dispatchStep().
+     */
+    public function pushStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): mixed
+    {
+        return $this->push($this->makeStepJob($runId, $stepIndex, $connection, $queue));
+    }
+
+    /**
+     * Push a branch job for the database relay and return the accepting queue's push
+     * result; see pushStep().
+     */
+    public function pushBranch(string $runId, string $branchId, ?string $connection = null, ?string $queue = null): mixed
+    {
+        return $this->push($this->makeBranchJob($runId, $branchId, $connection, $queue));
+    }
+
+    /**
+     * Push a queued hierarchical resume job for the database relay, routed as
+     * dispatchQueuedResumeById() routes it, and return the accepting queue's push
+     * result; see pushStep().
+     */
+    public function pushQueuedResumeById(string $runId, ?string $connection = null, ?string $queue = null): mixed
+    {
+        [$connection, $queue] = $this->queuedResumeRoute($connection, $queue);
+
+        return $this->push($this->makeQueuedResumeJob($runId, $connection, $queue));
+    }
+
+    /**
+     * The connection and queue a queued resume job is pushed on: the configured
+     * resume override when there is one, otherwise the run's own.
+     *
+     * @return array{0: mixed, 1: mixed}
+     */
+    private function queuedResumeRoute(?string $connection, ?string $queue): array
+    {
+        return [
+            $this->config->get('swarm.queue.hierarchical_parallel.resume.connection') ?? $connection,
+            $this->config->get('swarm.queue.hierarchical_parallel.resume.name') ?? $queue,
+        ];
+    }
+
+    /**
+     * Dispatch the job through the bus resolved at call time, as PendingDispatch
+     * does, and return its result: the accepting queue's push() result when the bus
+     * queues it.
+     */
+    private function push(object $job): mixed
+    {
+        return Container::getInstance()->make(BusDispatcher::class)->dispatch($job);
     }
 
     public function makeStepJob(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null, ?int $outboxEntryId = null): AdvanceDurableSwarm

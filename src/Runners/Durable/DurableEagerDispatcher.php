@@ -74,8 +74,9 @@ class DurableEagerDispatcher
      * dispatch. Never on a connection that can run the job inline (runsInProcess()):
      * a push there would run every step nested inside the previous one and inside
      * whatever request committed it. Those entries stay plain relay entries, exactly
-     * as with the flag off. The deferred and background drivers are pushed as on any
-     * other connection.
+     * as with the flag off. The deferred driver is one of them: its push runs the job
+     * in the pushing process, so its entries are left to the relay, which runs each one
+     * inside its own drain. The background driver is pushed as on any other connection.
      */
     public function directFor(?string $queueConnection): bool
     {
@@ -83,23 +84,21 @@ class DurableEagerDispatcher
     }
 
     /**
-     * Whether a job pushed on this queue connection (null: queue.default) can run
-     * inline and the relay would deliver its row instead: the connection's driver is
-     * sync, or it is a failover connection whose push can fall through to a sync
-     * connection. A failover push tries its connections in order and moves on only
+     * Whether a job pushed on this queue connection (null: queue.default) runs in the
+     * pushing process and the relay would deliver its row instead: the connection's
+     * driver is sync or deferred, or it is a failover connection whose push can fall
+     * through to one. A failover push tries its connections in order and moves on only
      * when one throws, so the walk stops at a member whose push does not throw: one
-     * on the deferred, background or null driver (or a nested failover that reaches
-     * one first) ends the chain there, and a sync member after it is never reached.
+     * on the background or null driver (or a nested failover that reaches one first)
+     * ends the chain there, and a sync or deferred member after it is never reached.
      * A member that cannot be resolved (missing or malformed config) throws in
      * Laravel too, so the walk moves past it.
      *
-     * A connection name the relay would refuse (DatabaseDurableOutbox compares the
-     * stored name strictly against the queue.connections keys, so `'1'` never
-     * matches, nor `''` unless a literal `''` key is configured) is answered false: a relay row for it would be discarded. Every
-     * other name is read as QueueManager reads it: an enum by its value, anything
-     * falsy as queue.default, then by its string form, and `null` always as the null
-     * driver. Decided from configuration alone, without resolving a queue, walking
-     * iteratively and looking each connection up once. A driver registered with
+     * Every name is read as QueueManager reads it, as the relay reads a stored name:
+     * an enum by its value, anything falsy as queue.default, then by its string form,
+     * and `null` always as the null driver. Decided from configuration alone, without
+     * resolving a queue, walking iteratively and looking each connection up once. A
+     * driver registered with
      * Queue::extend() is not recognised here, whatever queue it builds, and neither is
      * a Queue::route() or Queue::forward() that sends a job without its own
      * connection elsewhere.
@@ -109,11 +108,6 @@ class DurableEagerDispatcher
         // A config read that throws (a malformed queue config) leaves the push eager, as
         // before this check: classification never fails the checkpoint.
         try {
-            if ($queueConnection !== null
-                && ! in_array($queueConnection, array_keys((array) $this->config->get('queue.connections', [])), true)) {
-                return false;
-            }
-
             $visited = [];
             [$root, $members] = $this->classifyConnection($queueConnection, $visited);
 
@@ -161,10 +155,10 @@ class DurableEagerDispatcher
         }
     }
 
-    /** runsInProcess(): a sync connection, whose push runs the job inline. */
+    /** runsInProcess(): a sync or deferred connection, whose push runs the job in the pushing process. */
     private const INLINE = 'inline';
 
-    /** runsInProcess(): a push that does not throw (deferred, background, null), ending a failover chain. */
+    /** runsInProcess(): a push that does not throw (background, null), ending a failover chain. */
     private const TERMINAL = 'terminal';
 
     /** runsInProcess(): a failover connection, whose members are walked in order. */
@@ -219,11 +213,11 @@ class DurableEagerDispatcher
 
         $driver = $connection['driver'] ?? null;
 
-        if ($driver === 'sync') {
+        if ($driver === 'sync' || $driver === 'deferred') {
             return [self::INLINE, []];
         }
 
-        if (in_array($driver, ['deferred', 'background', 'null'], true)) {
+        if (in_array($driver, ['background', 'null'], true)) {
             return [self::TERMINAL, []];
         }
 

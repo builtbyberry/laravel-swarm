@@ -117,7 +117,7 @@ class DurableStepAdvancer
         // the lease: the durable lease is that run's coordination lease, and taking it
         // would run the continuation on the wrong path beside its own. The entry it was
         // pushed for directly is settled so the relay does not deliver it again; a relay
-        // push carries none, its row already gone.
+        // push carries no entry id and leaves cleanup to the relay.
         if ($this->runs->isQueueHierarchicalParallel($run)) {
             $this->ignoreQueueHierarchicalAdvance($run, $expectedStepIndex, $outboxEntryId);
 
