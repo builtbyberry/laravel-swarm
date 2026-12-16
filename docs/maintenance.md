@@ -328,12 +328,16 @@ cycle and sleeps between cycles, so a fast polling cadence no longer costs a
 framework boot per tick.
 
 **Choosing daemon or schedule.** With
-[eager dispatch](configuration.md#durable-eager-dispatch) on, steps reach the
-queue as they commit and the relay is only the recovery sweep: an
-`everyMinute()` schedule entry is enough and needs no process supervisor. Run
-the daemon when you still want sub-minute polling — for example to deliver
-terminal callbacks or replay audit evidence within seconds, or because eager
-dispatch is off — without paying for a boot every second. An idle daemon
+[eager dispatch](configuration.md#durable-eager-dispatch) on, steps on
+connections that eagerly push steps and branches reach the queue as they commit
+and the relay is only their recovery sweep: an `everyMinute()` schedule entry is
+enough and needs no process supervisor. The relay still delivers `sync` and
+`deferred` continuations, running each inside its own cycle, and queued
+hierarchical join resumes remain relay-driven, so for those the relay cadence
+governs delivery. Run the daemon when you still want sub-minute polling — for
+example to deliver terminal callbacks or replay audit evidence within seconds,
+for `sync` or `deferred` continuations, or because eager dispatch is off —
+without paying for a boot every second. An idle daemon
 still polls: every selected lane takes and releases its lease and runs one
 empty claim query about every `max_sleep_ms` (3 s by default), around twenty
 times the load of an `everyMinute()` entry. Raise `max_sleep_ms` or narrow
@@ -495,8 +499,9 @@ By default `swarm:relay` must run — on a schedule, or continuously as a
 [daemon](#daemon-relay) — at least as frequently as you want checkpointed
 steps to advance. Do not schedule it more often than every minute to make steps
 start sooner: turn on [eager dispatch](configuration.md#durable-eager-dispatch)
-instead, which queues each step as its checkpoint commits, and keep the relay on
-`everyMinute()` as the recovery sweep. The default limit is 100 rows per run;
+instead, which queues each step as its checkpoint commits on connections that
+eagerly push steps and branches, and keep the relay on `everyMinute()` as the
+recovery sweep there. Eager dispatch shortens step and branch latency on connections that eagerly push them. With `sync`, `deferred`, or a failover path that can reach either before a terminal member, relay cadence governs delivery. Queued hierarchical join resumes also wait for the relay. The default limit is 100 rows per run;
 pass `--limit` to tune, or `--drain-until-empty` to clear a backlog in a single
 invocation. Without the relay scheduled, durable runs stall at the first step
 (with eager dispatch on, only lost pushes and relay-driven work stall, and
@@ -535,8 +540,8 @@ state change itself, so it commits the release and the continuation's outbox row
 together, like every other join release. Its queued-hierarchical resume is pushed
 by the next relay run, like normal queued-hierarchical join releases. Its
 step-durable continuation is pushed after commit when eager dispatch is enabled
-on a connection eager dispatch pushes to (not the `sync` driver or a failover
-chain that can reach a `sync` connection; see
+on a connection that eagerly pushes steps and branches (not the `sync` or
+`deferred` drivers or a failover chain that can reach either; see
 [Durable Eager Dispatch](configuration.md#durable-eager-dispatch)); otherwise it
 also waits for the relay. A failed eager
 push leaves the reserved row for the relay after the reservation timeout.

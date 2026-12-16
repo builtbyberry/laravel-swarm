@@ -358,6 +358,48 @@ so it lists those too. Decide for each one whether to cancel it (`swarm:cancel`)
 it again from your application. The package has no supported command that releases such a
 run. There is no migration and no setting.
 
+### The relay runs `deferred` steps in its own cycle (#705)
+
+`swarm:relay` now runs a step, branch or queued hierarchical resume routed to a
+`deferred` queue connection inside its drain, apart from your application's other
+`defer()` callbacks, and deletes the outbox row only after the job has run. Before, it
+deleted the row as soon as the callback was registered, and the job usually ran only when
+the command completed successfully: at daemon exit, never after a failing one-shot run,
+and not at all if the process was killed. Stored connection names are now read as Laravel
+reads them, by the relay and by `swarm:health`: `''` and `'0'` mean `queue.default`,
+`'null'` is the null driver, and a connection the queue manager has already resolved is
+used after its configuration is removed. With `swarm.durable.eager_dispatch` on, steps
+and branches on `deferred` (or a failover chain that can reach it before a terminal
+member) are no longer pushed eagerly; the relay delivers them, so its cadence governs
+delivery there. The `background` driver is unchanged (#738).
+
+If the installed `DeferredCallbackCollection` does not keep its callbacks the way the
+relay isolates them with, the relay stops the batch with
+`DeferredIsolationUnsupportedException`, naming the framework version. Earlier rows of
+the batch are cleaned up; the affected and later rows are reclaimed after
+`swarm.durable.relay.reservation_timeout_seconds`.
+
+**A subclass of `DatabaseDurableOutbox` that overrides `dispatchEntry()`.** The protected
+signature is now
+
+```php
+protected function dispatchEntry(object $entry, DurableJobDispatcher $jobs, ?QueueManager $queues): mixed
+```
+
+(it was `dispatchEntry(object $entry, array $knownConnections, DurableJobDispatcher $jobs): void`).
+Validate a stored connection name with `QueueConnectionName::unresolvable()` instead of
+the removed list of known connections. An override must return the bus push result of the
+accepting queue (a `DeferredCallback` on `deferred`); otherwise the relay cannot run that
+step in its cycle, and on `deferred` the job waits for the end of the command as before.
+
+**A custom `DurableJobDispatcher` that intercepted relay pushes.** The relay now calls
+`pushStep()`, `pushBranch()` and `pushQueuedResumeById()`, which return the push result,
+instead of `dispatchStep()`, `dispatchBranch()` and `dispatchQueuedResumeById()`. Move a
+relay override to the `push*` method; ordinary direct recovery still uses `dispatch*`.
+Observe eager on-commit pushes with `Queue::fake()`.
+
+No migration and no new setting.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0

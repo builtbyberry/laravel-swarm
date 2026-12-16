@@ -440,6 +440,22 @@ adaptively between cycles. It requires `pcntl`, stops gracefully on `SIGTERM`,
 [Daemon relay](maintenance.md#daemon-relay) for choosing between the two, a
 Supervisor example, and deploy guidance.
 
+On the `sync` and `deferred` queue drivers, and on a `failover` connection that
+reaches one of them, the relay runs each step or branch inside its own drain.
+On `deferred`, it runs the pushed job apart from the application's other
+`defer()` callbacks, which stay pending, and deletes the row only after the job
+has run. Size the reservation timeout for the whole inline batch. A duplicate
+skips a step that another worker still leases or that has already advanced. A
+step that outlives its execution lease can run again.
+
+The relay reads a stored queue connection name as Laravel does: `''` and `'0'`
+mean `queue.default`, `'null'` is the null driver, and a connection the queue
+manager has already resolved is used even after its configuration is removed.
+Only a name the relay can neither configure nor find already connected is
+reported, skipped and deleted.
+
+If the relay cannot safely identify or isolate a deferred delivery, it stops the batch and reports the framework version. Earlier successful rows are cleaned up under their reservation fence. The affected and unprocessed rows can be reclaimed after the reservation timeout. Restore a supported collection before restarting the relay.
+
 | Key | Type | Default | Env Var | Description |
 |-----|------|---------|---------|-------------|
 | `swarm.durable.relay.reservation_timeout_seconds` | int | `60` | `SWARM_DURABLE_RELAY_RESERVATION_TIMEOUT_SECONDS` | How long a relay worker's claim on an outbox entry is valid. Entries whose `reserved_at` is older than this are treated as abandoned and become eligible for re-claim by the next relay run. |
@@ -492,7 +508,10 @@ By default a durable step or branch reaches the queue only when `swarm:relay`
 drains its outbox row, so the time between one step finishing and the next one
 starting is bounded by the relay schedule. Do not schedule the relay every
 second to shorten that: turn on eager dispatch instead and keep the relay on
-`everyMinute()`.
+`everyMinute()` as the recovery sweep on connections that eagerly push steps
+and branches.
+
+Eager dispatch shortens step and branch latency on connections that eagerly push them. With `sync`, `deferred`, or a failover path that can reach either before a terminal member, relay cadence governs delivery. Queued hierarchical join resumes also wait for the relay.
 
 | Key | Type | Default | Env Var | Description |
 |-----|------|---------|---------|-------------|
@@ -534,19 +553,22 @@ With the flag on:
 - `queue()` `multi_worker` hierarchical runs get their branches pushed on commit,
   but the job that resumes the run after the branches join is still delivered by
   the relay, so those runs keep up to one relay interval at the join.
-- Nothing is pushed eagerly on the `sync` queue driver, or on a `failover`
-  connection whose push can fall through to a `sync` connection: a push there
-  would run the whole run inline, one step inside the next. Those rows stay with
-  the relay. A failover push tries its `connections` in order and moves on only
-  when one throws, so a `deferred`, `background` or `null` member (whose push
-  does not throw) ends the chain, and a `sync` member after it keeps the push
-  eager. Connection names are read as Laravel reads them. A connection name the
-  relay would not accept (one that is not a `queue.connections` key as stored,
-  such as `'1'`, or `''` unless a literal `''` key is configured) is pushed eagerly, whatever its driver, since the relay
-  would discard its row.
-- The `deferred` and `background` drivers are still pushed eagerly: the job runs
-  in the application after the response (in a process started after it, on
-  `background`), not on a worker.
+- Nothing is pushed eagerly on the `sync` or `deferred` queue drivers, or on a
+  `failover` connection whose push can reach either of them: on `sync` a push
+  would run the whole run inline, one step inside the next, and on `deferred` it
+  would wait for the end of the request or command. Those rows stay with the
+  relay, which runs each step inside its own cycle, so on these connections the
+  relay cadence governs delivery even with eager dispatch on. Size the
+  reservation timeout for the whole inline batch. A duplicate skips a step that
+  another worker still leases or that has already advanced. A step that outlives
+  its execution lease can run again.
+- A failover push tries its `connections` in order and moves on only when one
+  throws, so a `background` or `null` member (whose push does not throw) ends
+  the chain, and a `sync` or `deferred` member after it keeps the push eager.
+  Connection names are read as Laravel reads them, as in
+  [Durable Relay](#durable-relay).
+- The `background` driver is still pushed eagerly: the job runs in a process
+  started after the response, not on a worker.
 - A driver registered with `Queue::extend()` is not recognised, whatever queue
   it builds, and neither is a `Queue::route()` or `Queue::forward()` that sends a
   job without its own connection elsewhere.

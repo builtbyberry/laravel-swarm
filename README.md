@@ -701,6 +701,7 @@ Use [Persistence And History](https://github.com/builtbyberry/laravel-swarm/blob
 - Schedule `swarm:relay` every minute for durable execution, the audit outbox,
   and terminal workflow callbacks. One schedule covers all three lanes; for
   faster durable steps turn on eager dispatch rather than running it more often.
+  Eager dispatch shortens step and branch latency on connections that eagerly push them. With `sync`, `deferred`, or a failover path that can reach either before a terminal member, relay cadence governs delivery. Queued hierarchical join resumes also wait for the relay.
   Without it, durable runs stall after the first step (with eager dispatch on,
   only lost pushes and relay-driven work), queued audit failures accumulate
   without retry, and enabled terminal callbacks remain pending. Use
