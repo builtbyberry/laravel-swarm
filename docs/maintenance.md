@@ -471,6 +471,25 @@ meets the daemon's lease exits 1 and records `contended_lanes` (or
 `skipped_overlap`); that is expected, so keep the overlap to a tick or two and
 expect those exits if you alert on the scheduled command's exit code.
 
+**When the relay stops on a deferred row.** On a `deferred` durable connection
+the relay runs each step inside its own drain, apart from the application's
+other `defer()` callbacks. If the installed `laravel/framework`, or a custom
+`DeferredCallbackCollection` binding or subclass, does not let it do that
+safely, it stops instead of delivering the row: the command exits 1 (a daemon
+stops with reason `error`) and reports `DeferredIsolationUnsupportedException`,
+whose message starts `swarm:relay cannot safely deliver deferred outbox entry`
+and names the framework version, the reason and, where one is involved, the
+collection class. Earlier rows of that batch were delivered and deleted; the
+affected row and the rest of the batch stay reserved. After
+`swarm.durable.relay.reservation_timeout_seconds` the next run reclaims them and
+stops again on the same row, so durable runs on that connection stay stalled,
+and because the durable lane drains first, a bare `swarm:relay` run does not
+reach the audit and callback lanes either. To recover, run a `laravel/framework`
+version the relay supports (pin back or upgrade it), remove the custom
+`DeferredCallbackCollection` binding or subclass, or move
+`swarm.durable.queue.connection` to a worker-backed driver. Until then, drain
+the other lanes on their own with `swarm:relay --type=audit --type=callback`.
+
 #### Rolling deploys
 
 During a rolling deploy, processes still on the previous release take the old
@@ -501,11 +520,15 @@ steps to advance. Do not schedule it more often than every minute to make steps
 start sooner: turn on [eager dispatch](configuration.md#durable-eager-dispatch)
 instead, which queues each step as its checkpoint commits on connections that
 eagerly push steps and branches, and keep the relay on `everyMinute()` as the
-recovery sweep there. Eager dispatch shortens step and branch latency on connections that eagerly push them. With `sync`, `deferred`, or a failover path that can reach either before a terminal member, relay cadence governs delivery. Queued hierarchical join resumes also wait for the relay. The default limit is 100 rows per run;
-pass `--limit` to tune, or `--drain-until-empty` to clear a backlog in a single
-invocation. Without the relay scheduled, durable runs stall at the first step
-(with eager dispatch on, only lost pushes and relay-driven work stall, and
-`swarm:health --durable` reports them after twice the reservation timeout).
+recovery sweep there. Eager dispatch shortens step and branch latency on
+connections that eagerly push them. With `sync`, `deferred`, or a failover path
+that can reach either before a terminal member, relay cadence governs delivery.
+Queued hierarchical join resumes also wait for the relay. The default limit is
+100 rows per run; pass `--limit` to tune, or `--drain-until-empty` to clear a
+backlog in a single invocation. Without the relay scheduled, durable runs stall
+at the first step (with eager dispatch on, only lost pushes and relay-driven
+work stall, except on `sync` and `deferred`, where every step and branch does,
+and `swarm:health --durable` reports them after twice the reservation timeout).
 A scheduled relay can take a lane between a manual `--drain-until-empty` run's
 batches, which skips that lane for the rest of the run and exits non-zero:
 select the backlogged lane with `--type` or pause its schedule entry, and re-run

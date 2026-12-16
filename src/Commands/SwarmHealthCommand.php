@@ -331,7 +331,7 @@ class SwarmHealthCommand extends Command
         $flag = (bool) $config->get('swarm.durable.eager_dispatch', false);
         $configured = $config->get('swarm.durable.queue.connection');
         // A falsy name ('' or '0') means queue.default, as QueueManager reads it.
-        $queueConnection = is_string($configured) && $configured !== '' && $configured !== '0' ? $configured : null;
+        $queueConnection = QueueConnectionName::normalize(is_string($configured) ? $configured : null);
         $connectionName = $queueConnection ?? (string) $config->get('queue.default', 'sync');
         // Classified from the name a run stores, as the runtime classifies it.
         $eager = $app->make(DurableEagerDispatcher::class)->directFor(is_string($configured) ? $configured : null);

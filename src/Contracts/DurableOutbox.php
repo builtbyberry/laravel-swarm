@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace BuiltByBerry\LaravelSwarm\Contracts;
 
 use BuiltByBerry\LaravelSwarm\Enums\DurableDispatchType;
+use BuiltByBerry\LaravelSwarm\Exceptions\DeferredIsolationUnsupportedException;
 use BuiltByBerry\LaravelSwarm\Responses\DrainResult;
 
 interface DurableOutbox
@@ -67,8 +68,17 @@ interface DurableOutbox
      *                 reservation timeout, or a pushed job that found nothing to do).
      *                 reclaimed minus reclaimedDirect is the relay-health signal.
      *
+     * The bundled DatabaseDurableOutbox runs a step pushed to a `deferred` queue
+     * connection inside the drain. When it cannot safely identify or isolate that
+     * delivery on the installed Laravel, it stops instead of returning: earlier
+     * successful rows are deleted under their reservation fence, the affected row and
+     * every later claimed row keep their reservations (reclaimable after the
+     * reservation timeout), and the exception's `result` carries the partial counters.
+     *
      * @param  array<DurableDispatchType>  $types  Restrict to these types; empty means all.
      * @param  int  $limit  Maximum rows to claim per call. Values < 1 return an empty DrainResult immediately.
+     *
+     * @throws DeferredIsolationUnsupportedException
      */
     public function drain(array $types = [], int $limit = 100): DrainResult;
 }

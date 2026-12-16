@@ -134,9 +134,14 @@ class DurableJobDispatcher
     }
 
     /**
-     * Dispatch the job through the bus resolved at call time, as PendingDispatch
-     * does, and return its result: the accepting queue's push() result when the bus
-     * queues it.
+     * Dispatch the job through the bus resolved at call time, as PendingDispatch's
+     * destructor does, and return its result: the accepting queue's push() result
+     * when the bus queues it. It does not go through PendingDispatch, so it skips
+     * PendingDispatch's ShouldBeUnique lock and after-response handling. That is
+     * equivalent only while the jobs pushed here (AdvanceDurableSwarm,
+     * AdvanceDurableBranch, ResumeQueuedHierarchicalSwarm and their native-input
+     * subclasses) are plain ShouldQueue jobs; a test pins that they are not
+     * ShouldBeUnique.
      */
     private function push(object $job): mixed
     {

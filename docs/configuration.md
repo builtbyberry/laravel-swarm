@@ -444,17 +444,22 @@ On the `sync` and `deferred` queue drivers, and on a `failover` connection that
 reaches one of them, the relay runs each step or branch inside its own drain.
 On `deferred`, it runs the pushed job apart from the application's other
 `defer()` callbacks, which stay pending, and deletes the row only after the job
-has run. Size the reservation timeout for the whole inline batch. A duplicate
-skips a step that another worker still leases or that has already advanced. A
-step that outlives its execution lease can run again.
+has run. Size the reservation timeout for the whole inline batch: keep
+`swarm.durable.relay.reservation_timeout_seconds` (default `60`) above `--limit`
+times the slowest inline step, or lower `--limit` for these connections (see
+[Concurrent relays](#concurrent-relays)). A duplicate skips a step that another
+worker still leases or that has already advanced. A step that outlives its
+execution lease can run again.
 
 The relay reads a stored queue connection name as Laravel does: `''` and `'0'`
 mean `queue.default`, `'null'` is the null driver, and a connection the queue
 manager has already resolved is used even after its configuration is removed.
 Only a name the relay can neither configure nor find already connected is
-reported, skipped and deleted.
+reported, skipped and deleted. A name containing a dot must be a key of
+`queue.connections` itself: a stored `redis.driver`, which Laravel's
+dot-notation lookup would follow into the `redis` entry, is treated as unknown.
 
-If the relay cannot safely identify or isolate a deferred delivery, it stops the batch and reports the framework version. Earlier successful rows are cleaned up under their reservation fence. The affected and unprocessed rows can be reclaimed after the reservation timeout. Restore a supported collection before restarting the relay.
+If the relay cannot safely identify or isolate a deferred delivery, it stops the batch and reports the framework version. Earlier successful rows are cleaned up under their reservation fence. The affected and unprocessed rows can be reclaimed after the reservation timeout. Restore a supported collection before restarting the relay. The relay throws `DeferredIsolationUnsupportedException` (its `result` carries the partial counts) and stops again on the same row after each reservation timeout until the cause is removed; see [When the relay stops on a deferred row](maintenance.md#daemon-relay) for the recovery steps and how to keep the audit and callback lanes draining meanwhile.
 
 | Key | Type | Default | Env Var | Description |
 |-----|------|---------|---------|-------------|
@@ -511,7 +516,10 @@ second to shorten that: turn on eager dispatch instead and keep the relay on
 `everyMinute()` as the recovery sweep on connections that eagerly push steps
 and branches.
 
-Eager dispatch shortens step and branch latency on connections that eagerly push them. With `sync`, `deferred`, or a failover path that can reach either before a terminal member, relay cadence governs delivery. Queued hierarchical join resumes also wait for the relay.
+Eager dispatch shortens step and branch latency on connections that eagerly
+push them. With `sync`, `deferred`, or a failover path that can reach either
+before a terminal member, relay cadence governs delivery. Queued hierarchical
+join resumes also wait for the relay.
 
 | Key | Type | Default | Env Var | Description |
 |-----|------|---------|---------|-------------|

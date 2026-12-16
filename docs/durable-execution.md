@@ -97,7 +97,10 @@ for the full relay reference, including how to recover from a queue outage.
 By default each step waits for the next relay run before it is queued, so steps
 start at most once per relay interval. For real-time workflows, turn on
 [eager dispatch](#eager-dispatch) rather than scheduling the relay more often.
-Eager dispatch shortens step and branch latency on connections that eagerly push them. With `sync`, `deferred`, or a failover path that can reach either before a terminal member, relay cadence governs delivery. Queued hierarchical join resumes also wait for the relay.
+Eager dispatch shortens step and branch latency on connections that eagerly
+push them. With `sync`, `deferred`, or a failover path that can reach either
+before a terminal member, relay cadence governs delivery. Queued hierarchical
+join resumes also wait for the relay.
 
 Instead of the schedule entry, the relay can run as one long-lived process under a
 supervisor: `php artisan swarm:relay --daemon`. Use one or the other for a lane,
@@ -1151,8 +1154,11 @@ that wrote its outbox row commits, so a run no longer waits for the relay betwee
 steps. The job deletes its own outbox row once it acquires its lease, and the relay
 only picks up rows whose push was lost. Keep `swarm:relay` scheduled
 `everyMinute()`: on connections that eagerly push steps and branches, it is the
-recovery path, not the delivery path. Eager dispatch shortens step and branch latency on connections that eagerly push them. With `sync`, `deferred`, or a failover path that can reach either before a terminal member, relay cadence governs delivery. Queued hierarchical join resumes also wait for the relay. On `sync` and `deferred` the
-relay runs each step inside its own cycle; see
+recovery path, not the delivery path. Eager dispatch shortens step and branch
+latency on connections that eagerly push them. With `sync`, `deferred`, or a
+failover path that can reach either before a terminal member, relay cadence
+governs delivery. Queued hierarchical join resumes also wait for the relay. On
+`sync` and `deferred` the relay runs each step inside its own cycle; see
 [Durable Eager Dispatch](configuration.md#durable-eager-dispatch). A second push of
 the same step (eager plus relay) is a no-op, because a step can be leased only
 once.

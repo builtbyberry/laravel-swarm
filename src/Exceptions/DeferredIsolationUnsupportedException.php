@@ -25,7 +25,7 @@ final class DeferredIsolationUnsupportedException extends LogicException
         string $laravelVersion,
     ) {
         parent::__construct(sprintf(
-            'swarm:relay cannot safely deliver deferred outbox entry [%s] on Laravel [%s]: %s. The relay stopped the batch; the entry and the rest of the batch keep their reservations and can be reclaimed after swarm.durable.relay.reservation_timeout_seconds. Restore a supported DeferredCallbackCollection before restarting the relay.',
+            'swarm:relay cannot safely deliver deferred outbox entry [%s] on Laravel [%s]: %s. The relay stopped the batch; the entry and the rest of the batch keep their reservations and can be reclaimed after swarm.durable.relay.reservation_timeout_seconds. It stops again on the next deferred row until the cause is removed: run a laravel/framework version the relay supports (pin or upgrade it), remove a custom DeferredCallbackCollection binding or subclass, or move the durable queue connection off the deferred driver. Meanwhile drain the other lanes with swarm:relay --type=audit --type=callback.',
             $entryId,
             $laravelVersion,
             $reason,

@@ -793,6 +793,20 @@ describe('relay scheduling note', function (): void {
             ->and($eager['details'])->toContain('queue connection [eager-health-failover]');
     })->with(['an empty name' => [''], 'the name 0' => ['0']]);
 
+    test('with eager dispatch on and an empty durable connection name over a worker default, health shows it on for queue.default (#705)', function (string $configured): void {
+        config()->set('queue.connections.eager-health-db', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
+        config()->set('queue.default', 'eager-health-db');
+        config()->set('swarm.durable.queue.connection', $configured);
+        config()->set('swarm.durable.eager_dispatch', true);
+
+        Artisan::call('swarm:health', ['--durable' => true, '--json' => true]);
+        $eager = collect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['checks'])->firstWhere('component', 'Eager dispatch');
+
+        expect(app(DurableEagerDispatcher::class)->directFor($configured))->toBeTrue()
+            ->and($eager['details'])->toStartWith('on')
+            ->and($eager['details'])->toContain('queue connection [eager-health-db]');
+    })->with(['an empty name' => [''], 'the name 0' => ['0']]);
+
     test('with eager dispatch on over a deferred durable connection, health describes only that connection, not a separately routed branch connection (#705)', function (): void {
         config()->set('queue.connections.eager-health-deferred', ['driver' => 'deferred']);
         config()->set('queue.connections.eager-health-redis', ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default']);
@@ -926,13 +940,15 @@ describe('queue routing check', function (): void {
             $insert($resolvable);
         }
 
-        $unknown = [$insert('Worker'), $insert('Worker')];
+        // A dotted name reaches config only by walking nested keys ('worker.driver'
+        // finds the string 'database'): it is not a connection, so it counts.
+        $unknown = [$insert('Worker'), $insert('Worker'), $insert('worker.driver')];
 
         Artisan::call('swarm:health', ['--durable' => true, '--json' => true]);
         $routing = collect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['checks'])->firstWhere('component', 'Outbox queue routing');
 
         expect($routing['status'])->toBe('warning')
-            ->and($routing['details'])->toStartWith('2 row(s) reference an unknown queue_connection in this process.');
+            ->and($routing['details'])->toStartWith('3 row(s) reference an unknown queue_connection in this process.');
 
         DB::table('swarm_durable_outbox')->whereIn('id', $unknown)->delete();
 

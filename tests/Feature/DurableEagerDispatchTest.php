@@ -1358,6 +1358,20 @@ test('flag on: a numeric or empty connection name is classified as Laravel resol
     'an empty name, read by Laravel as the sync default' => [''],
 ]);
 
+test('flag on: a numeric or falsy connection name that Laravel resolves to a worker queue is pushed directly (#705)', function (string $connection): void {
+    eagerOn();
+    config()->set('queue.connections.eager-default-redis', ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default']);
+    config()->set('queue.default', 'eager-default-redis');
+    // The key 1 is an int in queue.connections; Laravel looks '1' up by its string form.
+    config()->set('queue.connections.1', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
+
+    expect(app(DurableEagerDispatcher::class)->directFor($connection))->toBeTrue();
+})->with([
+    'a numeric name on a database driver' => ['1'],
+    'an empty name, read as a redis default' => [''],
+    'the name 0, read as a redis default' => ['0'],
+]);
+
 test('flag on: a numeric connection name whose own driver is sync is left to the relay (#700, #705)', function (): void {
     eagerOn();
     config()->set('queue.connections.1', ['driver' => 'sync']);

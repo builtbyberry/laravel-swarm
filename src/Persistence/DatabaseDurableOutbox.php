@@ -225,7 +225,7 @@ class DatabaseDurableOutbox implements DurableOutbox
             if ($result instanceof DeferredCallback) {
                 $refusal = match (true) {
                     ! $this->deferredIsolationSupported() => 'the installed DeferredCallbackCollection does not declare the callback storage the relay isolates deferred deliveries with',
-                    ! DeferredIsolationProbe::slotUsable($collection) => 'the bound DeferredCallbackCollection does not use Laravel\'s own callback storage',
+                    ! DeferredIsolationProbe::slotUsable($collection) => 'the bound DeferredCallbackCollection ['.$collection::class.'] does not use Laravel\'s own callback storage',
                     Container::getInstance() !== $app || $app->make(DeferredCallbackCollection::class) !== $collection => 'the application or its DeferredCallbackCollection changed during the push',
                     default => null,
                 };
@@ -249,7 +249,7 @@ class DatabaseDurableOutbox implements DurableOutbox
                 // the job ran, so the row is not acknowledged. A collection that runs a
                 // callback on insertion (testbench's withoutDefer()) has run it already.
                 if (! $ran && DeferredIsolationProbe::storesOnInsertion($collection)) {
-                    $this->stopForDeferredDelivery($entry, 'the deferred callback returned by the push is not in the DeferredCallbackCollection', $dispatchedIds, $now, new DrainResult($dispatched, $skipped, $failed, $claimed, $reclaimed, $reclaimedDirect));
+                    $this->stopForDeferredDelivery($entry, 'the deferred callback returned by the push is not in the DeferredCallbackCollection ['.$collection::class.']', $dispatchedIds, $now, new DrainResult($dispatched, $skipped, $failed, $claimed, $reclaimed, $reclaimedDirect));
                 }
             }
 

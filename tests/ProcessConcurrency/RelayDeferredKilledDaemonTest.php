@@ -12,13 +12,12 @@ use BuiltByBerry\LaravelSwarm\SwarmServiceProvider;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
+use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\Outbox\RelayDeferredKilledSetup;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\Outbox\ScopesOutboxRun;
 use BuiltByBerry\LaravelSwarm\Tests\Support\DurableRelayReclaim;
 use Illuminate\Bus\BusServiceProvider;
-use Illuminate\Bus\Dispatcher;
 use Illuminate\Concurrency\ConcurrencyManager;
 use Illuminate\Console\Signals;
-use Illuminate\Contracts\Bus\Dispatcher as DispatcherContract;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Queue\Events\JobProcessing;
@@ -35,19 +34,6 @@ use Symfony\Component\Process\Exception\ProcessSignaledException;
 // Tagged `skip-locked-real-db`: the child processes need a shared MySQL or Postgres database.
 pest()->group('process-concurrency', 'skip-locked-real-db');
 
-function relayDeferredKilledConfigure(): void
-{
-    config()->set('swarm.persistence.driver', 'database');
-    config()->set('swarm.persistence.encrypt_at_rest', false);
-    config()->set('queue.connections.durable-test', ['driver' => 'null']);
-    config()->set('queue.connections.swarm-deferred', ['driver' => 'deferred']);
-    config()->set('swarm.durable.queue.connection', 'durable-test');
-    config()->set('swarm.durable.eager_dispatch', false);
-
-    // The bus a Laravel application has: it queues through the queue manager.
-    app()->instance(DispatcherContract::class, new Dispatcher(app(), static fn ($connection = null) => app('queue')->connection($connection)));
-}
-
 /**
  * The relay daemon. Its durable outbox only sees $runId's rows. The continuation's
  * JobProcessing listener announces itself and then blocks before the handler runs,
@@ -62,14 +48,7 @@ function relayDeferredKilledDaemon(string $root, string $runId): Closure
             }
         }
 
-        // The child process does not load this file's functions: configure inline.
-        config()->set('swarm.persistence.driver', 'database');
-        config()->set('swarm.persistence.encrypt_at_rest', false);
-        config()->set('queue.connections.durable-test', ['driver' => 'null']);
-        config()->set('queue.connections.swarm-deferred', ['driver' => 'deferred']);
-        config()->set('swarm.durable.queue.connection', 'durable-test');
-        config()->set('swarm.durable.eager_dispatch', false);
-        app()->instance(DispatcherContract::class, new Dispatcher(app(), static fn ($connection = null) => app('queue')->connection($connection)));
+        RelayDeferredKilledSetup::configure();
         config()->set('cache.stores.relay-deferred-killed', ['driver' => 'file', 'path' => $root.'/cache']);
         config()->set('cache.default', 'relay-deferred-killed');
         config()->set('swarm.commands.overlap.store', 'relay-deferred-killed');
@@ -162,7 +141,7 @@ afterEach(function (): void {
 });
 
 test('a relay daemon killed inside a deferred continuation leaves its row reserved, and a later drain reclaims and delivers it once', function (): void {
-    relayDeferredKilledConfigure();
+    RelayDeferredKilledSetup::configure();
     config()->set('swarm.durable.relay.reservation_timeout_seconds', 2);
     // Longer than a second: a step that starts and finishes within one second trips
     // the pre-existing MySQL history-lease bug (release finding MYSQL-LEASE).

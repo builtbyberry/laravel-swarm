@@ -14,6 +14,12 @@ use BuiltByBerry\LaravelSwarm\Enums\RelayLane;
 use BuiltByBerry\LaravelSwarm\Exceptions\DeferredIsolationUnsupportedException;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableBranch;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
+use BuiltByBerry\LaravelSwarm\Jobs\AdvanceNativeAgentSettingsDurableBranch;
+use BuiltByBerry\LaravelSwarm\Jobs\AdvanceNativeAgentSettingsDurableSwarm;
+use BuiltByBerry\LaravelSwarm\Jobs\AdvanceNativeInputDurableBranch;
+use BuiltByBerry\LaravelSwarm\Jobs\AdvanceNativeInputDurableSwarm;
+use BuiltByBerry\LaravelSwarm\Jobs\ResumeNativeAgentSettingsQueuedHierarchicalSwarm;
+use BuiltByBerry\LaravelSwarm\Jobs\ResumeNativeInputQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\ResumeQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableOutbox;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableJobDispatcher;
@@ -34,6 +40,9 @@ use Illuminate\Config\Repository;
 use Illuminate\Console\Events\CommandFinished;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Bus\Dispatcher as DispatcherContract;
+use Illuminate\Contracts\Queue\ShouldBeUnique;
+use Illuminate\Contracts\Queue\ShouldBeUniqueUntilProcessing;
+use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Console\Kernel;
 use Illuminate\Queue\Connectors\ConnectorInterface;
@@ -757,6 +766,39 @@ test('control: a cold name with no config is skipped, reported and deleted', fun
         ->and($result->dispatched)->toBe(0)
         ->and(relayDeferredRowExists($rowId))->toBeFalse();
 });
+
+test('a dotted stored name that reaches config only through nested keys is skipped, reported and deleted', function (): void {
+    Exceptions::fake();
+    config()->set('queue.connections.relay-dotted', ['driver' => 'sync']);
+    // queue.connections.relay-dotted.driver is the string 'sync', not a connection.
+    [$runId, $rowId] = relayDeferredStepRow('relay-dotted.driver');
+    $seen = relayDeferredWatch($runId, $rowId);
+
+    $result = app(DurableOutbox::class)->drain([], 100);
+
+    Exceptions::assertReported(fn (UnexpectedValueException $e): bool => str_contains($e->getMessage(), 'Unknown queue_connection [relay-dotted.driver]'));
+    expect($result->skipped)->toBe(1)
+        ->and($result->dispatched)->toBe(0)
+        ->and($result->failed)->toBe(0)
+        ->and($seen->events)->toBe([])
+        ->and(relayDeferredRowExists($rowId))->toBeFalse();
+});
+
+test('the jobs the relay pushes past PendingDispatch are plain queued jobs, not unique ones', function (string $job): void {
+    expect(is_subclass_of($job, ShouldQueue::class))->toBeTrue()
+        ->and(is_subclass_of($job, ShouldBeUnique::class))->toBeFalse()
+        ->and(is_subclass_of($job, ShouldBeUniqueUntilProcessing::class))->toBeFalse();
+})->with([
+    AdvanceDurableSwarm::class,
+    AdvanceDurableBranch::class,
+    ResumeQueuedHierarchicalSwarm::class,
+    AdvanceNativeInputDurableSwarm::class,
+    AdvanceNativeInputDurableBranch::class,
+    ResumeNativeInputQueuedHierarchicalSwarm::class,
+    AdvanceNativeAgentSettingsDurableSwarm::class,
+    AdvanceNativeAgentSettingsDurableBranch::class,
+    ResumeNativeAgentSettingsQueuedHierarchicalSwarm::class,
+]);
 
 test('control: ambient callbacks sharing a name are not deduplicated by the drain', function (): void {
     [, $rowId] = relayDeferredStepRow('deferred');

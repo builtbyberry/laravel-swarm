@@ -373,13 +373,25 @@ and branches on `deferred` (or a failover chain that can reach it before a termi
 member) are no longer pushed eagerly; the relay delivers them, so its cadence governs
 delivery there. The `background` driver is unchanged (#738).
 
+**If you use eager dispatch on `deferred`.** Your steps and branches there now wait for
+the next relay run instead of running after the response. For sub-minute delivery, run
+`swarm:relay --daemon` under a supervisor (see
+[Daemon relay](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay)) or move durable steps to a
+worker-backed connection. The relay runs each `deferred` step inside its drain, so keep
+`swarm.durable.relay.reservation_timeout_seconds` (default `60`) above `--limit` times
+the slowest step, or lower `--limit`.
+
 If the installed `DeferredCallbackCollection` does not keep its callbacks the way the
 relay isolates them with, the relay stops the batch with
 `DeferredIsolationUnsupportedException`, naming the framework version. Earlier rows of
 the batch are cleaned up; the affected and later rows are reclaimed after
-`swarm.durable.relay.reservation_timeout_seconds`.
+`swarm.durable.relay.reservation_timeout_seconds`, and the relay stops again on the same
+row until the cause is removed. See
+[When the relay stops on a deferred row](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay) for the
+recovery steps.
 
-**A subclass of `DatabaseDurableOutbox` that overrides `dispatchEntry()`.** The protected
+**A subclass of `DatabaseDurableOutbox` that overrides `dispatchEntry()`.**
+`DatabaseDurableOutbox` is `@internal`; if you subclass it (unsupported), the protected
 signature is now
 
 ```php
@@ -387,12 +399,14 @@ protected function dispatchEntry(object $entry, DurableJobDispatcher $jobs, ?Que
 ```
 
 (it was `dispatchEntry(object $entry, array $knownConnections, DurableJobDispatcher $jobs): void`).
-Validate a stored connection name with `QueueConnectionName::unresolvable()` instead of
-the removed list of known connections. An override must return the bus push result of the
+Validate a stored connection name the way the relay does, with the `@internal`
+`BuiltByBerry\LaravelSwarm\Support\QueueConnectionName::unresolvable()`, instead of
+the removed list of known connections, or leave validation to `parent::dispatchEntry()`. An override must return the bus push result of the
 accepting queue (a `DeferredCallback` on `deferred`); otherwise the relay cannot run that
 step in its cycle, and on `deferred` the job waits for the end of the command as before.
 
-**A custom `DurableJobDispatcher` that intercepted relay pushes.** The relay now calls
+**A custom `DurableJobDispatcher` that intercepted relay pushes.** `DurableJobDispatcher`
+is `@internal`; if you extend it (unsupported), note that the relay now calls
 `pushStep()`, `pushBranch()` and `pushQueuedResumeById()`, which return the push result,
 instead of `dispatchStep()`, `dispatchBranch()` and `dispatchQueuedResumeById()`. Move a
 relay override to the `push*` method; ordinary direct recovery still uses `dispatch*`.

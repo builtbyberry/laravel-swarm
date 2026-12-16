@@ -701,10 +701,14 @@ Use [Persistence And History](https://github.com/builtbyberry/laravel-swarm/blob
 - Schedule `swarm:relay` every minute for durable execution, the audit outbox,
   and terminal workflow callbacks. One schedule covers all three lanes; for
   faster durable steps turn on eager dispatch rather than running it more often.
-  Eager dispatch shortens step and branch latency on connections that eagerly push them. With `sync`, `deferred`, or a failover path that can reach either before a terminal member, relay cadence governs delivery. Queued hierarchical join resumes also wait for the relay.
-  Without it, durable runs stall after the first step (with eager dispatch on,
-  only lost pushes and relay-driven work), queued audit failures accumulate
-  without retry, and enabled terminal callbacks remain pending. Use
+  Without the relay, durable runs stall after the first step (with eager
+  dispatch on, only lost pushes and relay-driven work stall, except on `sync`
+  and `deferred`, where every step and branch does), queued audit failures
+  accumulate without retry, and enabled terminal callbacks remain pending.
+  Eager dispatch shortens step and branch latency on connections that eagerly
+  push them. With `sync`, `deferred`, or a failover path that can reach either
+  before a terminal member, relay cadence governs delivery. Queued hierarchical
+  join resumes also wait for the relay. Use
   `swarm:relay --type=audit` or `swarm:relay --type=callback` to drain one lane
   during focused recovery. To poll without a framework boot per tick, run
   `swarm:relay --daemon` under a supervisor instead of the schedule entry. See [Durable Execution](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md),
