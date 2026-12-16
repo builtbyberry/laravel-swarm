@@ -471,24 +471,35 @@ meets the daemon's lease exits 1 and records `contended_lanes` (or
 `skipped_overlap`); that is expected, so keep the overlap to a tick or two and
 expect those exits if you alert on the scheduled command's exit code.
 
-**When the relay stops on a deferred row.** On a `deferred` durable connection
-the relay runs each step inside its own drain, apart from the application's
-other `defer()` callbacks. If the installed `laravel/framework`, or a custom
-`DeferredCallbackCollection` binding or subclass, does not let it do that
-safely, it stops instead of delivering the row: the command exits 1 (a daemon
-stops with reason `error`) and reports `DeferredIsolationUnsupportedException`,
-whose message starts `swarm:relay cannot safely deliver deferred outbox entry`
-and names the framework version, the reason and, where one is involved, the
-collection class. Earlier rows of that batch were delivered and deleted; the
-affected row and the rest of the batch stay reserved. After
-`swarm.durable.relay.reservation_timeout_seconds` the next run reclaims them and
-stops again on the same row, so durable runs on that connection stay stalled,
-and because the durable lane drains first, a bare `swarm:relay` run does not
-reach the audit and callback lanes either. To recover, run a `laravel/framework`
-version the relay supports (pin back or upgrade it), remove the custom
-`DeferredCallbackCollection` binding or subclass, or move
-`swarm.durable.queue.connection` to a worker-backed driver. Until then, drain
-the other lanes on their own with `swarm:relay --type=audit --type=callback`.
+#### When the relay stops on a deferred row
+
+On a `deferred` durable connection the relay runs each step inside its own drain,
+apart from the application's other `defer()` callbacks. If the installed
+`laravel/framework`, or a custom `DeferredCallbackCollection` binding or
+subclass, does not let it do that safely, it stops instead of delivering the
+row: the command exits 1 (a daemon stops with reason `error`) and reports
+`DeferredIsolationUnsupportedException`, whose message starts `swarm:relay cannot
+safely deliver deferred outbox entry` and names the framework version, the
+reason and, where one is involved, the collection class. Earlier successes of
+that batch were deleted while the relay still owned their reservations; earlier
+skips and transient failures are reported in the exception's `result` as usual.
+The affected row and the rest of the batch stay reserved. After
+`swarm.durable.relay.reservation_timeout_seconds` a later run reclaims them and
+stops again on the same row, so continuations on that connection stay stalled.
+The run that meets the row stops before the lanes after the durable one, so a
+bare `swarm:relay` run that stops this way does not reach the audit and callback
+lanes in that run.
+
+To recover the rows already written, remove the cause and restart the relay: run
+a `laravel/framework` version the relay supports (pin back or upgrade it), or
+remove the custom `DeferredCallbackCollection` binding or subclass. Each row
+keeps the connection name it was stored with, so changing
+`swarm.durable.queue.connection` only routes new runs; to move a backlog off
+`deferred` instead, point the stored connection name itself
+(`queue.connections.<name>`, and any
+`swarm.queue.hierarchical_parallel.resume.connection` override for queued
+resumes) at a worker-backed driver before restarting. Meanwhile drain the other
+lanes on their own with `swarm:relay --type=audit --type=callback`.
 
 #### Rolling deploys
 
@@ -527,7 +538,7 @@ Queued hierarchical join resumes also wait for the relay. The default limit is
 100 rows per run; pass `--limit` to tune, or `--drain-until-empty` to clear a
 backlog in a single invocation. Without the relay scheduled, durable runs stall
 at the first step (with eager dispatch on, only lost pushes and relay-driven
-work stall, except on `sync` and `deferred`, where every step and branch does,
+work stall, except on `sync` and `deferred`, where every later step and branch does,
 and `swarm:health --durable` reports them after twice the reservation timeout).
 A scheduled relay can take a lane between a manual `--drain-until-empty` run's
 batches, which skips that lane for the rest of the run and exits non-zero:

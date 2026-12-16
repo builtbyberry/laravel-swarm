@@ -703,7 +703,7 @@ Use [Persistence And History](https://github.com/builtbyberry/laravel-swarm/blob
   faster durable steps turn on eager dispatch rather than running it more often.
   Without the relay, durable runs stall after the first step (with eager
   dispatch on, only lost pushes and relay-driven work stall, except on `sync`
-  and `deferred`, where every step and branch does), queued audit failures
+  and `deferred`, where every later step and branch does), queued audit failures
   accumulate without retry, and enabled terminal callbacks remain pending.
   Eager dispatch shortens step and branch latency on connections that eagerly
   push them. With `sync`, `deferred`, or a failover path that can reach either

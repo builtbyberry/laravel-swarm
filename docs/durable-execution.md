@@ -1236,7 +1236,7 @@ eagerly push steps and branches keep moving without the relay, so a missing
 schedule is easy to miss there: only a lost push, the queued hierarchical resume,
 and work no job settled stall, and `swarm:health --durable`
 reports them only once their reservation is older than twice the reservation
-timeout. The relay still delivers every step and branch on `sync` and `deferred`
+timeout. The relay still delivers every later step and branch on `sync` and `deferred`
 connections, so there runs stall at the next checkpoint as they do with eager
 dispatch off. Run `php artisan swarm:relay` once to unblock a stalled run, then
 add it to the scheduler for ongoing operation. `swarm:health --durable` warns when

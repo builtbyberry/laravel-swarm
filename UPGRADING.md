@@ -373,7 +373,7 @@ and branches on `deferred` (or a failover chain that can reach it before a termi
 member) are no longer pushed eagerly; the relay delivers them, so its cadence governs
 delivery there. The `background` driver is unchanged (#738).
 
-**If you use eager dispatch on `deferred`.** Your steps and branches there now wait for
+**If you use eager dispatch on `deferred`.** Your later steps and branches there now wait for
 the next relay run instead of running after the response. For sub-minute delivery, run
 `swarm:relay --daemon` under a supervisor (see
 [Daemon relay](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay)) or move durable steps to a
@@ -387,7 +387,7 @@ relay isolates them with, the relay stops the batch with
 the batch are cleaned up; the affected and later rows are reclaimed after
 `swarm.durable.relay.reservation_timeout_seconds`, and the relay stops again on the same
 row until the cause is removed. See
-[When the relay stops on a deferred row](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay) for the
+[When the relay stops on a deferred row](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#when-the-relay-stops-on-a-deferred-row) for the
 recovery steps.
 
 **A subclass of `DatabaseDurableOutbox` that overrides `dispatchEntry()`.**

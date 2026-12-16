@@ -4,11 +4,6 @@
 
 Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps left after v0.29.0, and finish durable child-swarm recovery. The minimum `laravel/ai` is now 1.3.0 (#722).
 
-### Changed
-
-- **With `swarm.durable.eager_dispatch` on, steps and branches on a `deferred` connection are left to the relay (#705).** They are no longer pushed eagerly, so the relay's cadence governs their delivery. For sub-minute delivery there, run `swarm:relay --daemon` or move durable steps to a worker-backed connection. See [Upgrading to v0.30.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#the-relay-runs-deferred-steps-in-its-own-cycle-705).
-- **Code extending the internal `DatabaseDurableOutbox` or `DurableJobDispatcher` must change (#705).** The protected `DatabaseDurableOutbox::dispatchEntry()` signature changed, so an override with the old one fails when the class loads, and the relay now calls `pushStep()`, `pushBranch()` and `pushQueuedResumeById()`, so a double that overrides only `dispatch*` no longer sees relay pushes. See [Upgrading to v0.30.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#the-relay-runs-deferred-steps-in-its-own-cycle-705).
-
 ### Fixed
 
 - **A retry whose worker dies after taking its lease is recovered (#657).** `swarm:recover` now redispatches a durable step or branch stranded by a retry worker that crashed after acquiring its lease, before or after it started running, including rows already stranded before upgrading. Recovery follows the existing lease expiry, grace period and batch limit.
@@ -48,6 +43,10 @@ Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps 
 ### Changed
 
 - **BREAKING: the minimum `laravel/ai` is 1.3.0 (#722).** The requirement is now `^1.3.0`, up from `^1.0`. Two published advisories (`PKSA-vfs7-5xz6-7srf` and `PKSA-q4kk-fdbg-szk2`) cover releases through 1.2.3, and Composer's default advisory policy refuses to install them. If your lock is below 1.3.0, run `composer update laravel/ai builtbyberry/laravel-swarm`. Coming from before 1.3, provider default models are newer, and files attached by URL are refused on private addresses or above 100 MB when your application downloads them; see [`laravel/ai` 1.3.0 is now the minimum](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravelai-130-is-now-the-minimum).
+
+- **With `swarm.durable.eager_dispatch` on, steps and branches on a `deferred` connection are left to the relay (#705).** They are no longer pushed eagerly, so the relay's cadence governs their delivery. For sub-minute delivery there, run `swarm:relay --daemon` or move durable steps to a worker-backed connection. See [Upgrading to v0.30.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#the-relay-runs-deferred-steps-in-its-own-cycle-705).
+
+- **A subclass of the internal `DatabaseDurableOutbox` that overrides `dispatchEntry()`, or a `DurableJobDispatcher` double that intercepts relay delivery through `dispatch*`, must change (#705).** The protected `dispatchEntry()` signature changed, so an override with the old one fails when the class loads, and the relay now calls `pushStep()`, `pushBranch()` and `pushQueuedResumeById()`, so a double that overrides only `dispatch*` no longer sees relay pushes. Other subclasses need no edit. See [Upgrading to v0.30.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#the-relay-runs-deferred-steps-in-its-own-cycle-705).
 
 - **CI: the coverage gate's memory no longer grows with the number of tests.** `composer test:coverage:ci` sets `SWARM_COVERAGE_COMPACT=1`, so each parallel worker reports whether a line was covered, not which tests covered it. The merging process peaks at about 290 MB instead of more than 1 GB, with the same coverage for every file and the same 80% floor. Mutation testing and `composer test:coverage` keep the full data. Two architecture tests now check that runners do not use facades and that `src/Contracts` holds only interfaces. Test tooling only; no package behavior changes.
 

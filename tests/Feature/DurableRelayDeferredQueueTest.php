@@ -784,6 +784,24 @@ test('a dotted stored name that reaches config only through nested keys is skipp
         ->and(relayDeferredRowExists($rowId))->toBeFalse();
 });
 
+test('a dotted stored name that leads to a connection config is delivered on a cold relay, as Laravel resolves it', function (): void {
+    Exceptions::fake();
+    config()->set('queue.connections.relay-tenant', ['fast' => ['driver' => 'sync']]);
+    [$runId, $rowId] = relayDeferredStepRow('relay-tenant.fast');
+    $seen = relayDeferredWatch($runId, $rowId);
+
+    expect(app('queue')->connected('relay-tenant.fast'))->toBeFalse();
+
+    $result = app(DurableOutbox::class)->drain([], 100);
+
+    Exceptions::assertNothingReported();
+    expect($result->dispatched)->toBe(1)
+        ->and($result->skipped)->toBe(0)
+        ->and($seen->events)->toHaveCount(1)
+        ->and($seen->events[0]['connection'])->toBe('relay-tenant.fast')
+        ->and(relayDeferredRowExists($rowId))->toBeFalse();
+});
+
 test('the jobs the relay pushes past PendingDispatch are plain queued jobs, not unique ones', function (string $job): void {
     expect(is_subclass_of($job, ShouldQueue::class))->toBeTrue()
         ->and(is_subclass_of($job, ShouldBeUnique::class))->toBeFalse()

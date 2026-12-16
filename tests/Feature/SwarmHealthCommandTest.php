@@ -920,6 +920,7 @@ describe('queue routing check', function (): void {
     test('outbox routing reads each stored name as the relay does and counts rows, not names, case-sensitively (#705)', function (): void {
         config()->set('queue.connections.worker', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
         config()->set('queue.connections.1', ['driver' => 'sync']);
+        config()->set('queue.connections.relay-health-group', ['fast' => ['driver' => 'sync']]);
         config()->set('queue.connections.relay-health-warm', ['driver' => 'sync']);
         app('queue')->connection('relay-health-warm');
         // Warmed, then gone from queue.connections: the manager still uses it.
@@ -936,7 +937,7 @@ describe('queue routing check', function (): void {
             'created_at' => now()->subSeconds(5),
         ]);
 
-        foreach (['', '0', '1', 'null', 'relay-health-warm', 'worker'] as $resolvable) {
+        foreach (['', '0', '1', 'null', 'relay-health-warm', 'worker', 'relay-health-group.fast'] as $resolvable) {
             $insert($resolvable);
         }
 
