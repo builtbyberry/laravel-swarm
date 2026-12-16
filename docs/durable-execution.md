@@ -967,11 +967,12 @@ transaction; the run stays paused. The latter is not a database concurrency
 error, so `attempts:` does not retry it. Retry resume after the transaction
 commits. See [concurrent wait creation and resume](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#concurrent-wait-creation-and-resume).
 `signal()` is idempotent per `idempotencyKey` (a duplicate delivery is
-reported as `duplicate`, not re-applied) and `recover()` is lease-guarded, so a
-double dispatch is safe. Called inside an application transaction, `recover()`
-rethrows a wait-timeout close that failed when its savepoint could not be
-rolled back, as after a MySQL deadlock, instead of carrying on outside your
-transaction; a deadlock can then be retried by your `DB::transaction`. See
+reported as `duplicate`, not re-applied) and duplicate recovery jobs check the expected step and its lease.
+Inside an application transaction, `recover()` stops and rethrows the
+wait-timeout close failure if rollback to the closer's own savepoint fails.
+An InnoDB deadlock can remove the whole transaction. Application code can
+also remove the savepoint while the transaction stays open. A retry of the
+outermost transaction can repeat effects that occurred before rollback. See
 [Timeouts](durable-waits-and-signals.md#timeouts).
 
 The same result objects back `DurableSwarmResponse::pause()`/`resume()`/`cancel()`

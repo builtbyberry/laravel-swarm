@@ -77,16 +77,15 @@ interface SwarmOperator
     /**
      * Redispatch recoverable durable runs — those overdue for a step, branch,
      * retry, wait release, or child reconciliation. Optionally scope to a
-     * single `runId` or a `swarmClass`. Idempotent: recovery is lease-guarded,
-     * so a double dispatch is safe.
+     * single `runId` or a `swarmClass`. Step jobs check the expected step and its
+     * lease. Retrying an application transaction can repeat external effects.
      *
-     * Inside an application transaction, a wait-timeout close that fails and whose
-     * savepoint cannot be rolled back (after a MySQL deadlock the database has already
-     * rolled that transaction back) is rethrown and the sweep stops, so the application
-     * can roll its transaction back and retry it. Other failed wait-timeout closes are
-     * logged and left for the next sweep.
+     * Inside an application transaction, recovery stops and rethrows the close
+     * failure if rollback to the closer's own savepoint fails. Other failed
+     * wait-timeout closes are logged and skipped.
      *
-     * @return array<int, string> the run ids that were redispatched
+     * @return array<int, string> distinct run IDs from the recovery phases, including
+     *                            timed-out wait candidates whose close was skipped
      *
      * @throws \Throwable when a wait-timeout close fails inside an application transaction
      *                    and its savepoint cannot be rolled back

@@ -513,10 +513,10 @@ Schedule::command('swarm:recover')->everyFiveMinutes()->withoutOverlapping(max(1
 When recovery observes that a wait timeout elapsed, it releases the wait with a
 timeout outcome and dispatches the next durable step when the run can continue.
 
-If closing a timed-out wait fails (for example on a lock-wait timeout), the
-close is undone, a warning is logged, and the next sweep times the wait out
-again. `recover()` goes on to the other waits. The one exception, inside your
-own transaction, follows.
+Recovery normally logs a failed close and continues with the other waits. If
+the close was rolled back and the wait remains open and overdue, a later sweep
+can select it again. A failure to roll back the closer's own savepoint changes
+how recovery handles the error.
 
 When you call `recover()` inside your own database transaction, each close takes
 its own savepoint. If the close fails and that savepoint cannot be rolled back,
@@ -524,10 +524,11 @@ its own savepoint. If the close fails and that savepoint cannot be rolled back,
 MySQL deadlock: MySQL has already rolled your whole transaction back, the
 savepoint with it, and anything written after that would commit on its own. The
 exception is the one the close failed with; for a MySQL deadlock that is
-Laravel's `DeadlockException`. A deadlock, or any other error Laravel treats as
-a concurrency error (such as a lock-wait timeout that ended your transaction),
-is retried by `DB::transaction(..., attempts: 3)` while attempts remain; any
-other failure propagates as raised, with no retry. One
+Laravel's `DeadlockException`. If the exception escapes the outermost `DB::transaction(..., attempts: 3)`
+callback, Laravel retries that callback when it recognizes a concurrency error
+and attempts remain. This includes a recognized lock-wait timeout that ended
+the transaction. A nested transaction passes a concurrency error outward.
+Laravel does not automatically retry an unrecognized error. One
 warning is logged for it, starting "laravel-swarm: could not roll a failed
 durable wait timeout back to its savepoint", naming the run and the wait. It
 carries the savepoint's own error (`exception`, `message`) and the error the
@@ -536,24 +537,25 @@ timed-out durable wait" warning is not logged in this case. Do not commit that
 transaction.
 
 On a retry, events already dispatched and jobs already pushed or run in the
-failed attempt can happen again. When the run's next step job is queued twice,
-the step runs once and the extra job does nothing; but a step that ran inside
-the failed attempt (for example on the `sync` queue) was rolled back with it and
-runs again, repeating anything it did outside the database. Make a listener of your own on
+failed attempt can happen again. A duplicate step job normally returns when the step has advanced or another
+worker holds its lease. If a step ran inside the failed transaction, for example
+on the `sync` queue, rollback undoes its database checkpoint. The step can run
+again and repeat external effects. A job deferred until commit does not run
+from the rolled-back attempt. Make a listener of your own on
 `SwarmWaitTimedOut` idempotent.
 
 The rule is whether the close's own savepoint can still be rolled back, not
-what failed. A failure after which that savepoint rolls back is still logged
-and skipped: a lock-wait timeout under MySQL's default
-`innodb_rollback_on_timeout=OFF`, or any deadlock on Postgres (where rolling
-back to the savepoint keeps your transaction usable). With
-`innodb_rollback_on_timeout=ON`, a lock-wait timeout ends the whole transaction
-too, so it is rethrown like a deadlock. So is a failure whose savepoint is gone
+what failed. Recovery logs the failure and skips the close when rollback to that savepoint
+succeeds. Typical examples are an InnoDB row-lock timeout with the default
+`innodb_rollback_on_timeout=OFF` and a PostgreSQL deadlock from which the
+savepoint restores the transaction. With `innodb_rollback_on_timeout=ON`,
+an InnoDB row-lock timeout rolls back the whole transaction and removes the
+savepoint, so recovery rethrows the close failure. So is a failure whose savepoint is gone
 for another reason, such as your own code rolling back to an older savepoint
 while the close fails.
 
-This covers the wait-timeout part of the sweep. The join phases that run before
-it still log such a failure and continue; that is tracked in #739.
+This covers the wait-timeout part of the sweep. The existing catches in the earlier join repair and settlement paths still log
+and continue. Their handling of a lost transaction is tracked in #739.
 
 ## Edge Cases
 

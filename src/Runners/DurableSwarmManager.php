@@ -8,6 +8,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\Swarm;
+use BuiltByBerry\LaravelSwarm\Contracts\SwarmOperator;
 use BuiltByBerry\LaravelSwarm\Enums\CoordinationProfile;
 use BuiltByBerry\LaravelSwarm\Enums\DurableParallelFailurePolicy;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
@@ -236,8 +237,8 @@ class DurableSwarmManager
     }
 
     /**
-     * See SwarmOperator::recover(): inside an application transaction, a wait-timeout
-     * close whose savepoint cannot be rolled back is rethrown.
+     * See {@see SwarmOperator::recover()}
+     * for the wait-timeout rollback rule.
      *
      * @return array<int, string>
      *

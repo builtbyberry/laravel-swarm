@@ -181,15 +181,11 @@ class DurableRecoveryCoordinator
             // Closing the wait and publishing its outcome commit together: a join released
             // in between could start a continuation whose history lease this run's history
             // write would then clobber. A run fanning out at that moment takes the run row
-            // first, so this waits for it rather than deadlocking with it. Should the
-            // transaction still fail (a lock timeout, a deadlock with something else), it is
-            // rolled back: the wait stays open, closeTimedOutWait() logs it and returns null,
-            // and the next sweep times it out again. No other run is affected. Inside an
-            // application transaction that survives the failure (a lock timeout), only the
-            // closure's own savepoint is rolled back. When that savepoint cannot be rolled
-            // back (a MySQL deadlock has already ended the whole application transaction, and
-            // the savepoint with it), closeTimedOutWait() rethrows the failure and the sweep
-            // stops here (#670).
+            // first, so this waits for it rather than deadlocking with it. If the
+            // close logs a failure and returns null, skip this candidate. A wait that
+            // remains open and overdue can be selected on a later sweep. If rollback
+            // to the closer's own savepoint fails, closeTimedOutWait() rethrows the
+            // close failure and this sweep stops here (#670).
             $updated = $this->closeTimedOutWait($wait, $waitName);
 
             if ($updated === null) {
@@ -572,32 +568,22 @@ class DurableRecoveryCoordinator
 
     /**
      * Close a timed-out wait and publish its outcome to the context and history in one
-     * transaction. Returns the run after the closure, or null when the wait was no
-     * longer open.
+     * transaction. Returns the updated run, or null if no due wait was closed or
+     * this method logged and skipped a failure.
      *
-     * Inside an application's own transaction (a recover() call the application makes
-     * there) the closure takes its own savepoint, as a signal's acceptance does: a failure
-     * part-way — say a lock-wait timeout on the context write — undoes the closed wait, the
-     * run's move and the history together, without relying on Laravel to roll the nested
-     * transaction back, so the application's transaction commits none of it. The failure
-     * is logged and null is returned, so recover() goes on; the wait stays open and a later
-     * recovery times it out once. Outside an application transaction the same failure is
-     * logged and skipped the same way.
+     * Inside an application transaction, ApplicationTransactionBoundary gives
+     * the close its own savepoint. If the work fails and rollback to that
+     * savepoint succeeds, the close's database changes are undone. A later
+     * sweep can select a wait that remains open and overdue.
      *
-     * When the closure's savepoint cannot be rolled back, the failure is rethrown instead
-     * (#670) and recover() stops: after a MySQL deadlock, for one, the database has already
-     * rolled the whole application transaction back, the savepoint with it, and every
-     * later write would run outside any transaction. What is rethrown is the exception the
-     * closure failed with as it reached the savepoint (a MySQL deadlock arrives as
-     * Laravel's DeadlockException), so an application's DB::transaction(..., attempts: n)
-     * can retry it.
+     * If the boundary's onRollbackFailure callback fires, report both errors
+     * and rethrow the exception received from the work (#670). The sweep stops
+     * before the next wait. For all other caught failures, log and return null.
+     * The same log-and-skip behavior applies outside an application transaction.
      *
-     * An override owns this contract: return null for a failure to log and skip, and let
-     * a failure escape only when the closure's savepoint could not be rolled back.
-     *
-     * The "savepoint could not be rolled back" signal is the boundary's onRollbackFailure
-     * callback firing. #739 applies the same rule to the earlier recovery phases: give
-     * that check one shared home then, rather than copying this flag into each phase.
+     * Overrides must preserve these return, logging and exception semantics.
+     * #739 tracks the earlier join paths. Share the rollback-failure check if
+     * those paths adopt the same rule.
      *
      * @param  array<string, mixed>  $wait
      * @return array<string, mixed>|null
@@ -662,7 +648,7 @@ class DurableRecoveryCoordinator
      * rethrows the close's failure, so this report is the one log line for it: it keeps the
      * savepoint's own error and, as the cause, the error the close failed with.
      *
-     * @return Closure(Throwable, ?Throwable): void
+     * @return Closure(Throwable, ?Throwable=): void
      */
     protected function reportTimeoutRollbackFailure(string $runId, string $waitName): Closure
     {
