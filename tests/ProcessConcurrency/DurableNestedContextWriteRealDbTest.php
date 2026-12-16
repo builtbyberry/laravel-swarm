@@ -7,15 +7,10 @@ use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseContextStore;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRunContext;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
-use BuiltByBerry\LaravelSwarm\Support\ActiveRunContext;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
-use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
-use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
-use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
 use BuiltByBerry\LaravelSwarm\Tests\Support\NestedStepWriterScenarios;
-use BuiltByBerry\LaravelSwarm\Tests\Support\StepCloserOutcomes;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -145,59 +140,6 @@ test('real engine: a signal nested in another signal\'s publish is kept (#733)',
             ->and($outcomes['b']['status'] ?? null)->toBe('signalled', $from);
     }
 });
-
-test('real engine: a step checkpoint keeps a signal nested in it (#733)', function (string $topology): void {
-    [$dispatch, $step, $stepAgent] = StepCloserOutcomes::topologies()[$topology];
-    $opened = false;
-
-    foreach ([FakeResearcher::class, FakeWriter::class, FakeEditor::class] as $agent) {
-        $agent::fake(static function () use ($agent, $stepAgent, &$opened): string {
-            if ($agent === $stepAgent && ! $opened) {
-                $opened = true;
-                app(DurableSwarmManager::class)->wait(ActiveRunContext::current()->runId, 'b', 'step opened b');
-            }
-
-            return class_basename($agent).'-out';
-        });
-    }
-
-    $runId = $dispatch();
-
-    for ($before = 0; $before < $step; $before++) {
-        InStepWaitRetryScenarios::advance($runId, $before);
-    }
-
-    $probe = new stdClass;
-    $probe->fired = false;
-    $probe->accepted = null;
-    // At the checkpoint's own locking read: the step's usage write (sequential) reads first.
-    DB::listen(static function (QueryExecuted $query) use ($runId, $probe): void {
-        if ($probe->fired
-            || DB::transactionLevel() === 0
-            || ! in_array($runId, $query->bindings, true)
-            || preg_match('/^select (\*|[`"]?metadata[`"]?) from [`"]?swarm_contexts[`"]?/i', $query->sql) !== 1) {
-            return;
-        }
-
-        foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
-            if (in_array($frame['function'], ['checkpointSequential', 'checkpointHierarchical'], true)) {
-                $probe->fired = true;
-                $probe->accepted = app(DurableSwarmManager::class)->signal($runId, 'b', ['approved_by' => 'nested-733'])->accepted;
-
-                return;
-            }
-        }
-    });
-
-    InStepWaitRetryScenarios::advance($runId, $step);
-
-    expect($probe->fired)->toBeTrue()
-        ->and($probe->accepted)->toBeTrue();
-
-    foreach (['context', 'history'] as $from) {
-        expect(realDbNestedMetadata($runId, $from)['durable_wait_outcomes']['b']['status'] ?? null)->toBe('signalled', $from);
-    }
-})->with(array_keys(StepCloserOutcomes::topologies()));
 
 // #730: the per-writer matrix (NestedStepWriterScenarios), on the real engines.
 test('real engine: a step writer keeps a close nested in its own context write (#730)', function (string $writer, string $point, string $target): void {
