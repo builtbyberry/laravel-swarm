@@ -963,6 +963,50 @@ describe('queue routing check', function (): void {
     });
 });
 
+// Runs on every database (no SQLite pragma): the grouping must keep names that
+// differ only in case apart under MySQL's case-insensitive default collation.
+test('outbox routing counts stored names that differ only in case separately on every database (#705)', function (): void {
+    config()->set('swarm.persistence.driver', 'database');
+    Artisan::call('migrate:fresh', ['--database' => 'testing']);
+    config()->set('queue.connections.worker', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
+    config()->set('queue.connections', Arr::except(config('queue.connections'), ['Worker']));
+
+    // One parent run satisfies the outbox's run foreign key on every driver.
+    $runId = (string) Str::uuid();
+    DB::table('swarm_durable_runs')->insert([
+        'run_id' => $runId,
+        'swarm_class' => 'ExampleSwarm',
+        'topology' => 'sequential',
+        'execution_mode' => 'durable',
+        'status' => 'pending',
+        'next_step_index' => 0,
+        'total_steps' => 1,
+        'timeout_at' => now()->addHour(),
+        'step_timeout_seconds' => 300,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+
+    foreach (['Worker', 'Worker', 'worker'] as $stored) {
+        DB::table('swarm_durable_outbox')->insert([
+            'run_id' => $runId,
+            'dispatch_type' => 'step',
+            'payload' => '{}',
+            'queue_connection' => $stored,
+            'queue_name' => null,
+            'available_at' => now()->subSeconds(5),
+            'reserved_at' => null,
+            'created_at' => now()->subSeconds(5),
+        ]);
+    }
+
+    Artisan::call('swarm:health', ['--durable' => true, '--json' => true]);
+    $routing = collect(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['checks'])->firstWhere('component', 'Outbox queue routing');
+
+    expect($routing['status'])->toBe('warning')
+        ->and($routing['details'])->toStartWith('2 row(s) reference an unknown queue_connection in this process.');
+});
+
 // ---------------------------------------------------------------------------
 // swarm:health audit outbox checks (review F4)
 // ---------------------------------------------------------------------------
