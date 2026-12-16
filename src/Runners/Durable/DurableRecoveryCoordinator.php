@@ -53,8 +53,16 @@ class DurableRecoveryCoordinator
      * failure was never settled (its branch worker stopped before failing the parent):
      * such a run is failed, never released to its join.
      *
+     * A timed-out wait whose close fails is logged and left for the next sweep, except
+     * inside an application transaction when the close's own savepoint cannot be rolled
+     * back (after a MySQL deadlock the database has already ended that transaction): then
+     * the failure is rethrown and the sweep stops, so no later wait is closed outside a
+     * transaction (#670). The join phases that run before it do not stop this way yet (#739).
+     *
      * @param  callable(array<string, mixed>, RunContext, int): void  $failParentFromBranches
      * @return array<int, string>
+     *
+     * @throws Throwable when a wait-timeout close fails and its savepoint cannot be rolled back
      */
     public function recover(?string $runId, ?string $swarmClass, int $limit, callable $dispatchStep, callable $dispatchBranch, callable $failParentFromBranches): array
     {
@@ -178,20 +186,10 @@ class DurableRecoveryCoordinator
             // rolled back: the wait stays open, it is reported here, and the next sweep times
             // it out again. No other run is affected. Inside an application transaction that
             // survives the failure (a lock timeout), only the closure's own savepoint is
-            // rolled back; a MySQL deadlock instead ends the whole application transaction,
-            // and the savepoint with it, which the closer reports as a warning.
-            try {
-                $updated = $this->closeTimedOutWait($wait, $waitName);
-            } catch (Throwable $exception) {
-                $this->safeLog($this->logger, 'warning', 'laravel-swarm: skipping a timed-out durable wait during recovery; it is retried on the next sweep.', [
-                    'run_id' => $wait['run_id'],
-                    'wait_name' => $waitName,
-                    'exception' => $exception::class,
-                    'message' => $exception->getMessage(),
-                ]);
-
-                continue;
-            }
+            // rolled back. When that savepoint cannot be rolled back (a MySQL deadlock has
+            // already ended the whole application transaction, and the savepoint with it),
+            // the failure is rethrown and the sweep stops here (#670): see closeTimedOutWait().
+            $updated = $this->closeTimedOutWait($wait, $waitName);
 
             if ($updated === null) {
                 continue;
@@ -580,51 +578,87 @@ class DurableRecoveryCoordinator
      * there) the closure takes its own savepoint, as a signal's acceptance does: a failure
      * part-way — say a lock-wait timeout on the context write — undoes the closed wait, the
      * run's move and the history together, without relying on Laravel to roll the nested
-     * transaction back, so the application's transaction commits none of it. recover()
-     * catches and logs that failure and returns normally; the wait stays open and a later
-     * recovery times it out once.
+     * transaction back, so the application's transaction commits none of it. The failure
+     * is logged and null is returned, so recover() goes on; the wait stays open and a later
+     * recovery times it out once. Outside an application transaction the same failure is
+     * logged and skipped the same way.
+     *
+     * When the closure's savepoint cannot be rolled back, the failure is rethrown instead
+     * (#670) and recover() stops: after a MySQL deadlock, for one, the database has already
+     * rolled the whole application transaction back, the savepoint with it, and every
+     * later write would run outside any transaction. What is rethrown is the exception the
+     * closure failed with as it reached the savepoint (a MySQL deadlock arrives as
+     * Laravel's DeadlockException), so an application's DB::transaction(..., attempts: n)
+     * can retry it.
      *
      * @param  array<string, mixed>  $wait
      * @return array<string, mixed>|null
+     *
+     * @throws Throwable when the closure failed and its savepoint could not be rolled back
      */
     protected function closeTimedOutWait(array $wait, string $waitName): ?array
     {
-        return ApplicationTransactionBoundary::run(
-            $this->connection,
-            fn (): ?array => $this->connection->transaction(function () use ($wait, $waitName): ?array {
-                if (! $this->durableRuns->releaseTimedOutWait($wait['run_id'], $waitName)) {
-                    return null;
-                }
+        $rollbackFailed = false;
+        $reportRollbackFailure = $this->reportTimeoutRollbackFailure((string) $wait['run_id'], $waitName);
 
-                // Only the context's metadata is written, over the row as it is when the write
-                // lands: another close of the run nested in this transaction is kept (#733).
-                $context = $this->runs->writeContextMetadata($wait['run_id'], $this->contextStore, static function (RunContext $context) use ($waitName): void {
-                    $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
-                    $outcomes[$waitName] = ['status' => 'timed_out', 'payload' => null, 'timed_out' => true];
-                    $context->mergeMetadata(['durable_wait_outcomes' => $outcomes]);
-                }, fn (RunContext $context) => $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds()));
-                // The run as it is after the publish: a close nested in it may have released
-                // the run, and the history and the caller follow that.
-                $updated = $this->runs->requireRun($wait['run_id']);
-                $this->historyStore->syncDurableState($wait['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($updated));
+        try {
+            return ApplicationTransactionBoundary::run(
+                $this->connection,
+                fn (): ?array => $this->connection->transaction(function () use ($wait, $waitName): ?array {
+                    if (! $this->durableRuns->releaseTimedOutWait($wait['run_id'], $waitName)) {
+                        return null;
+                    }
 
-                return $updated;
-            }),
-            $this->reportTimeoutRollbackFailure((string) $wait['run_id'], $waitName),
-        );
+                    // Only the context's metadata is written, over the row as it is when the write
+                    // lands: another close of the run nested in this transaction is kept (#733).
+                    $context = $this->runs->writeContextMetadata($wait['run_id'], $this->contextStore, static function (RunContext $context) use ($waitName): void {
+                        $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
+                        $outcomes[$waitName] = ['status' => 'timed_out', 'payload' => null, 'timed_out' => true];
+                        $context->mergeMetadata(['durable_wait_outcomes' => $outcomes]);
+                    }, fn (RunContext $context) => $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds()));
+                    // The run as it is after the publish: a close nested in it may have released
+                    // the run, and the history and the caller follow that.
+                    $updated = $this->runs->requireRun($wait['run_id']);
+                    $this->historyStore->syncDurableState($wait['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($updated));
+
+                    return $updated;
+                }),
+                static function (Throwable $rollbackFailure) use ($reportRollbackFailure, &$rollbackFailed): void {
+                    $rollbackFailed = true;
+                    $reportRollbackFailure($rollbackFailure);
+                },
+            );
+        } catch (Throwable $exception) {
+            // The closure's savepoint could not be restored (after a MySQL deadlock it went with
+            // the application's transaction): stop the sweep and let the application's own
+            // transaction handling see the failure.
+            if ($rollbackFailed) {
+                throw $exception;
+            }
+
+            $this->safeLog($this->logger, 'warning', 'laravel-swarm: skipping a timed-out durable wait during recovery; it is retried on the next sweep.', [
+                'run_id' => $wait['run_id'],
+                'wait_name' => $waitName,
+                'exception' => $exception::class,
+                'message' => $exception->getMessage(),
+            ]);
+
+            return null;
+        }
     }
 
     /**
      * Reports a savepoint that could not be rolled back after a failed wait timeout inside
      * an application transaction (after a real deadlock MySQL has already rolled the whole
-     * transaction back): the application must not commit it.
+     * transaction back): the application must not commit it. The failure itself is then
+     * rethrown by recover(), so this report is where the savepoint's own error is kept.
      *
      * @return Closure(Throwable): void
      */
     protected function reportTimeoutRollbackFailure(string $runId, string $waitName): Closure
     {
         return function (Throwable $rollbackFailure) use ($runId, $waitName): void {
-            $this->safeLog($this->logger, 'warning', 'laravel-swarm: could not roll a failed durable wait timeout back to its savepoint inside the application transaction; do not commit that transaction.', [
+            $this->safeLog($this->logger, 'warning', 'laravel-swarm: could not roll a failed durable wait timeout back to its savepoint inside the application transaction; recovery stops and rethrows the failure: do not commit that transaction.', [
                 'run_id' => $runId,
                 'wait_name' => $waitName,
                 'exception' => $rollbackFailure::class,
