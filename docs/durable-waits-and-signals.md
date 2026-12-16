@@ -529,7 +529,7 @@ callback, Laravel retries that callback when it recognizes a concurrency error
 and attempts remain. This includes a recognized lock-wait timeout that ended
 the transaction. A nested transaction passes a concurrency error outward.
 Laravel does not automatically retry an unrecognized error. One
-warning is logged for it, starting "laravel-swarm: could not roll a failed
+warning is logged for the failed close, starting "laravel-swarm: could not roll a failed
 durable wait timeout back to its savepoint", naming the run and the wait. It
 carries the savepoint's own error (`exception`, `message`) and the error the
 close failed with (`cause_exception`, `cause_message`). The "skipping a
@@ -550,9 +550,9 @@ succeeds. Typical examples are an InnoDB row-lock timeout with the default
 `innodb_rollback_on_timeout=OFF` and a PostgreSQL deadlock from which the
 savepoint restores the transaction. With `innodb_rollback_on_timeout=ON`,
 an InnoDB row-lock timeout rolls back the whole transaction and removes the
-savepoint, so recovery rethrows the close failure. So is a failure whose savepoint is gone
-for another reason, such as your own code rolling back to an older savepoint
-while the close fails.
+savepoint, so recovery rethrows the close failure. Recovery also rethrows when
+the savepoint is gone for another reason, such as your own code rolling back to
+an older savepoint while the close fails.
 
 This covers the wait-timeout part of the sweep. The existing catches in the earlier join repair and settlement paths still log
 and continue. Their handling of a lost transaction is tracked in #739.
