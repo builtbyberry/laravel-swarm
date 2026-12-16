@@ -117,9 +117,13 @@ function closerRollbackFailureBind(string $runId, bool $once = false, ?Throwable
 
 /**
  * A run with two timed-out waits: 'approval' is due first, so recovery closes it first.
+ * Each SwarmWaitTimedOut for the run is recorded for closerRollbackFailureWaits().
  */
 function closerRollbackFailureTwoWaits(string $task): string
 {
+    $announced = new ArrayObject;
+    app()->instance('closer-rollback-failure.announced', $announced);
+
     $manager = app(DurableSwarmManager::class);
     $runId = FakeSequentialSwarm::make()->dispatchDurable($task)->runId;
     $manager->wait($runId, 'approval', 'Waiting for #666', 3600);
@@ -127,6 +131,11 @@ function closerRollbackFailureTwoWaits(string $task): string
     DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'approval')->update(['timeout_at' => now('UTC')->subMinutes(2)]);
     DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'review')->update(['timeout_at' => now('UTC')->subMinute()]);
     DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['wait_timeout_at' => now('UTC')->subMinutes(2)]);
+    Event::listen(SwarmWaitTimedOut::class, static function (SwarmWaitTimedOut $event) use ($announced, $runId): void {
+        if ($event->runId === $runId) {
+            $announced[] = $event->waitName;
+        }
+    });
 
     return $runId;
 }
@@ -134,10 +143,9 @@ function closerRollbackFailureTwoWaits(string $task): string
 /**
  * The wait timeouts announced, and the state of each wait and its published outcome.
  *
- * @param  list<string>  $announced
  * @return array<string, mixed>
  */
-function closerRollbackFailureWaits(string $runId, array $announced): array
+function closerRollbackFailureWaits(string $runId): array
 {
     $metadata = json_decode((string) DB::table('swarm_contexts')->where('run_id', $runId)->value('metadata'), true);
     $outcomes = is_array($metadata['durable_wait_outcomes'] ?? null) ? $metadata['durable_wait_outcomes'] : [];
@@ -146,17 +154,13 @@ function closerRollbackFailureWaits(string $runId, array $announced): array
         'approval' => DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'approval')->value('status'),
         'review' => DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'review')->value('status'),
         'outcomes' => array_keys($outcomes),
-        'announced' => $announced,
+        'announced' => app('closer-rollback-failure.announced')->getArrayCopy(),
     ];
 }
 
 test('a wait timeout whose savepoint cannot be rolled back stops recovery and rethrows the failure (#670)', function (): void {
     $runId = closerRollbackFailureTwoWaits('timeout-rollback-failure-task');
     $logger = closerRollbackFailureBind($runId, once: true);
-    $announced = [];
-    Event::listen(SwarmWaitTimedOut::class, function (SwarmWaitTimedOut $event) use (&$announced): void {
-        $announced[] = $event->waitName;
-    });
     $escaped = null;
 
     DB::beginTransaction();
@@ -181,11 +185,14 @@ test('a wait timeout whose savepoint cannot be rolled back stops recovery and re
         ->and($reported[0]['context']['run_id'])->toBe($runId)
         ->and($reported[0]['context']['wait_name'])->toBe('approval')
         ->and($reported[0]['context']['exception'])->toBe(PDOException::class)
+        // It also names the error the close failed with, which the retry may swallow.
+        ->and($reported[0]['context']['cause_exception'])->toBe(DeadlockException::class)
+        ->and($reported[0]['context']['cause_message'])->toBe(CLOSER_ROLLBACK_FAILURE_DEADLOCK)
         // Not skipped and carried on from.
         ->and($logger->containing('skipping a timed-out durable wait during recovery'))->toBe([], $dump)
         // The sweep stopped: the later wait was not closed on the session the deadlock left
         // without a transaction, its outcome was not published and it was not announced.
-        ->and(closerRollbackFailureWaits($runId, $announced))->toBe([
+        ->and(closerRollbackFailureWaits($runId))->toBe([
             'approval' => 'waiting',
             'review' => 'waiting',
             'outcomes' => [],
@@ -197,10 +204,6 @@ test('any closer failure whose savepoint cannot be rolled back is rethrown as it
     $runId = closerRollbackFailureTwoWaits('timeout-rollback-failure-any-task');
     $failure = new RuntimeException('closer failed for #670');
     $logger = closerRollbackFailureBind($runId, once: true, failure: $failure);
-    $announced = [];
-    Event::listen(SwarmWaitTimedOut::class, function (SwarmWaitTimedOut $event) use (&$announced): void {
-        $announced[] = $event->waitName;
-    });
 
     // The application's transaction stays open, but its own rollback to an older savepoint,
     // made while Laravel rolls the closer's nested transaction back, takes the closer's
@@ -229,12 +232,49 @@ test('any closer failure whose savepoint cannot be rolled back is rethrown as it
         ->and($escaped)->toBe($failure)
         ->and($reported)->toHaveCount(1, $dump)
         ->and($reported[0]['context']['wait_name'])->toBe('approval')
+        ->and($reported[0]['context']['cause_exception'])->toBe(RuntimeException::class)
         ->and($logger->containing('skipping a timed-out durable wait during recovery'))->toBe([], $dump)
-        ->and(closerRollbackFailureWaits($runId, $announced))->toBe([
+        ->and(closerRollbackFailureWaits($runId))->toBe([
             'approval' => 'waiting',
             'review' => 'waiting',
             'outcomes' => [],
             'announced' => [],
+        ], $dump);
+
+    DB::rollBack();
+});
+
+test('a wait timeout that fails while its savepoint still rolls back is skipped, and recovery goes on to the next wait (#670)', function (): void {
+    $runId = closerRollbackFailureTwoWaits('timeout-rollback-failure-skip-task');
+    // A deadlock the database survives, as on Postgres: the transaction is not ended
+    // underneath, so the closer's savepoint rolls back.
+    $logger = closerRollbackFailureBind($runId, once: true, failure: new PDOException(CLOSER_ROLLBACK_FAILURE_DEADLOCK));
+    $escaped = null;
+
+    DB::beginTransaction();
+
+    try {
+        app(DurableSwarmManager::class)->recover(runId: $runId);
+    } catch (Throwable $e) {
+        $escaped = $e;
+    }
+
+    $dump = json_encode($logger->entries);
+    $skipped = $logger->containing('skipping a timed-out durable wait during recovery');
+
+    expect($escaped)->toBeNull()
+        ->and($skipped)->toHaveCount(1, $dump)
+        ->and($skipped[0]['context']['run_id'])->toBe($runId)
+        ->and($skipped[0]['context']['wait_name'])->toBe('approval')
+        ->and($skipped[0]['context']['exception'])->toBe(DeadlockException::class)
+        ->and($logger->containing('back to its savepoint'))->toBe([], $dump)
+        // The failed close was undone and left for the next sweep; the sweep went on and
+        // closed the later wait.
+        ->and(closerRollbackFailureWaits($runId))->toBe([
+            'approval' => 'waiting',
+            'review' => 'timed_out',
+            'outcomes' => ['review'],
+            'announced' => ['review'],
         ], $dump);
 
     DB::rollBack();

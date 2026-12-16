@@ -183,12 +183,13 @@ class DurableRecoveryCoordinator
             // write would then clobber. A run fanning out at that moment takes the run row
             // first, so this waits for it rather than deadlocking with it. Should the
             // transaction still fail (a lock timeout, a deadlock with something else), it is
-            // rolled back: the wait stays open, it is reported here, and the next sweep times
-            // it out again. No other run is affected. Inside an application transaction that
-            // survives the failure (a lock timeout), only the closure's own savepoint is
-            // rolled back. When that savepoint cannot be rolled back (a MySQL deadlock has
-            // already ended the whole application transaction, and the savepoint with it),
-            // the failure is rethrown and the sweep stops here (#670): see closeTimedOutWait().
+            // rolled back: the wait stays open, closeTimedOutWait() logs it and returns null,
+            // and the next sweep times it out again. No other run is affected. Inside an
+            // application transaction that survives the failure (a lock timeout), only the
+            // closure's own savepoint is rolled back. When that savepoint cannot be rolled
+            // back (a MySQL deadlock has already ended the whole application transaction, and
+            // the savepoint with it), closeTimedOutWait() rethrows the failure and the sweep
+            // stops here (#670).
             $updated = $this->closeTimedOutWait($wait, $waitName);
 
             if ($updated === null) {
@@ -591,6 +592,13 @@ class DurableRecoveryCoordinator
      * Laravel's DeadlockException), so an application's DB::transaction(..., attempts: n)
      * can retry it.
      *
+     * An override owns this contract: return null for a failure to log and skip, and let
+     * a failure escape only when the closure's savepoint could not be rolled back.
+     *
+     * The "savepoint could not be rolled back" signal is the boundary's onRollbackFailure
+     * callback firing. #739 applies the same rule to the earlier recovery phases: give
+     * that check one shared home then, rather than copying this flag into each phase.
+     *
      * @param  array<string, mixed>  $wait
      * @return array<string, mixed>|null
      *
@@ -598,8 +606,7 @@ class DurableRecoveryCoordinator
      */
     protected function closeTimedOutWait(array $wait, string $waitName): ?array
     {
-        $rollbackFailed = false;
-        $reportRollbackFailure = $this->reportTimeoutRollbackFailure((string) $wait['run_id'], $waitName);
+        $rollbackFailure = null;
 
         try {
             return ApplicationTransactionBoundary::run(
@@ -623,16 +630,17 @@ class DurableRecoveryCoordinator
 
                     return $updated;
                 }),
-                static function (Throwable $rollbackFailure) use ($reportRollbackFailure, &$rollbackFailed): void {
-                    $rollbackFailed = true;
-                    $reportRollbackFailure($rollbackFailure);
+                static function (Throwable $failure) use (&$rollbackFailure): void {
+                    $rollbackFailure = $failure;
                 },
             );
         } catch (Throwable $exception) {
             // The closure's savepoint could not be restored (after a MySQL deadlock it went with
-            // the application's transaction): stop the sweep and let the application's own
-            // transaction handling see the failure.
-            if ($rollbackFailed) {
+            // the application's transaction): report both errors, then stop the sweep and let
+            // the application's own transaction handling see the failure as it was raised.
+            if ($rollbackFailure !== null) {
+                $this->reportTimeoutRollbackFailure((string) $wait['run_id'], $waitName)($rollbackFailure, $exception);
+
                 throw $exception;
             }
 
@@ -650,19 +658,22 @@ class DurableRecoveryCoordinator
     /**
      * Reports a savepoint that could not be rolled back after a failed wait timeout inside
      * an application transaction (after a real deadlock MySQL has already rolled the whole
-     * transaction back): the application must not commit it. The failure itself is then
-     * rethrown by recover(), so this report is where the savepoint's own error is kept.
+     * transaction back): the application must not commit it. closeTimedOutWait() then
+     * rethrows the close's failure, so this report is the one log line for it: it keeps the
+     * savepoint's own error and, as the cause, the error the close failed with.
      *
-     * @return Closure(Throwable): void
+     * @return Closure(Throwable, ?Throwable): void
      */
     protected function reportTimeoutRollbackFailure(string $runId, string $waitName): Closure
     {
-        return function (Throwable $rollbackFailure) use ($runId, $waitName): void {
+        return function (Throwable $rollbackFailure, ?Throwable $cause = null) use ($runId, $waitName): void {
             $this->safeLog($this->logger, 'warning', 'laravel-swarm: could not roll a failed durable wait timeout back to its savepoint inside the application transaction; recovery stops and rethrows the failure: do not commit that transaction.', [
                 'run_id' => $runId,
                 'wait_name' => $waitName,
                 'exception' => $rollbackFailure::class,
                 'message' => $rollbackFailure->getMessage(),
+                'cause_exception' => $cause === null ? null : $cause::class,
+                'cause_message' => $cause?->getMessage(),
             ]);
         };
     }

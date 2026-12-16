@@ -524,11 +524,22 @@ MySQL deadlock: MySQL has already rolled your whole transaction back, the
 savepoint with it, and anything written after that would commit on its own. The
 exception is the one the close failed with (for a MySQL deadlock, Laravel's
 `DeadlockException`), so `DB::transaction(..., attempts: 3)` can retry your
-transaction. A warning naming the run and the wait is also logged; do not
-commit that transaction. If you retry, a `SwarmWaitTimedOut` already dispatched
-for an earlier wait in the failed attempt may be dispatched again. An ordinary
-lock-wait timeout, and any deadlock on Postgres (where rolling back to the
-savepoint keeps your transaction usable), are still logged and skipped.
+transaction. One warning is logged for it, starting "could not roll a failed
+durable wait timeout back to its savepoint", naming the run and the wait. It
+carries the savepoint's own error (`exception`, `message`) and the error the
+close failed with (`cause_exception`, `cause_message`). The "skipping a
+timed-out durable wait" warning is not logged in this case. Do not commit that
+transaction. If you retry, work done for an earlier wait in the failed attempt
+may happen again: its `SwarmWaitTimedOut` may be dispatched twice, and so may
+the run's next step job; the second job finds the step already taken and does
+nothing.
+
+The rule is whether the savepoint can still be rolled back, not what failed. A
+failure that leaves your transaction usable is still logged and skipped: a
+lock-wait timeout under MySQL's default `innodb_rollback_on_timeout=OFF`, or any
+deadlock on Postgres (where rolling back to the savepoint keeps your transaction
+usable). With `innodb_rollback_on_timeout=ON`, a lock-wait timeout ends the
+whole transaction too, so it is rethrown like a deadlock.
 
 This covers the wait-timeout part of the sweep. The join phases that run before
 it still log such a failure and continue; that is tracked in #739.
