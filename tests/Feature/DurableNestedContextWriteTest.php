@@ -42,14 +42,13 @@ use Illuminate\Support\Facades\DB;
  * The write now lands only while the row's metadata is as the writer read it; otherwise it
  * reads the row again and writes only its own change over it.
  *
- * Most #733 cases here: a step opens wait `b` on its own run, and a probe gated to one
- * writer (its class::method on the stack) signals `b`. The signal is accepted, and its
- * outcome is in the context and the history the writer leaves. The other cases say what
- * they expect instead: a close rolled back to its savepoint is in neither; with
- * active-context capture off, a hierarchical checkpoint keeps the close in the history and
- * a queued fan-out keeps the close waitForBranches() merged; a missing context row is
- * written as before; and a child dispatched inside a signal's publish keeps its dispatch
- * record. Every agent is faked.
+ * Most #733 cases here: wait `b` is open on the run, and a probe gated to one writer (its
+ * class::method on the stack) signals `b`. The signal is accepted, and its outcome is in
+ * the context and the history the writer leaves, with active-context capture off too. The
+ * other cases say what they expect instead: a close rolled back to its savepoint is in
+ * neither; a missing context row is written as before; a child dispatched inside a
+ * signal's publish keeps its dispatch record; and a queued fan-out with active-context
+ * capture off keeps a close that waitForBranches() merged. Every agent is faked.
  *
  * The per-writer matrix (#730) at the end of the file runs NestedStepWriterScenarios,
  * shared with the real-DB suite: each writer at its locking read and, except the run's
