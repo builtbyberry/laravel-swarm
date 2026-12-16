@@ -515,25 +515,32 @@ timeout outcome and dispatches the next durable step when the run can continue.
 
 If closing a timed-out wait fails (for example on a lock-wait timeout), the
 close is undone, a warning is logged, and the next sweep times the wait out
-again. `recover()` goes on to the other waits and returns normally.
+again. `recover()` goes on to the other waits. The one exception, inside your
+own transaction, follows.
 
 When you call `recover()` inside your own database transaction, each close takes
 its own savepoint. If the close fails and that savepoint cannot be rolled back,
 `recover()` stops and rethrows the failure instead (#670). This happens after a
 MySQL deadlock: MySQL has already rolled your whole transaction back, the
 savepoint with it, and anything written after that would commit on its own. The
-exception is the one the close failed with. For a MySQL deadlock that is
-Laravel's `DeadlockException`, so `DB::transaction(..., attempts: 3)` can retry
-your transaction; any other failure propagates as raised, with no retry. One
+exception is the one the close failed with; for a MySQL deadlock that is
+Laravel's `DeadlockException`. A deadlock, or any other error Laravel treats as
+a concurrency error (such as a lock-wait timeout that ended your transaction),
+is retried by `DB::transaction(..., attempts: 3)` while attempts remain; any
+other failure propagates as raised, with no retry. One
 warning is logged for it, starting "laravel-swarm: could not roll a failed
 durable wait timeout back to its savepoint", naming the run and the wait. It
 carries the savepoint's own error (`exception`, `message`) and the error the
 close failed with (`cause_exception`, `cause_message`). The "skipping a
 timed-out durable wait" warning is not logged in this case. Do not commit that
-transaction. If you retry, anything the failed attempt did that rolling back
-your transaction does not undo, such as events already dispatched and jobs
-already pushed or run, can happen again; a double dispatch is safe (see the
-[Operator Control Contract](durable-execution.md#operator-control-contract)).
+transaction.
+
+On a retry, events already dispatched and jobs already pushed or run in the
+failed attempt can happen again. When the run's next step job is queued twice,
+the step runs once and the extra job does nothing; but a step that ran inside
+the failed attempt (for example on the `sync` queue) was rolled back with it and
+runs again, repeating anything it did outside the database. Make a listener of your own on
+`SwarmWaitTimedOut` idempotent.
 
 The rule is whether the close's own savepoint can still be rolled back, not
 what failed. A failure after which that savepoint rolls back is still logged

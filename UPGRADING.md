@@ -369,19 +369,23 @@ on. After a MySQL deadlock that was wrong: MySQL had already rolled your whole t
 back, so every wait recovery closed after it was written outside any transaction, and your
 transaction's own writes were gone. Now, when a close fails and its savepoint cannot be
 rolled back, `recover()` stops and rethrows the failure (for a MySQL deadlock, Laravel's
-`DeadlockException`). For a deadlock, let it propagate: `DB::transaction(..., attempts: 3)`
-retries your transaction, and the retry closes the waits. Any other failure propagates as
-raised, with no retry. If you begin and commit the transaction yourself, catch it, roll
-back, and retry or leave the waits to the next `swarm:recover`. On a retry, anything the
-failed attempt did that rolling back your transaction does not undo, such as events already
-dispatched and jobs already pushed or run, can happen again; a double dispatch is safe (see
-the [Operator Control Contract](docs/durable-execution.md#operator-control-contract)).
+`DeadlockException`). A deadlock, or any other error Laravel treats as a concurrency error
+(such as a lock-wait timeout that ended your transaction), is retried by
+`DB::transaction(..., attempts: 3)` while attempts remain, and a retry that succeeds closes
+the waits; any other failure propagates as raised, with no retry. If you begin and commit
+the transaction yourself, catch it, roll back, and retry or leave the waits to the next
+`swarm:recover`.
+
+On a retry, events already dispatched and jobs already pushed or run in the failed attempt
+can happen again. When the run's next step job is queued twice, the step runs once and the
+extra job does nothing; but a step that ran inside the failed attempt (for example on the
+`sync` queue) was rolled back with it and runs again, repeating anything it did outside the
+database. Make a listener of your own on `SwarmWaitTimedOut` idempotent.
 
 **Logs.** In this case one warning is logged, starting "laravel-swarm: could not roll a failed
 durable wait timeout back to its savepoint" as before; its text now ends "recovery stops and
 rethrows the failure: do not commit that transaction.", and it carries the error the close
-failed with as
-`cause_exception` and `cause_message`. The "skipping a timed-out durable wait during
+failed with as `cause_exception` and `cause_message`. The "skipping a timed-out durable wait during
 recovery" warning, which earlier versions also logged here, is not. Adjust a log alert that
 matched either full message.
 

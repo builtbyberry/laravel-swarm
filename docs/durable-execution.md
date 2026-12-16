@@ -970,7 +970,8 @@ commits. See [concurrent wait creation and resume](https://github.com/builtbyber
 reported as `duplicate`, not re-applied) and `recover()` is lease-guarded, so a
 double dispatch is safe. Called inside an application transaction, `recover()`
 rethrows a wait-timeout close that failed when its savepoint could not be
-rolled back, as after a MySQL deadlock, so your transaction can be retried. See
+rolled back, as after a MySQL deadlock, instead of carrying on outside your
+transaction; a deadlock can then be retried by your `DB::transaction`. See
 [Timeouts](durable-waits-and-signals.md#timeouts).
 
 The same result objects back `DurableSwarmResponse::pause()`/`resume()`/`cancel()`

@@ -82,8 +82,9 @@ interface SwarmOperator
      *
      * Inside an application transaction, a wait-timeout close that fails and whose
      * savepoint cannot be rolled back (after a MySQL deadlock the database has already
-     * rolled that transaction back) is rethrown and the sweep stops, so the transaction
-     * can be retried. Other failed closes are logged and left for the next sweep.
+     * rolled that transaction back) is rethrown and the sweep stops, so the application
+     * can roll its transaction back and retry it. Other failed wait-timeout closes are
+     * logged and left for the next sweep.
      *
      * @return array<int, string> the run ids that were redispatched
      *
