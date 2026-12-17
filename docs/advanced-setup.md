@@ -204,9 +204,14 @@ into the wider compliance evidence chain.
 
 `swarm:relay` is required — durable runs stall permanently if the relay is
 not running. (With [eager dispatch](configuration.md#durable-eager-dispatch) on,
-the relay is the recovery sweep for lost pushes rather than the delivery path,
-and is still required.) It also drains the audit outbox and terminal callback deliveries,
-so a single schedule covers all three lanes. Use
+the relay is the recovery sweep for lost pushes on connections that eagerly push
+steps and branches, and is still required.) Eager dispatch shortens step and
+branch latency on connections that eagerly push them. With `sync`, `deferred`,
+or a failover path that can reach either before a terminal member, relay cadence
+governs delivery. Queued hierarchical join resumes also wait for the relay.
+
+The relay also drains the audit outbox and terminal callback deliveries, so a
+single schedule covers all three lanes. Use
 `swarm:relay --type=audit`, `--type=callback`, or `--type=step` to drain a
 single lane during focused recovery.
 

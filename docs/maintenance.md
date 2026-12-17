@@ -328,12 +328,16 @@ cycle and sleeps between cycles, so a fast polling cadence no longer costs a
 framework boot per tick.
 
 **Choosing daemon or schedule.** With
-[eager dispatch](configuration.md#durable-eager-dispatch) on, steps reach the
-queue as they commit and the relay is only the recovery sweep: an
-`everyMinute()` schedule entry is enough and needs no process supervisor. Run
-the daemon when you still want sub-minute polling — for example to deliver
-terminal callbacks or replay audit evidence within seconds, or because eager
-dispatch is off — without paying for a boot every second. An idle daemon
+[eager dispatch](configuration.md#durable-eager-dispatch) on, steps on
+connections that eagerly push steps and branches reach the queue as they commit
+and the relay is only their recovery sweep: an `everyMinute()` schedule entry is
+enough and needs no process supervisor. The relay still delivers `sync` and
+`deferred` continuations, running each inside its own cycle, and queued
+hierarchical join resumes remain relay-driven, so for those the relay cadence
+governs delivery. Run the daemon when you still want sub-minute polling — for
+example to deliver terminal callbacks or replay audit evidence within seconds,
+for `sync` or `deferred` continuations, or because eager dispatch is off —
+without paying for a boot every second. An idle daemon
 still polls: every selected lane takes and releases its lease and runs one
 empty claim query about every `max_sleep_ms` (3 s by default), around twenty
 times the load of an `everyMinute()` entry. Raise `max_sleep_ms` or narrow
@@ -467,6 +471,74 @@ meets the daemon's lease exits 1 and records `contended_lanes` (or
 `skipped_overlap`); that is expected, so keep the overlap to a tick or two and
 expect those exits if you alert on the scheduled command's exit code.
 
+#### When the relay stops on a deferred row
+
+On a `deferred` durable connection the relay runs each step inside its own drain,
+apart from the application's other `defer()` callbacks. If the installed
+`laravel/framework`, or a custom `DeferredCallbackCollection` binding or
+subclass, does not let it do that safely, the relay stops instead of delivering
+the row. It does not run the job's deferred callback, and it disarms that
+callback so nothing later in the process runs it either. It reports
+`DeferredIsolationUnsupportedException`. The message starts `swarm:relay cannot
+safely deliver deferred outbox entry`, names the framework version and the
+reason (with the collection class where one is involved), and identifies the accepting queue connection when the push exposes it.
+That name is read from the queue that accepted the push, so for a failover
+connection it is the member that took the job. The exception's `connection`
+property carries the same name, `entryId` the row and `result` what the drain
+did before it stopped. If `connection` is `null`, use the routing section below.
+
+The run still drains the other selected lanes (audit and callback) once, then
+fails: a one-shot run exits 1, and a daemon stops with reason `error` at the end
+of that cycle. Earlier successes of the stopped batch were deleted while the
+relay still owned their reservations. Earlier skips and transient failures are
+counted in the exception's `result`. The affected row and the rest of the batch
+stay reserved. After `swarm.durable.relay.reservation_timeout_seconds` a later
+run reclaims them and stops again on the same row, so continuations on that
+connection stay stalled until the cause is removed. A run that encounters the
+stop attempts only one batch in each remaining selected lane. To clear a larger
+audit or callback backlog without encountering the durable stop, run
+`swarm:relay --type=audit --type=callback --drain-until-empty`.
+
+To recover, do one of these and restart the relay:
+
+- Remove the cause: run a `laravel/framework` version the relay supports (pin
+  back or upgrade it), or remove the custom `DeferredCallbackCollection` binding
+  or subclass.
+- Point the connection the exception names at a worker-backed driver. Changing
+  `swarm.durable.queue.connection` routes only new runs, because each row keeps
+  the connection it was stored with.
+
+##### Which connection a stored row's job goes to
+
+Use this section when the exception cannot name the accepting connection. The
+relay first validates the connection stored on the row. An unknown stored name
+causes the row to be reported, skipped and deleted before a queued-resume
+override is applied. For a row that passes validation, Laravel selects the
+connection when the relay pushes the job.
+
+1. For a queued resume, any `swarm.queue.hierarchical_parallel.resume.connection`
+   other than `null` replaces the row's stored connection, and any
+   `swarm.queue.hierarchical_parallel.resume.name` other than `null` replaces its
+   stored queue name. An empty override (`''` or `'0'`) replaces the stored value
+   with none.
+2. The effective connection name (other than `''` or `'0'`, which mean none) is
+   the job's own connection, and Laravel uses it.
+3. With no connection set on the job, Laravel checks `Queue::route()` for its
+   class, parent classes, interfaces and traits, in that order. The first match
+   supplies the connection. A queue-only match uses `queue.default`. Either
+   match ends the connection lookup without consulting a forward.
+4. With no class route, Laravel checks `Queue::forward()` for the queue set on
+   the job. This is the stored queue name or, for a queued resume, the effective
+   queue name from step 1. `null`, `''` and `'0'` leave the job's queue unset. A
+   forward that supplies only a destination queue leaves the connection choice
+   at `queue.default`.
+5. Laravel's queue manager uses `queue.default` when the selected connection is
+   absent or falsy, including `''` and `'0'`.
+6. A failover connection tries its members in order until a push succeeds. If a
+   member is itself a failover connection, apply the same rule inside it. For a
+   deferred stop, repoint the individual deferred connection that accepted the
+   push.
+
 #### Rolling deploys
 
 During a rolling deploy, processes still on the previous release take the old
@@ -495,12 +567,17 @@ By default `swarm:relay` must run — on a schedule, or continuously as a
 [daemon](#daemon-relay) — at least as frequently as you want checkpointed
 steps to advance. Do not schedule it more often than every minute to make steps
 start sooner: turn on [eager dispatch](configuration.md#durable-eager-dispatch)
-instead, which queues each step as its checkpoint commits, and keep the relay on
-`everyMinute()` as the recovery sweep. The default limit is 100 rows per run;
-pass `--limit` to tune, or `--drain-until-empty` to clear a backlog in a single
-invocation. Without the relay scheduled, durable runs stall at the first step
-(with eager dispatch on, only lost pushes and relay-driven work stall, and
-`swarm:health --durable` reports them after twice the reservation timeout).
+instead, which queues each step as its checkpoint commits on connections that
+eagerly push steps and branches, and keep the relay on `everyMinute()` as the
+recovery sweep there. Eager dispatch shortens step and branch latency on
+connections that eagerly push them. With `sync`, `deferred`, or a failover path
+that can reach either before a terminal member, relay cadence governs delivery.
+Queued hierarchical join resumes also wait for the relay. The default limit is
+100 rows per run; pass `--limit` to tune, or `--drain-until-empty` to clear a
+backlog in a single invocation. Without the relay scheduled, durable runs stall
+at the first step (with eager dispatch on, only lost pushes and relay-driven
+work stall, except on `sync` and `deferred`, where every later step and branch does,
+and `swarm:health --durable` reports them after twice the reservation timeout).
 A scheduled relay can take a lane between a manual `--drain-until-empty` run's
 batches, which skips that lane for the rest of the run and exits non-zero:
 select the backlogged lane with `--type` or pause its schedule entry, and re-run
@@ -535,8 +612,8 @@ state change itself, so it commits the release and the continuation's outbox row
 together, like every other join release. Its queued-hierarchical resume is pushed
 by the next relay run, like normal queued-hierarchical join releases. Its
 step-durable continuation is pushed after commit when eager dispatch is enabled
-on a connection eager dispatch pushes to (not the `sync` driver or a failover
-chain that can reach a `sync` connection; see
+on a connection that eagerly pushes steps and branches (not the `sync` or
+`deferred` drivers or a failover chain that can reach either; see
 [Durable Eager Dispatch](configuration.md#durable-eager-dispatch)); otherwise it
 also waits for the relay. A failed eager
 push leaves the reserved row for the relay after the reservation timeout.

@@ -109,8 +109,7 @@ precision: a lease that had not ended before the attempt began rules it out, and
 an attempt that straddled the second the retry fell due is pushed again in one
 second. The job does not know which retry it was pushed for, so an old delivery
 waits for whatever retry is scheduled now; it never runs one early. This happens
-only with the flag on, on a connection eager dispatch pushes to (not the `sync`
-driver or a failover chain that can reach a `sync` connection; see
+only with the flag on, on a connection eligible for eager dispatch (see
 [Durable Eager Dispatch](configuration.md#durable-eager-dispatch)), when the retry is due within the
 reservation timeout, and at most three times per job. Otherwise, or if that push
 is lost, the relay's stale reclaim delivers the row as before. The bundled store
@@ -131,7 +130,7 @@ itself. With a required child swarm that has already failed it enters no boundar
 The released migration that creates `swarm_durable_outbox` describes only the
 relay path in its docblock; this section is the description of both.
 
-If you need to **record or stub dispatches** in tests, bind `DurableJobDispatcher` in the container before resolving `DurableSwarmManager`. That double sees relay dispatches and ordinary direct recovery redispatches: with eager dispatch on, pushes on commit build the job through `makeStepJob()` / `makeBranchJob()` and go straight to the queue, so observe them with `Queue::fake()`. This includes step-durable joins released by recovery; queued-hierarchical joins released by recovery reach the dispatcher through the relay. The package’s own feature tests use that pattern; see `tests/Feature/DurableSwarmTest.php` for a working example.
+If you need to **record or stub dispatches** in tests, bind `DurableJobDispatcher` in the container before resolving `DurableSwarmManager`. A double that overrides `pushStep()`, `pushBranch()` or `pushQueuedResumeById()` sees the database relay's pushes; one that overrides `dispatchStep()` or `dispatchBranch()` sees ordinary direct recovery redispatches. With eager dispatch on, pushes on commit build the job through `makeStepJob()` / `makeBranchJob()` and go straight to the queue, so observe them with `Queue::fake()`. This includes step-durable joins released by recovery; queued-hierarchical joins released by recovery reach the dispatcher through the relay, through `pushQueuedResumeById()`. See `tests/Feature/DurableSwarmTest.php` for a `dispatch*` double and `tests/Feature/DurableOutboxTest.php` for `push*` doubles that intercept the relay.
 
 ## Collaborator responsibilities
 
@@ -144,7 +143,7 @@ These classes live in `BuiltByBerry\LaravelSwarm\Runners\Durable\` unless noted.
 | `DurableRunContext` | Shared reload/save helpers and run-scoped coordination for the graph. |
 | `DurablePayloadCapture` | Capture/redaction helpers shared across handlers. |
 | `DurableSwarmStarter` | Run row creation and initial dispatch when a durable run starts. |
-| `DurableJobDispatcher` | Builds and returns `PendingDispatch` for step and branch jobs; dispatches queued hierarchical resume when configured. |
+| `DurableJobDispatcher` | Builds and returns `PendingDispatch` for step and branch jobs; dispatches queued hierarchical resume when configured. Relay pushes (`pushStep()`, `pushBranch()`, `pushQueuedResumeById()`) return the accepting queue's result. |
 | `DurableEagerDispatcher` | Pushes step and branch jobs on commit of the swarm transaction when `swarm.durable.eager_dispatch` is on; declares the DB-then-queue boundary. |
 | `DurableSignalHandler` | Signals, waits, and outcomes that release the run. |
 | `DurableRetryHandler` | Retry policy evaluation and scheduling metadata. |

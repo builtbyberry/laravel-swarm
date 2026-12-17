@@ -358,6 +358,66 @@ so it lists those too. Decide for each one whether to cancel it (`swarm:cancel`)
 it again from your application. The package has no supported command that releases such a
 run. There is no migration and no setting.
 
+### The relay runs `deferred` steps in its own cycle (#705)
+
+`swarm:relay` now runs a step, branch or queued hierarchical resume routed to a
+`deferred` queue connection inside its drain, apart from your application's other
+`defer()` callbacks, and deletes the outbox row only after the job has run. Before, it
+deleted the row as soon as the callback was registered, and the job usually ran only when
+the command completed successfully: at daemon exit, never after a failing one-shot run,
+and not at all if the process was killed. The relay and `swarm:health` now read stored
+connection names as Laravel reads them: `''` and `'0'` store no name (Laravel routes such a
+job when the relay pushes it), `'null'` is the null driver, and a connection the queue
+manager has already resolved is used after its configuration is removed. The `background`
+driver is unchanged (#738).
+
+**Eager dispatch no longer pushes steps and branches on `deferred`.** With
+`swarm.durable.eager_dispatch` on, steps and branches on a `deferred` connection (or a
+failover chain that can reach it before a terminal member) now wait for `swarm:relay`
+instead of being pushed when their transaction commits. There is no setting to restore the eager push. It registered a process-local callback whose execution depended on a later Laravel flush. If the process exited before an eligible flush, the callback was lost.
+If you use eager dispatch on `deferred` and need sub-minute delivery, run
+`swarm:relay --daemon` under a supervisor (see
+[Daemon relay](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay)) or move durable steps to a
+worker-backed connection. The relay runs each `deferred` step inside its drain, so keep
+`swarm.durable.relay.reservation_timeout_seconds` (default `60`) above `--limit` times
+the slowest step, or lower `--limit`.
+
+If the installed `DeferredCallbackCollection` does not keep its callbacks the way the
+relay isolates them with, the relay stops the batch without running the job's deferred callback and throws
+`DeferredIsolationUnsupportedException`, which names the framework version and
+identifies the accepting queue connection when the push exposes it. The run drains the other selected lanes before it fails.
+Earlier successes of the batch are deleted while the relay still owns their reservations
+(an earlier transient failure stays reserved, as usual); the affected and later rows are
+reclaimed after `swarm.durable.relay.reservation_timeout_seconds`, and the relay stops again
+on the same row until the cause is removed. The exception is public: catch it around
+`DurableOutbox::drain()` to read `result`, `entryId` and `connection`. See
+[When the relay stops on a deferred row](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#when-the-relay-stops-on-a-deferred-row) for the
+recovery steps.
+
+**A subclass of `DatabaseDurableOutbox` that overrides `dispatchEntry()`.**
+`DatabaseDurableOutbox` is `@internal`; if you subclass it (unsupported), the protected
+signature is now
+
+```php
+protected function dispatchEntry(object $entry, DurableJobDispatcher $jobs, ?QueueManager $queues): mixed
+```
+
+(it was `dispatchEntry(object $entry, array $knownConnections, DurableJobDispatcher $jobs): void`).
+Validate a stored connection name the way the relay does, with the `@internal`
+`BuiltByBerry\LaravelSwarm\Support\QueueConnectionName::unresolvable()`, instead of
+the removed list of known connections, or leave validation to `parent::dispatchEntry()`. An override must return the bus push result of the
+accepting queue (a `DeferredCallback` on `deferred`); otherwise the relay cannot run that
+step in its cycle, and on `deferred` the job waits for the end of the command as before.
+
+**A custom `DurableJobDispatcher` that intercepted relay pushes.** `DurableJobDispatcher`
+is `@internal`; if you extend it (unsupported), note that the relay now calls
+`pushStep()`, `pushBranch()` and `pushQueuedResumeById()`, which return the push result,
+instead of `dispatchStep()`, `dispatchBranch()` and `dispatchQueuedResumeById()`. Move a
+relay override to the `push*` method; ordinary direct recovery still uses `dispatch*`.
+Observe eager on-commit pushes with `Queue::fake()`.
+
+No migration and no new setting.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0
