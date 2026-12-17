@@ -192,10 +192,21 @@ test('a relay daemon killed inside a deferred continuation leaves its row reserv
                 relayDeferredKilledController($root, $rowId, $runId),
             ], 60);
             $this->fail('The killed daemon should have failed its process.');
-        } catch (ProcessSignaledException $exception) {
-            // The pool reports the killed daemon; the controller's observations are read from its file.
-            expect($exception->getSignal())->toBe(SIGKILL);
+        } catch (Throwable $exception) {
+            // The pool reports the killed daemon either as a signal (the PHP binary run
+            // directly) or as exit code 137, 128 + SIGKILL (the binary behind a shell
+            // wrapper, as on the Linux runners). The controller's observations are read
+            // from its file.
+            $killed = $exception instanceof ProcessSignaledException
+                ? $exception->getSignal() === SIGKILL
+                : $exception::class === Exception::class && str_contains($exception->getMessage(), 'Concurrent process failed with exit code [137]');
+
+            if (! $killed) {
+                throw $exception;
+            }
         }
+
+        expect(is_file($root.'/observed'))->toBeTrue();
 
         $seen = json_decode((string) file_get_contents($root.'/in-job'), true);
         $observed = json_decode((string) file_get_contents($root.'/observed'), true);
