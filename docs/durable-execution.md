@@ -967,7 +967,8 @@ transaction; the run stays paused. The latter is not a database concurrency
 error, so `attempts:` does not retry it. Retry resume after the transaction
 commits. See [concurrent wait creation and resume](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#concurrent-wait-creation-and-resume).
 `signal()` is idempotent per `idempotencyKey` (a duplicate delivery is
-reported as `duplicate`, not re-applied) and duplicate recovery jobs check the expected step and its lease.
+reported as `duplicate`, not re-applied) and `recover()` is lease-guarded, so a
+double dispatch is safe.
 Inside an application transaction, `recover()` stops and rethrows the
 wait-timeout close failure if rollback to the closer's own savepoint fails.
 An InnoDB deadlock can remove the whole transaction. Application code can
