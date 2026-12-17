@@ -290,11 +290,13 @@ When `swarm.persistence.driver` or any per-store driver override is `database`,
 `swarm.persistence.encrypt_at_rest` defaults to **true**. Laravel Swarm then
 seals selected sensitive **string** columns written by database-backed stores
 (for example persisted context `input`, run history final `output` and per-step
-agent I/O, durable branch input and output, hierarchical node outputs, and child
-durable run outputs plus top-level `input` inside stored `context_payload` JSON)
+agent I/O, durable branch input and output, hierarchical node outputs, child
+durable run outputs plus top-level `input` inside stored `context_payload` JSON, and
+the whole context kept in `recovery_input` for a child that has to be recovered)
 using Laravel’s encrypter and your application `APP_KEY`—the same family of
 primitive as encrypted Eloquent casts. Stored values are prefixed (`sw0:`) so
-older plaintext rows remain readable.
+older plaintext rows remain readable. In `recovery_input` that prefix follows a
+`v1:retained:` marker.
 
 Native operational envelopes are stricter: `swarm_native_inputs.payload` must be
 `sw0:` sealed and is rejected if plaintext or undecryptable. This prevents a
@@ -401,6 +403,12 @@ with a clear configuration error. Set `swarm.capture.active_context` to `true`
 (or `SWARM_CAPTURE_ACTIVE_CONTEXT=true`) for any app that uses queued or durable
 swarms; you can still leave `inputs`, `outputs`, and `artifacts` capture disabled
 if you want redacted history while keeping worker-safe runtime context.
+
+A durable child swarm's input is also kept until the child finishes, so recovery can
+start a child whose worker died first. That copy needs `active_context` and has its
+own setting, `swarm.durable.child_swarms.retain_input` (on by default); turn it off to
+keep no copy. See
+[Durable child swarms](durable-child-swarms.md#a-worker-that-dies-before-starting-the-child).
 
 This setting is not encryption and it is not a replay mechanism.
 Use input/output/artifact capture settings to control terminal history, stream

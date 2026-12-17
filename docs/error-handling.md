@@ -33,7 +33,7 @@ the run takes the terminal failure path.
 changed this upstream. A throwing tool no longer ends the run: the handler's
 exception is wrapped in an internal `ToolExecutionException`, and the text
 generation loop reports it and hands the model `The tool call failed: <message>`
-as a failed tool result so the agent can recover. On `laravel/ai` 1.0–1.3 the
+as a failed tool result so the agent can recover. On `laravel/ai` 1.3 the
 exception simply propagated.
 
 Swarm preserves its own contract across that change.
@@ -43,7 +43,7 @@ which behavior you get:
 | Value | Behavior |
 | --- | --- |
 | `propagate` (default) | The handler's own exception is rethrown and the swarm run fails, on every supported `laravel/ai` version. |
-| `recover` | Defer to `laravel/ai`. On >= 1.4 the failure is reported and returned to the model and the run continues; on 1.0–1.3 `laravel/ai` has no such recovery, so this behaves as `propagate`. |
+| `recover` | Defer to `laravel/ai`. On >= 1.4 the failure is reported and returned to the model and the run continues; on 1.3 `laravel/ai` has no such recovery, so this behaves as `propagate`. |
 
 An unrecognised value falls back to `propagate`. The read itself stays quiet,
 because it happens inside the failure path — `swarm:health` is where the
@@ -145,7 +145,7 @@ alive at the first level on 1.4.1+: set `recover`, or hold `laravel/ai` at 1.4.0
 ### When `propagate` does not apply
 
 `propagate` is implemented by a wildcard `ToolFailed` listener that rethrows from
-inside `laravel/ai`'s own catch block, which is the program point where 1.0–1.3
+inside `laravel/ai`'s own catch block, which is the program point where 1.3
 failed. It therefore holds **only while that event dispatch reaches Swarm's
 listener.** On `laravel/ai` >= 1.4, two things leave `laravel/ai`'s recovery in
 place regardless of the configured policy:
@@ -384,6 +384,26 @@ try {
 **When thrown:** when the orchestration deadline set by `#[Timeout]` is exceeded. See [Timeout Behavior](#timeout-behavior) for the exact semantics.
 
 **Public properties:** none beyond the inherited `message`.
+
+---
+
+### `UnrecoverableChildIntentException`
+
+**Full class:** `BuiltByBerry\LaravelSwarm\Exceptions\UnrecoverableChildIntentException`
+
+**When used:** `swarm:recover` found a child swarm whose worker died before starting it, and either the input its parent gave it is not available or the worker had already claimed the child. You cannot catch it: recovery records it as the failure class of the child, closes the parent's wait as `child_failed`, dispatches `SwarmChildFailed` and logs an error. Dispatch the work again, under a new run id, if it is still needed.
+
+See [A worker that dies before starting the child](durable-child-swarms.md#a-worker-that-dies-before-starting-the-child).
+
+---
+
+### `RequiredChildSwarmFailedException`
+
+**Full class:** `BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException`
+
+**When used:** a child swarm the parent marked as required failed or was cancelled. You cannot catch it: the durable worker records it as the parent's failure and dispatches `SwarmFailed`. The failure record holds `child_run_id` and `child_swarm_class` next to `class`, also when capture settings redact its message. With `swarm.capture.inputs` and `swarm.capture.outputs` both on, the exception on the event also has `$childRunId`, `$childSwarmClass` and `$childStatus` (`failed` or `cancelled`); otherwise the event carries a redacted `SwarmException` and names this class in `exceptionClass`. For the cause, see the child's `failure` under `children` in `php artisan swarm:inspect <parent-run-id> --json`.
+
+See [Requiring a child swarm](durable-child-swarms.md#requiring-a-child-swarm).
 
 ---
 
@@ -755,7 +775,9 @@ Note: for `queue()` and `broadcastOnQueue()`, input guardrails run twice — onc
 - Redispatches runs where the lease has expired and the status is `pending` or `running`
 - Releases branch parents that are waiting on branches that have all reached terminal state. The release and the continuation's outbox row commit together; `swarm:relay` pushes the continuation (or eager dispatch, for step-durable runs), so run the relay as well, on a schedule or as a daemon
 - Dispatches due retries (runs where `next_retry_at` has passed)
+- Redispatches a retry in the stale-run sweep if its worker dies after taking the lease, before or after it starts running, once the lease has expired and the row has been idle for `swarm.durable.recovery.grace_seconds`.
 - Releases timed-out durable waits
+- Delivers the outcome of a child swarm whose parent was never told, and continues the parent (with a custom store, only an outcome already recorded on the child)
 
 Recovery is safe to run repeatedly — it is idempotent. It does not replay completed steps. Schedule it frequently:
 

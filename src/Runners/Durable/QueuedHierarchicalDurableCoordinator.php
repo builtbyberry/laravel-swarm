@@ -15,7 +15,9 @@ use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Runners\QueueHierarchicalParallelBoundary;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmAttributeResolver;
 use BuiltByBerry\LaravelSwarm\Support\BranchWaitPayload;
+use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\NativeInputManager;
+use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use BuiltByBerry\LaravelSwarm\Support\SwarmExecutionState;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
@@ -131,17 +133,28 @@ class QueuedHierarchicalDurableCoordinator
             ]);
 
         $this->connection->transaction(function () use ($runId, $token, $context, $boundary, $branches, $state): void {
+            $captured = $this->capture->activeContext($context);
             $this->durableRuns->waitForBranches($runId, new BranchWaitPayload(
                 executionToken: $token,
                 nextStepIndex: $boundary->nextStepIndexAfterJoin,
                 parentNodeId: $boundary->parentParallelNodeId,
-                context: $this->capture->activeContext($context),
+                context: $captured,
                 ttlSeconds: $this->runs->ttlSeconds(),
                 routeCursor: $boundary->routeCursor,
                 routePlan: $boundary->routePlan,
                 totalSteps: $boundary->totalSteps,
                 branches: $branches,
             ));
+            // waitForBranches() merged what a wait closer committed into the captured
+            // context; a capture that returned a separate object hands it back here (#652).
+            if ($captured !== $context) {
+                DurableCloserOutcomes::mergeInto($context, $captured->metadata);
+            }
+            // The context is written again, as before, but conditionally: a write of the run
+            // nested in this transaction since waitForBranches() wrote it is merged in and
+            // kept, as at a sequential checkpoint (#733). Written before the history, so the
+            // history below carries it too.
+            $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->activeContext($context));
 
             if ($this->durableRuns instanceof StoresDurableCitationEvidence) {
                 foreach ($boundary->stepsSoFar as $step) {
@@ -164,7 +177,6 @@ class QueuedHierarchicalDurableCoordinator
                 $state->leaseSeconds,
             );
 
-            $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
             $this->nativeInputs->commitConsumedMessages($context, $state->nativeSettingsAttempt);
 
             $run = $this->runs->requireRun($runId);

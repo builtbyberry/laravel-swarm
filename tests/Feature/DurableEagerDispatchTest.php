@@ -1190,7 +1190,7 @@ test('flag on: a sync queue connection keeps plain relay rows and pushes nothing
         ->and($rows[0]->reserved_at)->toBeNull();
 });
 
-test('flag on: a failover connection that can fall back to sync keeps plain relay rows and pushes nothing (#700)', function (array $connections, ?string $connection): void {
+test('flag on: a deferred connection, or a failover connection that can fall back to sync or deferred, keeps plain relay rows and pushes nothing (#700, #705)', function (array $connections, ?string $connection): void {
     eagerOn();
     Queue::fake();
 
@@ -1218,6 +1218,9 @@ test('flag on: a failover connection that can fall back to sync keeps plain rela
     'a failover chain falling back to sync' => [['eager-in-process' => ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-sync']], 'eager-redis' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default'], 'eager-sync' => ['driver' => 'sync']], 'eager-in-process'],
     'a failover chain reaching sync through a nested failover' => [['eager-in-process' => ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-inner']], 'eager-inner' => ['driver' => 'failover', 'connections' => ['eager-db', 'eager-sync']], 'eager-redis' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default'], 'eager-db' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default'], 'eager-sync' => ['driver' => 'sync']], 'eager-in-process'],
     'the default connection, when the swarm names none, a failover to sync' => [['eager-in-process' => ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-sync']], 'eager-redis' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default'], 'eager-sync' => ['driver' => 'sync']], null],
+    // The deferred driver runs the job in the pushing process; the relay runs it in its drain (#705).
+    'deferred' => [['eager-in-process' => ['driver' => 'deferred']], 'eager-in-process'],
+    'a failover chain falling back to deferred' => [['eager-in-process' => ['driver' => 'failover', 'connections' => ['eager-db', 'eager-deferred']], 'eager-db' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default'], 'eager-deferred' => ['driver' => 'deferred']], 'eager-in-process'],
 ]);
 
 test('flag on: a parallel fan-out on a failover connection that can fall back to sync keeps plain branch rows and pushes no branch (#700)', function (): void {
@@ -1238,7 +1241,7 @@ test('flag on: a parallel fan-out on a failover connection that can fall back to
         ->and($branchRows->whereNotNull('reserved_at'))->toHaveCount(0);
 });
 
-test('flag on: worker, deferred and background connections, and failover chains that cannot reach sync, are pushed directly as before (#700)', function (array $connections): void {
+test('flag on: worker and background connections, and failover chains that cannot reach sync or deferred, are pushed directly as before (#700, #705)', function (array $connections): void {
     eagerOn();
     Queue::fake();
 
@@ -1259,10 +1262,8 @@ test('flag on: worker, deferred and background connections, and failover chains 
 })->with([
     'database' => [['eager-worker' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']]],
     'redis' => [['eager-worker' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default']]],
-    // These run the job in the application after the response, not inline: still pushed.
-    'deferred' => [['eager-worker' => ['driver' => 'deferred']]],
+    // Background spawns a separate process after the response: still pushed (#738).
     'background' => [['eager-worker' => ['driver' => 'background']]],
-    'a failover chain falling back to deferred' => [['eager-worker' => ['driver' => 'failover', 'connections' => ['eager-db', 'eager-deferred']], 'eager-db' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default'], 'eager-deferred' => ['driver' => 'deferred']]],
     'a failover chain of worker queues' => [['eager-worker' => ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-db']], 'eager-redis' => ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default'], 'eager-db' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']]],
     // Classifier only: Laravel's own failover push does not guard against the cycle.
     'a failover chain that lists itself' => [['eager-worker' => ['driver' => 'failover', 'connections' => ['eager-worker', 'eager-db']], 'eager-db' => ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']]],
@@ -1330,8 +1331,8 @@ test('flag on: a failover graph with shared members is classified with each conn
     $dispatcher = app()->make(DurableEagerDispatcher::class, ['config' => $config]);
 
     expect($dispatcher->directFor('eager-level-0'))->toBeTrue()
-        // One read each for the flag and the relay's connection names, then one per connection.
-        ->and($config->reads)->toBe(17);
+        // One read for the flag, then one per connection.
+        ->and($config->reads)->toBe(16);
 });
 
 test('flag on: an int-backed enum default set through the queue manager is classified as Laravel resolves it (#700)', function (): void {
@@ -1343,25 +1344,39 @@ test('flag on: an int-backed enum default set through the queue manager is class
         ->and(app(DurableEagerDispatcher::class)->directFor(null))->toBeFalse();
 });
 
-test('flag on: a connection name the relay would refuse is pushed directly as before, not left to a relay that discards its row (#700)', function (string $connection): void {
+test('flag on: a numeric or empty connection name is classified as Laravel resolves it and left to the relay, which reads it the same way (#700, #705)', function (string $connection): void {
     eagerOn();
     config()->set('queue.default', 'eager-default-sync');
     config()->set('queue.connections.eager-default-sync', ['driver' => 'sync']);
     config()->set('queue.connections.eager-redis', ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default']);
-    // The key 1 is an int in queue.connections, so the relay's strict check never matches '1'.
+    // The key 1 is an int in queue.connections; Laravel looks '1' up by its string form.
     config()->set('queue.connections.1', ['driver' => 'failover', 'connections' => ['eager-redis', 'eager-default-sync']]);
 
-    expect(app(DurableEagerDispatcher::class)->directFor($connection))->toBeTrue();
+    expect(app(DurableEagerDispatcher::class)->directFor($connection))->toBeFalse();
 })->with([
     'a numeric name' => ['1'],
     'an empty name, read by Laravel as the sync default' => [''],
 ]);
 
-test('flag on: a numeric connection name whose own driver is sync is pushed directly, since the relay would discard its row (#700)', function (): void {
+test('flag on: a numeric or falsy connection name that Laravel resolves to a worker queue is pushed directly (#705)', function (string $connection): void {
+    eagerOn();
+    config()->set('queue.connections.eager-default-redis', ['driver' => 'redis', 'connection' => 'default', 'queue' => 'default']);
+    config()->set('queue.default', 'eager-default-redis');
+    // The key 1 is an int in queue.connections; Laravel looks '1' up by its string form.
+    config()->set('queue.connections.1', ['driver' => 'database', 'table' => 'jobs', 'queue' => 'default']);
+
+    expect(app(DurableEagerDispatcher::class)->directFor($connection))->toBeTrue();
+})->with([
+    'a numeric name on a database driver' => ['1'],
+    'an empty name, read as a redis default' => [''],
+    'the name 0, read as a redis default' => ['0'],
+]);
+
+test('flag on: a numeric connection name whose own driver is sync is left to the relay (#700, #705)', function (): void {
     eagerOn();
     config()->set('queue.connections.1', ['driver' => 'sync']);
 
-    expect(app(DurableEagerDispatcher::class)->directFor('1'))->toBeTrue();
+    expect(app(DurableEagerDispatcher::class)->directFor('1'))->toBeFalse();
 });
 
 test('flag on: a failover member whose config cannot be read is passed over, not thrown on (#700)', function (string $member): void {
@@ -1397,11 +1412,22 @@ test('flag on: a failover chain stops at a member whose push does not throw, so 
 
     expect(app(DurableEagerDispatcher::class)->directFor('eager-chain'))->toBeTrue();
 })->with([
-    'deferred before sync' => [['eager-deferred', 'eager-sync']],
     'background before sync' => [['eager-background', 'eager-sync']],
     'a null-driver connection before sync' => [['eager-null-driver', 'eager-sync']],
     'the reserved name null before sync' => [['null', 'eager-sync']],
-    'a nested failover that stops at deferred, before sync' => [['eager-inner', 'eager-sync']],
+]);
+
+test('flag on: a failover chain that reaches deferred before a terminal member is left to the relay (#705)', function (array $members): void {
+    eagerOn();
+    config()->set('queue.connections.eager-deferred', ['driver' => 'deferred']);
+    config()->set('queue.connections.eager-background', ['driver' => 'background']);
+    config()->set('queue.connections.eager-inner', ['driver' => 'failover', 'connections' => ['eager-deferred', 'eager-background']]);
+    config()->set('queue.connections.eager-chain', ['driver' => 'failover', 'connections' => $members]);
+
+    expect(app(DurableEagerDispatcher::class)->directFor('eager-chain'))->toBeFalse();
+})->with([
+    'deferred before background' => [['eager-deferred', 'eager-background']],
+    'a nested failover that stops at deferred, before background' => [['eager-inner', 'eager-background']],
 ]);
 
 /**
@@ -1494,13 +1520,14 @@ test('an ordinary after-child-intent crash commits its wait and recovers once wi
     $manager->recover(runId: $runId);
     expect($store->childRuns($runId))->toHaveCount(1)
         ->and($store->childRunForChild($child['child_run_id'])['dispatched_at'])->not->toBeNull()
+        // The input the parent gave the child, whatever the evidence view shows (#455).
         ->and(app(ContextStore::class)->find($child['child_run_id'])['input'])
-        ->toBe($child['context_payload']['input']);
+        ->toBe('{"child_task":"parent-task"}');
     expect(array_values(array_filter(
         eagerPushedAdvanceJobs(),
         fn (object $job): bool => $job instanceof AdvanceDurableSwarm && $job->runId === $child['child_run_id'],
     )))->toHaveCount(1);
-    // Capture-off recovery intentionally uses the persisted redacted payload (R4).
+    // The evidence view stays redacted.
     if (! $capture) {
         expect($child['context_payload']['input'])->toBe('[redacted]');
     }

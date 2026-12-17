@@ -123,7 +123,8 @@ test('a hierarchical checkpoint writes the run row, then the context row, then t
     $statements = checkpointLockOrderStatements($runId);
 
     checkpointLockOrderAssertRunFirst($statements);
-    expect(checkpointLockOrderFirst($statements, 'insert', 'swarm_contexts'))
+    // The context row is written in place when it exists (#733), inserted when it does not.
+    expect(checkpointLockOrderFirst($statements, '(?:insert|update)', 'swarm_contexts'))
         ->toBeLessThan(checkpointLockOrderFirst($statements, 'update', 'swarm_run_histories'), json_encode($statements));
 })->with([
     'generated (coordinator step)' => [FakeHierarchicalFullSwarm::class, 'hierarchical-durable-task'],

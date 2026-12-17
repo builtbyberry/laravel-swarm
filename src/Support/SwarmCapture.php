@@ -6,6 +6,7 @@ namespace BuiltByBerry\LaravelSwarm\Support;
 
 use BuiltByBerry\LaravelSwarm\Audit\CaptureDecision;
 use BuiltByBerry\LaravelSwarm\Contracts\CapturePolicy;
+use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Responses\CitationEvidence;
 use BuiltByBerry\LaravelSwarm\Responses\NativeStepResult;
@@ -190,11 +191,17 @@ class SwarmCapture
      * as `timed_out`). Use for JSON `failure` columns and durable detail
      * structures so Skip stays consistent with the error-message contract.
      *
+     * A failure caused by a required child swarm also names that child, whatever the policy.
+     *
      * @param  array{timed_out?: bool}  $extra
-     * @return array{message?: string, class: class-string<Throwable>, timed_out?: bool}
+     * @return array{message?: string, class: class-string<Throwable>, timed_out?: bool, child_run_id?: string, child_swarm_class?: string}
      */
     public function failureArray(Throwable $exception, array $extra = [], ?RunContext $context = null): array
     {
+        if ($exception instanceof RequiredChildSwarmFailedException) {
+            $extra += $exception->failureFields();
+        }
+
         $message = $this->applyFailureMessage($exception, $context);
 
         if ($message === null) {
@@ -432,6 +439,18 @@ class SwarmCapture
     public function capturesActiveContext(): bool
     {
         return $this->policy->activeContext() === CaptureDecision::Full;
+    }
+
+    /**
+     * Whether a context other than the running one may be kept as operational state. The
+     * context-free decision governs every active-context write, and a policy that decides
+     * per run or per actor is asked about this context, and the actor already bound to it,
+     * as well: both must allow it.
+     */
+    public function retainsActiveContextFor(RunContext $context): bool
+    {
+        return $this->capturesActiveContext()
+            && $this->policy->activeContext($context, $context->actor()) === CaptureDecision::Full;
     }
 
     public function capturesFailures(): bool

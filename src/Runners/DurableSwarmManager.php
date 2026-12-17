@@ -8,6 +8,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\Swarm;
+use BuiltByBerry\LaravelSwarm\Contracts\SwarmOperator;
 use BuiltByBerry\LaravelSwarm\Enums\CoordinationProfile;
 use BuiltByBerry\LaravelSwarm\Enums\DurableParallelFailurePolicy;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
@@ -205,10 +206,11 @@ class DurableSwarmManager
 
     /**
      * @param  string|array<string, mixed>|RunContext  $task
+     * @param  bool  $required  Fail the parent if this child fails or is cancelled, instead of continuing it.
      */
-    public function dispatchChildSwarm(string $parentRunId, string $childSwarmClass, string|array|RunContext $task, ?string $dedupeKey = null): DurableChildRun
+    public function dispatchChildSwarm(string $parentRunId, string $childSwarmClass, string|array|RunContext $task, ?string $dedupeKey = null, bool $required = false): DurableChildRun
     {
-        return $this->children->dispatchChildSwarm($parentRunId, $childSwarmClass, $task, $dedupeKey);
+        return $this->children->dispatchChildSwarm($parentRunId, $childSwarmClass, $task, $dedupeKey, required: $required);
     }
 
     public function pause(string $runId): DurablePauseResult
@@ -235,7 +237,13 @@ class DurableSwarmManager
     }
 
     /**
+     * See {@see SwarmOperator::recover()}
+     * for the wait-timeout rollback rule.
+     *
      * @return array<int, string>
+     *
+     * @throws \Throwable when a wait-timeout close fails inside an application transaction
+     *                    and its savepoint cannot be rolled back
      */
     public function recover(?string $runId = null, ?string $swarmClass = null, int $limit = 50): array
     {

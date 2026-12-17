@@ -13,6 +13,7 @@ use BuiltByBerry\LaravelSwarm\Enums\DurableParallelFailurePolicy;
 use BuiltByBerry\LaravelSwarm\Enums\ExecutionMode;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmStart;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmAttributeResolver;
@@ -99,6 +100,15 @@ class DurableSwarmStarter
                 'finished_at' => null,
                 'parent_run_id' => is_string($context->metadata['parent_run_id'] ?? null) ? $context->metadata['parent_run_id'] : null,
             ]);
+
+            // A child is failed by recovery or started, never both. Last of the locks this
+            // transaction takes: the run's insert has locked the parent, and a child intent
+            // is written in that order too.
+            if (is_string($context->metadata['parent_run_id'] ?? null)
+                && $this->durableRuns instanceof DatabaseDurableRunStore
+                && ! $this->durableRuns->admitChildRunStart($context->runId)) {
+                throw new SwarmException("Durable child swarm run [{$context->runId}] has already finished or was failed by recovery; it is not started.");
+            }
 
             if ($context->labels() !== []) {
                 $this->durableRuns->updateLabels($context->runId, $context->labels());

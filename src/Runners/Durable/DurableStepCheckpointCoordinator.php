@@ -92,7 +92,9 @@ class DurableStepCheckpointCoordinator
         // DurableHierarchicalCoordinator::checkpointBranchWait(). The callback consumes
         // native messages, then enters the durable boundary if one applies, then writes
         // the branch outbox entries (or holds) of a fan-out; with no fan-out and no
-        // boundary entered, it writes the step outbox entry. Those writes roll back with
+        // boundary entered, it writes the step outbox entry, or leaves the run waiting
+        // when a wait is still open (#658). With a required child that has already failed it
+        // enters no boundary and does not hold the run (#638). Those writes roll back with
         // a failed persistence attempt.
         $stepEntries = [];
         $branchEntries = [];
@@ -105,7 +107,7 @@ class DurableStepCheckpointCoordinator
         // join still sees every branch row, so the parent waits for all of them.
         $cap = $isBranchWait ? $this->admission->capForFanOut() : null;
 
-        $withTransaction = function () use ($run, $runId, $nextStepIndex, $hierarchicalResult, $context, $nativeSettingsAttempt, $cap, $swarm, $enterDurableBoundary, &$stepEntries, &$branchEntries, &$boundaryEffects, &$enteredBoundary): void {
+        $withTransaction = function (bool $waitsUncounted = false) use ($run, $runId, $nextStepIndex, $hierarchicalResult, $context, $nativeSettingsAttempt, $cap, $swarm, $enterDurableBoundary, &$stepEntries, &$branchEntries, &$boundaryEffects, &$enteredBoundary): void {
             // Reset in case the surrounding transaction is retried.
             $stepEntries = [];
             $branchEntries = [];
@@ -120,7 +122,13 @@ class DurableStepCheckpointCoordinator
             $deferEffects = static function (Closure $effect) use (&$boundaryEffects): void {
                 $boundaryEffects[] = $effect;
             };
-            $enteredBoundary = $enterDurableBoundary($run, $swarm, $context, $nextStepIndex, $deferEffects) === true;
+            // A required child that failed while the step ran has already been told to the run,
+            // so nothing else would fail it: the step this checkpoint dispatches does, or the
+            // join of the branches it dispatches (#638). The run enters no boundary and starts
+            // no further child on the way. A child failing from here on waits for the run row,
+            // then dispatches that job itself.
+            $mustFail = $this->recorder->failedRequiredChild($runId) !== null;
+            $enteredBoundary = ! $mustFail && $enterDurableBoundary($run, $swarm, $context, $nextStepIndex, $deferEffects) === true;
 
             if ($hierarchicalResult !== null && $hierarchicalResult->branches !== []) {
                 $branches = $this->durableRuns->branchesFor($runId, $hierarchicalResult->waitingParentNodeId);
@@ -147,8 +155,11 @@ class DurableStepCheckpointCoordinator
                 return;
             }
 
-            if ($enteredBoundary) {
-                // Every exit from this boundary dispatches its own continuation.
+            // Every exit from an entered boundary dispatches its own continuation, and the
+            // last close of a wait the step opened dispatches the next step.
+            if ($enteredBoundary || (! $mustFail && ($waitsUncounted
+                ? $this->recorder->holdUncountedRun($runId, $context)
+                : $this->recorder->holdForOpenWait($runId, $context)))) {
                 return;
             }
 

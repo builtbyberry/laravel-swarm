@@ -211,7 +211,7 @@ class SwarmWebhooks
             abort(401);
         }
 
-        if (abs(time() - (int) $timestamp) > $toleranceSeconds) {
+        if (abs(now()->getTimestamp() - (int) $timestamp) > $toleranceSeconds) {
             abort(401);
         }
 

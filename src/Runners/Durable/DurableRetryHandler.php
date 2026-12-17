@@ -97,6 +97,8 @@ class DurableRetryHandler
                     return;
                 }
 
+                // A wait may have closed while the step ran; scheduleRetry() holds the run row.
+                $this->runs->mergeCloserOutcomes($context);
                 $this->historyStore->syncDurableState($run['run_id'], 'pending', $this->capture->context($context), array_merge($context->metadata, $retryMetadata), $this->runs->ttlSeconds(), false, $token, $stepLeaseSeconds);
                 // Zero-delay retries are enqueued inside the transaction so the
                 // outbox row and the retry state change are always atomic.

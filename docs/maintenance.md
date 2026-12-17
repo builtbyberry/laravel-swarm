@@ -68,6 +68,11 @@ stream replay, durable runtime, durable node state, durable run state,
 node-output, and branch rows are not pruned, even if their retention window has
 elapsed.
 
+The rows of a child swarm's run that has ended are also kept while its parent is
+unfinished and has not been told the outcome, except its native inputs, which telling the
+parent does not need. `swarm:recover` tells it, and the next prune removes them. This
+applies to the bundled database store and its subclasses.
+
 History pruning only removes expired terminal rows (`completed`, `failed`, and
 `cancelled`). Context and artifact pruning skip rows that belong to active runs.
 Durable runtime pruning removes terminal runtime rows once their matching
@@ -105,8 +110,9 @@ already-targeted rows and does not produce orphan rows or constraint errors.
 `swarm_durable_runs.parent_run_id` and `swarm_durable_webhook_idempotency.run_id`
 use `ON DELETE SET NULL` so a pruned parent does not block child-run or
 idempotency-record retention. `swarm_durable_child_runs.child_run_id` has **no
-foreign key**: the referenced durable run may be pruned on its own retention
-timeline without affecting the parent's child-run registry.
+foreign key**: once the parent has been told the outcome, the referenced durable run
+may be pruned on its own retention timeline without affecting the parent's child-run
+registry.
 
 **Custom table names:** If you publish and rename any of these tables, your
 published migration copies must include the equivalent `ON DELETE CASCADE` /
@@ -322,12 +328,16 @@ cycle and sleeps between cycles, so a fast polling cadence no longer costs a
 framework boot per tick.
 
 **Choosing daemon or schedule.** With
-[eager dispatch](configuration.md#durable-eager-dispatch) on, steps reach the
-queue as they commit and the relay is only the recovery sweep: an
-`everyMinute()` schedule entry is enough and needs no process supervisor. Run
-the daemon when you still want sub-minute polling — for example to deliver
-terminal callbacks or replay audit evidence within seconds, or because eager
-dispatch is off — without paying for a boot every second. An idle daemon
+[eager dispatch](configuration.md#durable-eager-dispatch) on, steps on
+connections that eagerly push steps and branches reach the queue as they commit
+and the relay is only their recovery sweep: an `everyMinute()` schedule entry is
+enough and needs no process supervisor. The relay still delivers `sync` and
+`deferred` continuations, running each inside its own cycle, and queued
+hierarchical join resumes remain relay-driven, so for those the relay cadence
+governs delivery. Run the daemon when you still want sub-minute polling — for
+example to deliver terminal callbacks or replay audit evidence within seconds,
+for `sync` or `deferred` continuations, or because eager dispatch is off —
+without paying for a boot every second. An idle daemon
 still polls: every selected lane takes and releases its lease and runs one
 empty claim query about every `max_sleep_ms` (3 s by default), around twenty
 times the load of an `everyMinute()` entry. Raise `max_sleep_ms` or narrow
@@ -461,6 +471,74 @@ meets the daemon's lease exits 1 and records `contended_lanes` (or
 `skipped_overlap`); that is expected, so keep the overlap to a tick or two and
 expect those exits if you alert on the scheduled command's exit code.
 
+#### When the relay stops on a deferred row
+
+On a `deferred` durable connection the relay runs each step inside its own drain,
+apart from the application's other `defer()` callbacks. If the installed
+`laravel/framework`, or a custom `DeferredCallbackCollection` binding or
+subclass, does not let it do that safely, the relay stops instead of delivering
+the row. It does not run the job's deferred callback, and it disarms that
+callback so nothing later in the process runs it either. It reports
+`DeferredIsolationUnsupportedException`. The message starts `swarm:relay cannot
+safely deliver deferred outbox entry`, names the framework version and the
+reason (with the collection class where one is involved), and identifies the accepting queue connection when the push exposes it.
+That name is read from the queue that accepted the push, so for a failover
+connection it is the member that took the job. The exception's `connection`
+property carries the same name, `entryId` the row and `result` what the drain
+did before it stopped. If `connection` is `null`, use the routing section below.
+
+The run still drains the other selected lanes (audit and callback) once, then
+fails: a one-shot run exits 1, and a daemon stops with reason `error` at the end
+of that cycle. Earlier successes of the stopped batch were deleted while the
+relay still owned their reservations. Earlier skips and transient failures are
+counted in the exception's `result`. The affected row and the rest of the batch
+stay reserved. After `swarm.durable.relay.reservation_timeout_seconds` a later
+run reclaims them and stops again on the same row, so continuations on that
+connection stay stalled until the cause is removed. A run that encounters the
+stop attempts only one batch in each remaining selected lane. To clear a larger
+audit or callback backlog without encountering the durable stop, run
+`swarm:relay --type=audit --type=callback --drain-until-empty`.
+
+To recover, do one of these and restart the relay:
+
+- Remove the cause: run a `laravel/framework` version the relay supports (pin
+  back or upgrade it), or remove the custom `DeferredCallbackCollection` binding
+  or subclass.
+- Point the connection the exception names at a worker-backed driver. Changing
+  `swarm.durable.queue.connection` routes only new runs, because each row keeps
+  the connection it was stored with.
+
+##### Which connection a stored row's job goes to
+
+Use this section when the exception cannot name the accepting connection. The
+relay first validates the connection stored on the row. An unknown stored name
+causes the row to be reported, skipped and deleted before a queued-resume
+override is applied. For a row that passes validation, Laravel selects the
+connection when the relay pushes the job.
+
+1. For a queued resume, any `swarm.queue.hierarchical_parallel.resume.connection`
+   other than `null` replaces the row's stored connection, and any
+   `swarm.queue.hierarchical_parallel.resume.name` other than `null` replaces its
+   stored queue name. An empty override (`''` or `'0'`) replaces the stored value
+   with none.
+2. The effective connection name (other than `''` or `'0'`, which mean none) is
+   the job's own connection, and Laravel uses it.
+3. With no connection set on the job, Laravel checks `Queue::route()` for its
+   class, parent classes, interfaces and traits, in that order. The first match
+   supplies the connection. A queue-only match uses `queue.default`. Either
+   match ends the connection lookup without consulting a forward.
+4. With no class route, Laravel checks `Queue::forward()` for the queue set on
+   the job. This is the stored queue name or, for a queued resume, the effective
+   queue name from step 1. `null`, `''` and `'0'` leave the job's queue unset. A
+   forward that supplies only a destination queue leaves the connection choice
+   at `queue.default`.
+5. Laravel's queue manager uses `queue.default` when the selected connection is
+   absent or falsy, including `''` and `'0'`.
+6. A failover connection tries its members in order until a push succeeds. If a
+   member is itself a failover connection, apply the same rule inside it. For a
+   deferred stop, repoint the individual deferred connection that accepted the
+   push.
+
 #### Rolling deploys
 
 During a rolling deploy, processes still on the previous release take the old
@@ -489,12 +567,17 @@ By default `swarm:relay` must run — on a schedule, or continuously as a
 [daemon](#daemon-relay) — at least as frequently as you want checkpointed
 steps to advance. Do not schedule it more often than every minute to make steps
 start sooner: turn on [eager dispatch](configuration.md#durable-eager-dispatch)
-instead, which queues each step as its checkpoint commits, and keep the relay on
-`everyMinute()` as the recovery sweep. The default limit is 100 rows per run;
-pass `--limit` to tune, or `--drain-until-empty` to clear a backlog in a single
-invocation. Without the relay scheduled, durable runs stall at the first step
-(with eager dispatch on, only lost pushes and relay-driven work stall, and
-`swarm:health --durable` reports them after twice the reservation timeout).
+instead, which queues each step as its checkpoint commits on connections that
+eagerly push steps and branches, and keep the relay on `everyMinute()` as the
+recovery sweep there. Eager dispatch shortens step and branch latency on
+connections that eagerly push them. With `sync`, `deferred`, or a failover path
+that can reach either before a terminal member, relay cadence governs delivery.
+Queued hierarchical join resumes also wait for the relay. The default limit is
+100 rows per run; pass `--limit` to tune, or `--drain-until-empty` to clear a
+backlog in a single invocation. Without the relay scheduled, durable runs stall
+at the first step (with eager dispatch on, only lost pushes and relay-driven
+work stall, except on `sync` and `deferred`, where every later step and branch does,
+and `swarm:health --durable` reports them after twice the reservation timeout).
 A scheduled relay can take a lane between a manual `--drain-until-empty` run's
 batches, which skips that lane for the rest of the run and exits non-zero:
 select the backlogged lane with `--type` or pause its schedule entry, and re-run
@@ -529,8 +612,8 @@ state change itself, so it commits the release and the continuation's outbox row
 together, like every other join release. Its queued-hierarchical resume is pushed
 by the next relay run, like normal queued-hierarchical join releases. Its
 step-durable continuation is pushed after commit when eager dispatch is enabled
-on a connection eager dispatch pushes to (not the `sync` driver or a failover
-chain that can reach a `sync` connection; see
+on a connection that eagerly pushes steps and branches (not the `sync` or
+`deferred` drivers or a failover chain that can reach either; see
 [Durable Eager Dispatch](configuration.md#durable-eager-dispatch)); otherwise it
 also waits for the relay. A failed eager
 push leaves the reserved row for the relay after the reservation timeout.
@@ -822,8 +905,9 @@ operator procedures have been proven in production-like use.
 
 Laravel Swarm ships two scheduled GitHub Actions workflows with different
 failure policies. The moving-development nightly is a hard pull-request and
-pre-tag proof. The daily mutation workflow is informational and uses
-`continue-on-error: true`. The maintainer reviews both weekly as part of
+pre-tag proof. The daily mutation workflow is informational: it gates no pull
+request, and a low score does not fail it. A run that ends without a score does
+fail. The maintainer reviews both weekly as part of
 release-readiness and again before tagging any release.
 
 ### Nightly Laravel 13.x moving branch
@@ -874,6 +958,25 @@ release-readiness and again before tagging any release.
   parallel non-`ci-serial` execution data; serial verification is not merged
   into that report. Do not remove either half or lower the 80% floor.
 
+#### Coverage memory
+
+PHPUnit's coverage data lists every test that executed each line. Pest merges
+those lists from all workers, writes them to a file and loads the file back for
+the `--min` check while still holding the first copy, so the gate's memory grew
+with the number of tests rather than with the source. `composer test:coverage:ci`
+sets `SWARM_COVERAGE_COMPACT=1`, which turns on
+`tests/Support/Coverage/CompactCoverageExtension.php`: each worker reduces a
+line's list to one entry before writing its coverage file.
+Covered, uncovered and non-executable lines stay distinct, so the percentage and
+the 80% floor are unaffected.
+
+- **Leave it off** for anything that needs to know which test covered a line:
+  mutation testing, an HTML report, or `composer test:coverage`.
+- **It uses php-code-coverage classes marked `@internal`**, so a PHPUnit update
+  can break it. Pest's parallel run then exits 1 after reporting every test as
+  passed, with no message. Remove the `<extensions>` block from `phpunit.xml` and
+  run the command again to confirm that the extension is the cause.
+
 ### Daily Pest mutation
 
 `.github/workflows/mutation.yml`
@@ -893,8 +996,11 @@ release-readiness and again before tagging any release.
   trend weekly during release-readiness. There is no per-PR signal to react
   to.
 - **What to do when it fails.** Two failure modes:
-  - **Job error** (composer install, timeout, infrastructure). Re-run
-    manually. If it persists, treat it as a workflow bug.
+  - **Job error** (composer install, failing tests, timeout, infrastructure).
+    The run shows as failed and has no score. Pest runs the covering tests
+    before it mutates anything, so one failing test ends the run. Fix the test,
+    or re-run manually for an infrastructure error. If it persists, treat it as
+    a workflow bug.
   - **Surviving mutants reported.** Open the run output and read the surviving
     mutations. For each, decide whether the gap warrants a new test case, an
     assertion strengthening, or an explicit ignore comment. Do not chase a
@@ -918,7 +1024,8 @@ Raise the floor only after the baseline is stable. The criteria:
 
 When those hold, set `--min=<floor>` in the `test:mutation` composer script
 and note the change in `CHANGELOG.md` under the release that adopts it.
-Continue to keep the workflow `continue-on-error: true` for one additional
-release after introducing a floor, so a regression surfaces as a red badge
-rather than a blocked merge. Promote to a blocking job only after the floor
-has held through a full release cycle.
+Keep the job in its own scheduled workflow for one additional release after
+introducing a floor, so a regression surfaces as a red badge rather than a
+blocked merge. Do not add `continue-on-error`: it turns that badge green.
+Promote to a blocking job only after the floor has held through a full release
+cycle.

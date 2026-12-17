@@ -984,6 +984,14 @@ describe('failure boundaries', function () {
 
             $realContextStore->put($context, $ttl);
         });
+        // A wait closer writes the context's metadata alone (#733).
+        $contextStore->shouldReceive('putMetadataIfUnchanged')->andReturnUsing(function (string $runId, array $metadata, int $ttl, string $expected) use (&$failPublishFor, $realContextStore): int {
+            if ($runId === $failPublishFor) {
+                throw new RuntimeException('context store unavailable');
+            }
+
+            return $realContextStore->putMetadataIfUnchanged($runId, $metadata, $ttl, $expected);
+        });
         app()->instance(ContextStore::class, $contextStore);
         app()->forgetInstance(DurableSwarmManager::class);
         $manager = app(DurableSwarmManager::class);

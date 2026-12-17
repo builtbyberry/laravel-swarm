@@ -9,12 +9,15 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableNativeStepResults;
+use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException;
+use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmOpenException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmStep;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableNodeStreamRecorder;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRunContext;
+use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Illuminate\Database\Connection;
@@ -39,17 +42,20 @@ class DurableRunRecorder
 
     public function fail(string $runId, string $token, Throwable $exception, RunContext $context, int $stepLeaseSeconds): void
     {
-        $this->connection->transaction(function () use ($runId, $token, $exception, $context, $stepLeaseSeconds): void {
+        $this->connection->transaction(function () use ($runId, $token, $exception, $context): void {
             $this->durableRuns->markFailed($runId, $token, $this->capture->failureArray($exception, [
-                'timed_out' => str_contains(strtolower($exception->getMessage()), 'timeout'),
+                'timed_out' => $this->isTimeout($exception),
             ], $context));
             // A wait closer may have committed since this context was loaded; merged in
             // under the run row markFailed() holds, so the terminal context keeps it (#652).
-            $this->runs->mergeCloserOutcomes($context);
-            $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
-            $historyRow = $this->historyStore->find($runId);
-            $historyToken = is_array($historyRow) ? ($historyRow['execution_token'] ?? null) : null;
-            $this->historyStore->fail($runId, $exception, $this->ttlSeconds(), $historyToken, $stepLeaseSeconds);
+            // Written conditionally (#733): a child's outcome can still be delivered inside
+            // this transaction, as no status gates it, and is kept.
+            $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
+            // Not guarded by the history row's own lease (#720): it may be one a dead worker,
+            // or a fan-out that began long ago, left to expire. markFailed() has checked the
+            // durable lease, which decides who may end the run, and a history that has
+            // already ended is left alone.
+            $this->historyStore->fail($runId, $exception, $this->ttlSeconds());
         });
         $this->audit->emit('durable.failed', [
             'run_id' => $runId,
@@ -59,9 +65,16 @@ class DurableRunRecorder
             'execution_mode' => 'durable',
             'status' => 'failed',
             'exception_class' => $exception::class,
-            'timed_out' => str_contains(strtolower($exception->getMessage()), 'timeout'),
+            'timed_out' => $this->isTimeout($exception),
             'duration_ms' => $this->runs->durationMillisecondsFor($runId),
         ]);
+    }
+
+    protected function isTimeout(Throwable $exception): bool
+    {
+        // Its message carries a class name and a run id, either of which may say "timeout".
+        return ! $exception instanceof RequiredChildSwarmFailedException
+            && str_contains(strtolower($exception->getMessage()), 'timeout');
     }
 
     public function cancel(string $runId, string $token, RunContext $context, ?SwarmStep $step = null): void
@@ -71,9 +84,10 @@ class DurableRunRecorder
             $this->durableRuns->markCancelled($runId, $token);
             // A wait closer may have committed since this context was loaded; merged in
             // under the run row markCancelled() holds, so the terminal context and the
-            // history below keep it (#652).
-            $this->runs->mergeCloserOutcomes($context);
-            $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
+            // history below keep it (#652). Written conditionally (#733): a child's outcome
+            // can still be delivered inside this transaction, as no status gates it, and is
+            // kept.
+            $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
             $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), true);
         });
         $this->audit->emit('durable.cancelled', [
@@ -91,6 +105,7 @@ class DurableRunRecorder
     {
         $this->connection->transaction(function () use ($runId, $token, $context): void {
             $this->durableRuns->markPaused($runId, $token);
+            $this->runs->mergeCloserOutcomes($context);
             $this->historyStore->syncDurableState($runId, 'paused', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false);
         });
         $this->audit->emit('durable.paused', [
@@ -103,12 +118,26 @@ class DurableRunRecorder
         ]);
     }
 
+    /**
+     * Complete the run, unless a child it requires decides otherwise. That is settled here,
+     * with the run row held and before anything is written, so a child that is opened or
+     * ends while the last step finishes is never missed (#638).
+     *
+     * @throws RequiredChildSwarmFailedException a required child failed or was cancelled
+     * @throws RequiredChildSwarmOpenException a required child has not ended
+     */
     public function complete(string $runId, string $token, RunContext $context, SwarmResponse $capturedResponse, int $stepLeaseSeconds, ?SwarmStep $step = null, ?callable $withTransaction = null, bool $durableStreaming = false): void
     {
         $this->connection->transaction(function () use ($runId, $token, $context, $capturedResponse, $stepLeaseSeconds, $step, $withTransaction, $durableStreaming): void {
+            $this->lockOwnedRun($runId, $token);
+            $this->assertNoRequiredChildOutstanding($runId);
+            // A wait may have closed since the step loaded its context (#638).
+            $metadataText = $this->runs->mergeCloserOutcomes($context);
             $this->persistStepArtifacts($runId, $step);
             $this->durableRuns->markCompleted($runId, $token);
-            $this->contextStore->put($this->capture->terminalContext($context), $this->ttlSeconds());
+            // A close nested in this transaction since that read is merged in too (#733).
+            $this->runs->putMergedContext($context, $metadataText, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
+            $capturedResponse = DurableCloserOutcomes::inResponse($capturedResponse, $context);
             $this->historyStore->complete($runId, $capturedResponse, $this->ttlSeconds(), $token, $stepLeaseSeconds);
             // Seal the final node (#678). The terminal step completes the run instead
             // of checkpointing it, so without this barrier its streamed events, and a
@@ -164,14 +193,18 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $result, $step, $withTransaction, $durableStreaming): void {
             // The run row first, then context and history (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
+            $waitsUncounted = $this->waitsUncounted($runId);
+            // A wait may have closed since the step loaded its context (#638).
+            $this->runs->mergeCloserOutcomes($context);
             $method = $this->durableRuns instanceof StoresDurableNativeStepResults
                 ? 'checkpointHierarchicalStepWithNativeResult'
                 : 'checkpointHierarchicalStep';
+            $captured = $this->capture->activeContext($context);
             $this->durableRuns->{$method}(
                 runId: $runId,
                 executionToken: $token,
                 nextStepIndex: $nextStepIndex,
-                context: $this->capture->activeContext($context),
+                context: $captured,
                 ttlSeconds: $this->ttlSeconds(),
                 routeCursor: $result->routeCursor,
                 routePlan: $result->routePlan,
@@ -179,6 +212,11 @@ class DurableRunRecorder
                 totalSteps: $result->totalSteps,
                 clearBranchParentNodeIds: $result->clearBranchParentNodeIds,
             );
+            // The store merges into what it writes any close nested in this transaction since
+            // that read (#733); the history below carries it too.
+            if ($captured !== $context) {
+                DurableCloserOutcomes::mergeInto($context, $captured->metadata);
+            }
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
             $this->persistStepArtifacts($runId, $step);
             // Seal the just-committed node's streamed events in the SAME lease-fenced
@@ -201,7 +239,7 @@ class DurableRunRecorder
             // would prematurely seal a concurrent sibling's in-flight window.
             $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
             if ($withTransaction !== null) {
-                ($withTransaction)();
+                ($withTransaction)($waitsUncounted);
             }
         }, attempts: 3);
         $this->audit->emit('durable.checkpointed_hierarchical', [
@@ -220,6 +258,14 @@ class DurableRunRecorder
         $this->connection->transaction(function () use ($runId, $token, $nextStepIndex, $context, $stepLeaseSeconds, $durableStreaming, $withTransaction): void {
             // The run row before the history row (#655). See lockOwnedRun().
             $this->lockOwnedRun($runId, $token);
+            $waitsUncounted = $this->waitsUncounted($runId);
+            // A wait may have closed since the step loaded its context (#638).
+            $metadataText = $this->runs->mergeCloserOutcomes($context);
+            // The step's output becomes the next input in the transaction that moves the run
+            // past the step. Saved any earlier, a step that runs again because its checkpoint
+            // did not commit would receive its own output (#726). A close nested in this
+            // transaction since that read is merged in too (#733).
+            $this->runs->putMergedContext($context, $metadataText, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->activeContext($context));
             $this->historyStore->syncDurableState($runId, 'pending', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false, $token, $stepLeaseSeconds);
             $this->durableRuns->releaseForNextStep($runId, $token, $nextStepIndex);
             // Seal the just-committed node's streamed events in the SAME lease-fenced
@@ -231,7 +277,7 @@ class DurableRunRecorder
             // not re-hydrate the run just to read one bool. No-op unless it pinned on.
             $this->nodeStream->sealNodeBoundary($runId, $durableStreaming);
             if ($withTransaction !== null) {
-                ($withTransaction)();
+                ($withTransaction)($waitsUncounted);
             }
         }, attempts: 3);
         $this->audit->emit('durable.checkpointed', [
@@ -243,6 +289,101 @@ class DurableRunRecorder
             'status' => 'checkpointed',
             'next_step_index' => $nextStepIndex,
         ]);
+    }
+
+    /**
+     * Keep a run that has just checkpointed waiting while one of its waits is open, and
+     * publish that to its history. Returns whether the run is held; a held run's next step
+     * is dispatched by the close of its last open wait, not by this checkpoint (#658). Not
+     * called once a required child has failed (#638).
+     *
+     * Called inside the checkpoint transaction, after the cursor is written. A run on any
+     * store but the bundled one is never held.
+     */
+    public function holdForOpenWait(string $runId, RunContext $context): bool
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || ! $this->durableRuns->holdNextStepForOpenWait($runId)) {
+            return false;
+        }
+
+        $this->publishHeld($runId, $context);
+
+        return true;
+    }
+
+    /**
+     * holdForOpenWait() for a run that does not count its waits (#638).
+     */
+    public function holdUncountedRun(string $runId, RunContext $context): bool
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || ! $this->durableRuns->holdUncountedRun($runId)) {
+            return false;
+        }
+
+        $this->publishHeld($runId, $context);
+
+        return true;
+    }
+
+    /**
+     * holdForOpenWait() for a run whose last step is saved and that still waits for a
+     * required child (#638).
+     */
+    public function holdForRequiredChild(string $runId, RunContext $context): bool
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || ! $this->durableRuns->holdForRequiredChild($runId)) {
+            return false;
+        }
+
+        $this->publishHeld($runId, $context);
+
+        return true;
+    }
+
+    private function publishHeld(string $runId, RunContext $context): void
+    {
+        $this->historyStore->syncDurableState($runId, 'waiting', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), false);
+    }
+
+    /**
+     * The first required child of the run that failed or was cancelled. Only the bundled
+     * store can require a child.
+     *
+     * @return array{child_run_id: string, child_swarm_class: string, status: 'failed'|'cancelled'}|null
+     */
+    public function failedRequiredChild(string $runId): ?array
+    {
+        return $this->durableRuns instanceof DatabaseDurableRunStore ? $this->durableRuns->failedRequiredChild($runId) : null;
+    }
+
+    /**
+     * Whether the run was published as waiting while its step ran, and does not count its
+     * waits, so that holdForOpenWait() would not hold it (#638). Read before the checkpoint
+     * writes the run and its history. A wait opened before the step, or through the store
+     * alone, publishes nothing, and does not by itself hold such a run.
+     */
+    private function waitsUncounted(string $runId): bool
+    {
+        return $this->durableRuns instanceof DatabaseDurableRunStore
+            && $this->durableRuns->waitsUncounted($runId)
+            && $this->historyStore->isPublishedAsWaiting($runId);
+    }
+
+    private function assertNoRequiredChildOutstanding(string $runId): void
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore) {
+            return;
+        }
+
+        $child = $this->durableRuns->failedRequiredChild($runId);
+
+        if ($child !== null) {
+            throw new RequiredChildSwarmFailedException($child['child_run_id'], $child['child_swarm_class'], $child['status']);
+        }
+
+        if ($this->durableRuns->awaitsRequiredChild($runId)) {
+            throw new RequiredChildSwarmOpenException($runId);
+        }
     }
 
     /**

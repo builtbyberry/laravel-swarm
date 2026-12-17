@@ -195,6 +195,19 @@ test('ordinary checkpoint commits its declared boundary before another worker ca
     }
 })->with([DurableWaitAttributeSwarm::class, ChildDispatchingSwarm::class, OrdinaryBoundaryHierarchicalSwarm::class]);
 
+test('a step that opens a wait while it runs checkpoints before another worker can lease the next step (#638)', function (): void {
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('in-step-wait')->runId;
+    $dir = pausedCreateRaceDir();
+    $before = pausedCreateRaceSteps($runId);
+    [$executor, $observer] = app(ConcurrencyManager::class)->driver('process')->run([
+        pausedCreateRaceWorker('checkpoint', [$runId, $dir, true]),
+        pausedCreateRaceWorker('observeCheckpoint', [$runId, $dir]),
+    ]);
+    expect($executor)->toBe(['outcome' => 'checkpointed'])
+        ->and($observer)->toBe(['status' => 'waiting', 'open' => 1, 'leased' => false, 'next' => 1])
+        ->and(pausedCreateRaceSteps($runId))->toBe($before);
+});
+
 test('a resume that loses to a cancel inside an application snapshot never reports the stale paused status', function (string $isolation): void {
     $runId = pausedCreateRaceRun();
     $dir = pausedCreateRaceDir();
