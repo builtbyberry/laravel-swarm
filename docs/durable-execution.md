@@ -973,6 +973,12 @@ commits. See [concurrent wait creation and resume](https://github.com/builtbyber
 `signal()` is idempotent per `idempotencyKey` (a duplicate delivery is
 reported as `duplicate`, not re-applied) and `recover()` is lease-guarded, so a
 double dispatch is safe.
+Inside an application transaction, `recover()` stops and rethrows the
+wait-timeout close failure if rollback to the closer's own savepoint fails.
+An InnoDB deadlock can remove the whole transaction. Application code can
+also remove the savepoint while the transaction stays open. A retry of the
+outermost transaction can repeat effects that occurred before rollback. See
+[Timeouts](durable-waits-and-signals.md#timeouts).
 
 The same result objects back `DurableSwarmResponse::pause()`/`resume()`/`cancel()`
 and `signal()`.

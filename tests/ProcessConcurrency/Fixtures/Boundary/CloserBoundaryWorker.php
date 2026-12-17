@@ -12,6 +12,7 @@ use BuiltByBerry\LaravelSwarm\Events\SwarmChildCompleted;
 use BuiltByBerry\LaravelSwarm\Events\SwarmWaitTimedOut;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
+use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\LockBarrier;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\ResumeOpenWaitWorker;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -144,6 +145,174 @@ final class CloserBoundaryWorker
             'usable' => $usable,
             'legacy_levels' => LegacyNestedRollbackMySqlConnection::$handledAtLevel,
             'sentinel' => DB::connection('observer')->table('swarm_durable_runs')->where('run_id', $runId)->value('queue_name'),
+        ];
+    }
+
+    /**
+     * #670, the sweeper: the application's DB::transaction(..., attempts: 2) writes its own
+     * row and runs recovery for a run with two timed-out waits, 'approval' first. The holder
+     * process deadlocks the first close; MySQL rolls the sweeper's whole transaction back.
+     * What each attempt did is recorded inside the transaction callback, before Laravel's
+     * retry consumes it, and the second attempt first reads what a fresh session sees.
+     *
+     * @return array<string, mixed>
+     */
+    public static function deadlockSweep(string $runId, string $otherRunId, string $dir, bool $legacy): array
+    {
+        $logger = self::boot($legacy);
+        $announced = [];
+        Event::listen(SwarmWaitTimedOut::class, static function (SwarmWaitTimedOut $fired) use ($runId, &$announced): void {
+            if ($fired->runId === $runId) {
+                $announced[] = $fired->waitName;
+            }
+        });
+
+        // Longer than the barrier's polling budget: only the deadlock may end a wait.
+        DB::statement('set session innodb_lock_wait_timeout = 30');
+        $manager = app(DurableSwarmManager::class);
+        LockBarrier::signal($dir, 'sweeper-id', (string) LockBarrier::connectionId());
+        LockBarrier::await($dir, 'holder-locked');
+
+        $attempts = 0;
+        $results = [];
+        $beforeRetry = null;
+        $outer = null;
+
+        try {
+            DB::transaction(static function () use ($manager, $runId, $otherRunId, $dir, &$attempts, &$results, &$beforeRetry): void {
+                $attempts++;
+
+                if ($attempts === 2) {
+                    LockBarrier::await($dir, 'holder-done');
+                    $beforeRetry = self::observeDeadlock($runId, $otherRunId);
+                }
+
+                $manager->updateDetails($otherRunId, ['written' => 'attempt-'.$attempts]);
+
+                try {
+                    $manager->recover(runId: $runId);
+                    $results[] = 'returned';
+                } catch (Throwable $e) {
+                    $results[] = self::describe($e);
+
+                    throw $e;
+                }
+            }, 2);
+        } catch (Throwable $e) {
+            $outer = self::describe($e);
+        }
+
+        LockBarrier::await($dir, 'holder-done');
+        $announcedAtCommit = $announced;
+        $afterCommit = self::observeDeadlock($runId, $otherRunId);
+
+        $manager->recover(runId: $runId);
+
+        return [
+            'driver' => DB::connection()->getDriverName(),
+            'attempts' => $attempts,
+            'results' => $results,
+            'outer' => $outer,
+            'rollback_failures' => array_map(
+                static fn (array $entry): array => ['run_id' => $entry['context']['run_id'] ?? null, 'wait_name' => $entry['context']['wait_name'] ?? null],
+                $logger->containing('could not roll a failed durable wait timeout back to its savepoint'),
+            ),
+            'skipped' => count($logger->containing('skipping a timed-out durable wait during recovery')),
+            'legacy_levels' => LegacyNestedRollbackMySqlConnection::$handledAtLevel,
+            'before_retry' => $beforeRetry,
+            'announced_at_commit' => $announcedAtCommit,
+            'after_commit' => $afterCommit,
+            'after_next_recovery' => self::observeDeadlock($runId, $otherRunId) + ['announced' => $announced],
+        ];
+    }
+
+    /**
+     * #670, the holder: takes the run's context row, then makes itself the heavier InnoDB
+     * transaction (so InnoDB rolls the sweeper back, not it), waits until the engine shows
+     * the sweeper's close blocked on that row, and then asks for the run row the close
+     * already holds: a deadlock.
+     *
+     * @return array<string, mixed>
+     */
+    public static function deadlockHolder(string $runId, string $weightTable, string $dir): array
+    {
+        self::boot(false);
+        DB::statement('set session innodb_lock_wait_timeout = 30');
+        $self = LockBarrier::connectionId();
+        $blocked = false;
+        $waitingOn = null;
+        $snapshot = [];
+        $updated = null;
+        $failure = null;
+
+        try {
+            DB::beginTransaction();
+            DB::table('swarm_contexts')->where('run_id', $runId)->lockForUpdate()->first();
+            DB::table($weightTable)->insert(array_map(static fn (int $n): array => ['n' => $n], range(1, 50)));
+            LockBarrier::signal($dir, 'holder-locked', (string) $self);
+
+            $sweeper = (int) LockBarrier::await($dir, 'sweeper-id');
+            $blocked = LockBarrier::awaitBlockedBy($sweeper, $self);
+
+            if ($blocked) {
+                $waitingOn = LockBarrier::waitingOn($sweeper);
+
+                try {
+                    DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['updated_at' => now('UTC')]);
+                    $updated = true;
+                } catch (Throwable $e) {
+                    $updated = false;
+                    $failure = LockBarrier::failure($e);
+                }
+            } else {
+                $snapshot = LockBarrier::lockWaitSnapshot();
+            }
+        } finally {
+            if (DB::transactionLevel() > 0) {
+                DB::rollBack();
+            }
+
+            LockBarrier::signal($dir, 'holder-done');
+        }
+
+        return [
+            'blocked' => $blocked,
+            'waiting_on' => $waitingOn,
+            'snapshot' => $snapshot,
+            'updated' => $updated,
+            'failure' => $failure,
+        ];
+    }
+
+    /**
+     * What a fresh session sees of the #670 run and the application's own row.
+     *
+     * @return array<string, mixed>
+     */
+    private static function observeDeadlock(string $runId, string $otherRunId): array
+    {
+        $observer = DB::connection('observer');
+        $metadata = self::json($observer->table('swarm_contexts')->where('run_id', $runId)->value('metadata'));
+        $history = $observer->table('swarm_run_histories')->where('run_id', $runId)->first(['status', 'metadata']);
+        $historyMetadata = self::json($history?->metadata);
+        $run = $observer->table('swarm_durable_runs')->where('run_id', $runId)->first(['status', 'open_wait_count']);
+        $waits = $observer->table('swarm_durable_waits')->where('run_id', $runId)->pluck('status', 'name')->all();
+        ksort($waits);
+        $outcomes = static function (array $metadata): array {
+            $outcomes = is_array($metadata['durable_wait_outcomes'] ?? null) ? $metadata['durable_wait_outcomes'] : [];
+            ksort($outcomes);
+
+            return $outcomes;
+        };
+
+        return [
+            'other_details' => self::json($observer->table('swarm_durable_details')->where('run_id', $otherRunId)->value('details')),
+            'waits' => $waits,
+            'run' => $run?->status,
+            'open_wait_count' => $run?->open_wait_count === null ? null : (int) $run->open_wait_count,
+            'history' => $history?->status,
+            'context_outcomes' => $outcomes($metadata),
+            'history_outcomes' => $outcomes($historyMetadata),
         ];
     }
 

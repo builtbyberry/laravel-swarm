@@ -418,6 +418,48 @@ Observe eager on-commit pushes with `Queue::fake()`.
 
 No migration and no new setting.
 
+### `recover()` inside your own transaction can throw after a deadlock (#670)
+
+This affects recovery inside an application transaction on the database connection Swarm
+uses. That includes calling `recover()` directly or calling `Artisan::call('swarm:recover')`
+on that connection. A normal standalone or scheduled `swarm:recover` invocation starts
+without an application transaction and keeps its previous behavior.
+
+Before, when closing a timed-out wait failed, `recover()` always logged a warning and went
+on. After a MySQL deadlock that was wrong: MySQL had already rolled your whole transaction
+back, so every wait recovery closed after it was written outside any transaction, and your
+transaction's own writes were gone. Now, when a close fails and its savepoint cannot be
+rolled back, `recover()` stops and rethrows the failure (for a MySQL deadlock, Laravel's
+`DeadlockException`). If the exception escapes the outermost `DB::transaction(..., attempts: 3)` callback,
+Laravel retries that callback while attempts remain and it recognizes the exception as
+a concurrency error. An InnoDB deadlock and a lock-wait timeout that ended the transaction
+are examples. Laravel passes a nested concurrency error outward and does not automatically
+retry an unrecognized error. Each retry selects the waits that are eligible at that time.
+If you manage the outermost transaction yourself, roll it back through Laravel before
+retrying or leaving eligible waits for a later `swarm:recover`.
+
+On a retry, events already dispatched and jobs already pushed or run in the failed attempt
+can happen again. A duplicate step job normally returns when the step has advanced or another worker holds
+its lease. If a step ran inside the failed transaction, for example on the `sync` queue,
+rollback undoes its database checkpoint. The step can run again and repeat an external
+effect. A job deferred until commit does not run from the rolled-back attempt. Make a listener of your own on `SwarmWaitTimedOut` idempotent.
+
+**Logs.** In this case one warning is logged, starting "laravel-swarm: could not roll a failed
+durable wait timeout back to its savepoint" as before; its text now ends "recovery stops and
+rethrows the failure: do not commit that transaction.", and it carries the error the close
+failed with as `cause_exception` and `cause_message`. The "skipping a timed-out durable wait during
+recovery" warning, which earlier versions also logged here, is not. Adjust a log alert that
+matched either full message.
+
+The rule is whether the close's own savepoint can still be rolled back. When rollback to that savepoint succeeds, recovery logs the close failure and continues.
+Typical examples are an InnoDB row-lock timeout with `innodb_rollback_on_timeout=OFF`
+(the default) and a PostgreSQL deadlock from which the savepoint restores the transaction.
+With `innodb_rollback_on_timeout=ON`, an InnoDB row-lock timeout rolls back the whole
+transaction and removes the savepoint. Recovery also rethrows if application code removed
+the closer's savepoint, for example by rolling back to an older one. Outside a
+transaction nothing changes. The join phases of the sweep, which run before the wait
+timeouts, do not stop this way yet (#739). There is no migration and no setting.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0
