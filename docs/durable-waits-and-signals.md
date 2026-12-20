@@ -396,7 +396,9 @@ otherwise reads the row again and adds its outcome to that (#733). A close neste
 step's checkpoint, a fan-out, the run's completion or its failure or cancellation, which
 write the context too, is kept the same way. Once the run has completed, failed or been
 cancelled, a signal is recorded but not accepted, as before; a child's outcome is still
-delivered and kept.
+delivered and kept. When it arrives while the run is failing or being cancelled, the
+run's history still records that it failed or was cancelled and when it ended, and for a
+failure its error (#737).
 
 A write that keeps missing does not write over the newer row. It fails with a
 `SwarmException` naming the run, and the transaction it ran in rolls back (a signal's
