@@ -729,6 +729,13 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
      * safe because those writes clear execution_token and so always change the
      * row; a lease-guarded write that keeps the token must not arm anything on 1.
      *
+     * Without an execution token, a write that sets a status goes through
+     * updateOpenHistory(): once the stored status is completed, failed or cancelled,
+     * it writes nothing and returns 0. A history that has ended is never set back to
+     * waiting, paused, pending or running by a later publish (for example wait() on a
+     * cancelled run). start() resets a reused run id through its own updateOrInsert(),
+     * so a new run under an old id is unaffected.
+     *
      * @param  array<string, mixed>  $values
      */
     protected function update(string $runId, array $values, ?string $executionToken = null, ?int $leaseSeconds = null): int
@@ -752,11 +759,31 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             return $updated === 0 && $this->stillHoldsLease($query) ? 1 : $updated;
         }
 
-        if (isset($values['status']) && is_string($values['status']) && $this->isTerminalStatus($values['status'])) {
-            $query->whereNotIn('status', ['completed', 'failed', 'cancelled']);
+        if (array_key_exists('status', $values)) {
+            return $this->updateOpenHistory($runId, $values);
         }
 
         return $query->update($values);
+    }
+
+    /**
+     * Write $values to the run's history only while its stored status is not
+     * completed, failed or cancelled, decided in this one UPDATE so a write nested
+     * on the same connection cannot slip between a check and the write. Stamps
+     * updated_at when $values has none. Returns the database's affected-row count.
+     * An ended or missing history returns 0. On MySQL, an unchanged open row can
+     * also return 0.
+     *
+     * @param  array<string, mixed>  $values
+     */
+    protected function updateOpenHistory(string $runId, array $values): int
+    {
+        $values['updated_at'] ??= Carbon::now('UTC');
+
+        return $this->table()
+            ->where('run_id', $runId)
+            ->whereNotIn('status', ['completed', 'failed', 'cancelled'])
+            ->update($values);
     }
 
     protected function isTerminalStatus(string $status): bool

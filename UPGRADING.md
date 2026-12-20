@@ -358,6 +358,46 @@ so it lists those too. Decide for each one whether to cancel it (`swarm:cancel`)
 it again from your application. The package has no supported command that releases such a
 run. There is no migration and no setting.
 
+### A finished run's history stays finished (#744)
+
+No action is needed unless you extend `DatabaseRunHistoryStore`. On database persistence,
+a status write that `DatabaseRunHistoryStore::update()` makes without an execution token
+now writes nothing once the stored status is `completed`, `failed` or `cancelled`. Before,
+only a write of one of those three statuses was refused, so `wait()` on a finished run set
+its history back to `waiting`. The check is part of the same UPDATE, so a write nested on
+the same connection between a check and the write cannot get past it.
+
+This covers status writes made through `update()` without a token, including the `running`
+write `syncDurableState()` makes when a step starts. It does not cover:
+
+- `start()`, which still resets the history of a reused run ID for the new run;
+- writes made with an execution token, which are guarded by the lease as before;
+- writes that change no status;
+- `recordPreflightFailure()` and the fresh lease that queued hierarchical runs take on
+  their history: these check the stored status with a locking read and then write by run
+  ID, so a write nested on the same connection between the two is not covered.
+
+Histories that an earlier version already set back to an open status are not repaired.
+The cache history store is unchanged.
+
+**Subclasses.** `DatabaseRunHistoryStore` is `@internal`. A subclass that inherits
+`update()` and `syncDurableState()` needs no change.
+
+- A subclass that overrides `update()` must keep sending a status write without a token
+  through the new protected `updateOpenHistory(string $runId, array $values): int`, or put
+  the same condition on the stored status into its own UPDATE.
+- A subclass that overrides `updateOpenHistory()` must keep that condition in the same
+  statement. It returns the affected-row count: 0 for a finished or missing history, and
+  on MySQL also for an open row the write did not change.
+- A subclass that replaces `syncDurableState()` must route its status writes without a
+  guard token the same way, including the `running` write that installs a step's new
+  token and lease.
+- A subclass that already declares a method named `updateOpenHistory()` must give it a
+  compatible visibility and signature, or rename it.
+
+A `RunHistoryStore` implementation that does not extend `DatabaseRunHistoryStore` gains
+no new method and is unaffected.
+
 ### The relay runs `deferred` steps in its own cycle (#705)
 
 `swarm:relay` now runs a step, branch or queued hierarchical resume routed to a
@@ -2041,14 +2081,19 @@ No configuration action is required. A stored database terminal outcome is now
 write-once for terminal writers: without an execution token, they cannot change
 a run already marked `completed`, `failed`, or `cancelled`.
 `failWithMetadata()` and `recordPreflightFailure()` also leave the finished row
-and its metadata untouched. The cache history store is unchanged.
+and its metadata untouched. `recordPreflightFailure()` checks with a locking read and
+then writes by run ID, so a write nested on the same connection between the two is
+not covered. v0.30.0 extends the guarantee to every status write without a token; see
+[A finished run's history stays finished](#a-finished-runs-history-stays-finished-744).
+The cache history store is unchanged.
 
 This protects stored history only. A failure event can still follow a completed
 run when an exception occurs after completion, unchanged from v0.27 and tracked
 for a later release. Even with callbacks disabled, each finished database run
 performs one indexed callback-existence check. Callback-free terminal writes add
 no transaction except `recordPreflightFailure()`, which now always opens one
-transaction so its write-once check and `updateOrInsert()` are atomic.
+transaction for its write-once check and `updateOrInsert()`, so another process's
+write waits for it; a write nested on the same connection is not covered.
 
 ### Native chat protocol adapters
 
