@@ -372,16 +372,31 @@ write `syncDurableState()` makes when a step starts. It does not cover:
 
 - `start()`, which still resets the history of a reused run ID for the new run;
 - writes made with an execution token, which are guarded by the lease as before;
-- writes that change no status;
-- `recordPreflightFailure()` and the fresh lease that queued hierarchical runs take on
-  their history: these check the stored status with a locking read and then write by run
-  ID, so a write nested on the same connection between the two is not covered.
+- writes that change no status, except the crash-recovery reclaim of a queued
+  continuation's lease below.
+
+Two writers that check the stored status with a locking read and then write decide it in
+their own write too (#745), so a cancel or failure nested on the same connection between
+the read and the write is kept:
+
+- **The continuation lease of a queued hierarchical run.** It is taken only while the
+  history is still `waiting`, and a crash-recovery reclaim only while the row still has the
+  status, execution token and lease the read saw. Over a nested cancel the continuation
+  takes no lease and does not run. A lease that expired less than a second ago is still
+  reclaimed.
+- **`recordPreflightFailure()`.** The failure is written only to an open history, or as a
+  new row when the run has none. A row another write creates before that check keeps its
+  ended status; if another writer inserts the row after the check, the insert error is
+  raised, as in v0.28. A preflight
+  failure that loses keeps the run's ended history and does not arm `catch` callbacks. The
+  caller can still dispatch `SwarmFailed` for the rejected attempt.
 
 Histories that an earlier version already set back to an open status are not repaired.
 The cache history store is unchanged.
 
 **Subclasses.** `DatabaseRunHistoryStore` is `@internal`. A subclass that inherits
-`update()` and `syncDurableState()` needs no change.
+`update()`, `syncDurableState()`, `acquireQueuedRunContinuationLease()` and
+`recordPreflightFailure()` needs no change.
 
 - A subclass that overrides `update()` must keep sending a status write without a token
   through the new protected `updateOpenHistory(string $runId, array $values): int`, or put
@@ -392,8 +407,16 @@ The cache history store is unchanged.
 - A subclass that replaces `syncDurableState()` must route its status writes without a
   guard token the same way, including the `running` write that installs a step's new
   token and lease.
-- A subclass that already declares a method named `updateOpenHistory()` must give it a
-  compatible visibility and signature, or rename it.
+- A subclass that overrides `acquireQueuedRunContinuationLease()` must keep the status
+  condition (and, for a reclaim, the token and lease it read) in its UPDATE and return the
+  lease only when that UPDATE took the row.
+- A subclass that overrides `recordPreflightFailure()` must write an existing history
+  through `updateOpenHistory()` and settle `catch` callbacks only when its write recorded
+  the failure. The bundled store inserts a missing row through the new protected
+  `insertPreflightFailure(string $runId, array $values): bool`.
+- A subclass that already declares a method named `updateOpenHistory()` or
+  `insertPreflightFailure()` must give it a compatible visibility and signature, or rename
+  it.
 
 A `RunHistoryStore` implementation that does not extend `DatabaseRunHistoryStore` gains
 no new method and is unaffected.
@@ -2081,9 +2104,10 @@ No configuration action is required. A stored database terminal outcome is now
 write-once for terminal writers: without an execution token, they cannot change
 a run already marked `completed`, `failed`, or `cancelled`.
 `failWithMetadata()` and `recordPreflightFailure()` also leave the finished row
-and its metadata untouched. `recordPreflightFailure()` checks with a locking read and
-then writes by run ID, so a write nested on the same connection between the two is
-not covered. v0.30.0 extends the guarantee to every status write without a token; see
+and its metadata untouched. In v0.28, `recordPreflightFailure()` checked with a locking
+read and then wrote by run ID, so a write nested on the same connection between the two
+was not covered. v0.30.0 extends the guarantee to every status write without a token, and
+to `recordPreflightFailure()` and the queued continuation lease (#745); see
 [A finished run's history stays finished](#a-finished-runs-history-stays-finished-744).
 The cache history store is unchanged.
 
@@ -2092,8 +2116,10 @@ run when an exception occurs after completion, unchanged from v0.27 and tracked
 for a later release. Even with callbacks disabled, each finished database run
 performs one indexed callback-existence check. Callback-free terminal writes add
 no transaction except `recordPreflightFailure()`, which now always opens one
-transaction for its write-once check and `updateOrInsert()`, so another process's
-write waits for it; a write nested on the same connection is not covered.
+transaction for its write-once check and its write (an `updateOrInsert()` in v0.28): the
+history write and callback settlement share it. In v0.28 a write nested on the same
+connection was not covered; from v0.30.0 an update preserves a finished row (#745). If
+another writer inserts the row after the existence check, the insert error is raised.
 
 ### Native chat protocol adapters
 

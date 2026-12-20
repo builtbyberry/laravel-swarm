@@ -137,3 +137,114 @@ test('updateOpenHistory writes only an open history and reports what it wrote', 
         ->and($store->writeOpenHistory($legacyEnded, ['status' => 'paused']))->toBe(0)
         ->and(FinishedHistoryScenarios::history($legacyEnded))->toBe($legacyBefore);
 });
+
+/*
+ * #745: the continuation lease and a preflight failure decide the ended check in their own
+ * write. Each nested write below runs on the same connection between the writer's locking
+ * read and its write; the history is compared with what the nested write left.
+ */
+test('a cancel nested before the fresh continuation lease is kept and takes no lease', function (): void {
+    $runId = FinishedHistoryScenarios::queuedHierarchicalRunReleasedToJoin();
+
+    expect(FinishedHistoryScenarios::history($runId)['status'])->toBe('waiting');
+
+    $probe = FinishedHistoryScenarios::nestBeforeHistoryWrite($runId, 'update', FinishedHistoryScenarios::cancel($runId),
+        static fn (string $sql, array $bindings): bool => in_array('running', $bindings, true));
+    $acquisition = FinishedHistoryScenarios::continuationLease($runId);
+
+    expect($probe->fired)->toBe(1)
+        ->and($probe->inside['status'])->toBe('cancelled')
+        ->and($probe->inside['finished_at'])->not->toBeNull()
+        ->and(FinishedHistoryScenarios::history($runId))->toBe($probe->inside)
+        ->and($acquisition->outcome)->toBe('duplicate_running')
+        ->and($acquisition->acquired())->toBeFalse()
+        ->and($acquisition->executionToken)->toBeNull();
+});
+
+test('a cancel nested before the continuation lease reclaim is kept and takes no lease', function (): void {
+    $runId = FinishedHistoryScenarios::queuedHierarchicalRunReleasedToJoin();
+
+    expect(FinishedHistoryScenarios::continuationLease($runId)->outcome)->toBe('fresh');
+
+    FinishedHistoryScenarios::travelPastLease($runId, 30);
+    $probe = FinishedHistoryScenarios::nestBeforeHistoryWrite($runId, 'update', FinishedHistoryScenarios::cancel($runId));
+    $acquisition = FinishedHistoryScenarios::continuationLease($runId);
+
+    expect($probe->fired)->toBe(1)
+        ->and($probe->inside['status'])->toBe('cancelled')
+        ->and($probe->inside['finished_at'])->not->toBeNull()
+        ->and(FinishedHistoryScenarios::history($runId))->toBe($probe->inside)
+        ->and($acquisition->outcome)->toBe('duplicate_running')
+        ->and($acquisition->acquired())->toBeFalse()
+        ->and($acquisition->executionToken)->toBeNull();
+});
+
+test('the continuation lease reclaim loses to any change to the row it read', function (Closure $change): void {
+    $runId = FinishedHistoryScenarios::queuedHierarchicalRunReleasedToJoin();
+    FinishedHistoryScenarios::continuationLease($runId);
+
+    FinishedHistoryScenarios::travelPastLease($runId, 30);
+    $probe = FinishedHistoryScenarios::nestBeforeHistoryWrite($runId, 'update', static fn () => $change($runId));
+    $acquisition = FinishedHistoryScenarios::continuationLease($runId);
+
+    expect($probe->fired)->toBe(1)
+        ->and(FinishedHistoryScenarios::history($runId))->toBe($probe->inside)
+        ->and($acquisition->outcome)->toBe('duplicate_running')
+        ->and($acquisition->executionToken)->toBeNull();
+})->with([
+    'the lease is renewed' => [static fn (string $runId) => FinishedHistoryScenarios::setHistory($runId, ['leased_until' => Carbon::now('UTC')->addMinutes(5)])],
+    'the status changes' => [static fn (string $runId) => FinishedHistoryScenarios::setHistory($runId, ['status' => 'paused'])],
+    'another owner takes it' => [static fn (string $runId) => FinishedHistoryScenarios::setHistory($runId, ['execution_token' => 'another-owner-745'])],
+]);
+
+test('the continuation lease is reclaimed in the first second after it expires', function (): void {
+    $runId = FinishedHistoryScenarios::queuedHierarchicalRunReleasedToJoin();
+    $taken = FinishedHistoryScenarios::continuationLease($runId);
+
+    FinishedHistoryScenarios::travelPastLease($runId, 0.5);
+    $reclaim = FinishedHistoryScenarios::continuationLease($runId);
+
+    expect($reclaim->outcome)->toBe('reclaimed')
+        ->and($reclaim->executionToken)->not->toBe($taken->executionToken)
+        ->and(FinishedHistoryScenarios::history($runId)['execution_token'])->toBe($reclaim->executionToken);
+});
+
+test('a cancel nested before a preflight failure is kept', function (): void {
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('finished-history-745-preflight')->runId;
+    $probe = FinishedHistoryScenarios::nestBeforeHistoryWrite($runId, 'update', FinishedHistoryScenarios::cancel($runId),
+        static fn (string $sql, array $bindings): bool => in_array('failed', $bindings, true));
+
+    FinishedHistoryScenarios::recordPreflightFailure($runId);
+
+    expect($probe->fired)->toBe(1)
+        ->and($probe->inside['status'])->toBe('cancelled')
+        ->and($probe->inside['finished_at'])->not->toBeNull()
+        ->and(FinishedHistoryScenarios::history($runId))->toBe($probe->inside);
+});
+
+test('a preflight failure for a history created since its read is written only while it is open', function (string $created): void {
+    $runId = (string) Str::uuid();
+    $probe = FinishedHistoryScenarios::nestBeforeHistoryWrite($runId, 'exists', static function () use ($runId, $created): void {
+        app(RunHistoryStore::class)->start($runId, FakeSequentialSwarm::class, 'sequential', RunContext::from('created-745', $runId), [], 3600);
+
+        if ($created === 'cancelled') {
+            FinishedHistoryScenarios::setHistory($runId, ['status' => 'cancelled', 'finished_at' => Carbon::now('UTC')]);
+        }
+    });
+
+    FinishedHistoryScenarios::recordPreflightFailure($runId);
+    $history = FinishedHistoryScenarios::history($runId);
+
+    expect($probe->fired)->toBe(1);
+
+    if ($created === 'cancelled') {
+        expect($history)->toBe($probe->inside);
+
+        return;
+    }
+
+    expect($probe->inside['status'])->toBe('running')
+        ->and($history['status'])->toBe('failed')
+        ->and($history['finished_at'])->not->toBeNull()
+        ->and(json_decode((string) $history['error'], true)['message'] ?? null)->toBe('preflight failed');
+})->with(['running', 'cancelled']);
