@@ -1779,8 +1779,11 @@ it('does not settle a catch registered after a nested cancel for the preflight f
     FinishedHistoryScenarios::setUp();
     callbacksUseDatabase();
 
-    $response = FakeSequentialSwarm::make()->dispatchDurable('callback-745');
-    $runId = $response->runId;
+    $runId = FakeSequentialSwarm::make()->dispatchDurable('callback-745')->runId;
+
+    // The listener holds a response with no pending dispatch, so nothing it keeps alive
+    // dispatches a job after the test's application is gone.
+    $response = new DurableSwarmResponse(new FakePendingDispatch, app(DurableSwarmManager::class), $runId);
 
     // A synchronous SwarmCancelled listener registers a catch after the cancel discarded
     // the run's callbacks, still inside the preflight failure's transaction.
