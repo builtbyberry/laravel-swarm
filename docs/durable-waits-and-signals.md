@@ -575,6 +575,9 @@ and continue. Their handling of a lost transaction is tracked in #739.
   `waiting`: its retry is held until the run's last open wait closes. See
   [Durable Retries And Progress](durable-retries-and-progress.md).
 - Cancelled runs ignore later signals.
+- `wait()` on a run that has completed, failed or been cancelled leaves the run's
+  history as it is: it keeps its ended status and finish time. See
+  [Upgrading to v0.30.0](../UPGRADING.md#a-finished-runs-history-stays-finished-744).
 - Duplicate signals with the same idempotency key return the stored outcome.
 - Signals sent before a matching wait exists are still recorded on the run.
 - Waits, signals, payloads, and metadata follow the same retention, capture, and
