@@ -593,8 +593,11 @@ Callback deliveries are persisted in `swarm_callback_deliveries`.
   reuse that positive result. An installation without the callback table re-probes once per terminal
   write so a migration becomes visible without a worker restart. It then retains that writer's
   pre-feature transaction behavior, except `recordPreflightFailure()` always uses one transaction
-  for its write-once check, so another process's write waits for it (a write nested on the same
-  connection between its locking read and its write is not covered). The indexed
+  for its write-once check, so another process's write waits for it. Its write itself excludes a
+  finished row, so a cancel or failure nested on the same connection between its locking read and
+  its write is kept, and `catch` is armed in that transaction only when the preflight failure was
+  recorded. This covers the stored history and callback settlement only: the caller can still
+  dispatch `SwarmFailed` for the rejected attempt. The indexed
   check cannot be removed safely: another process may have registered the row before the switch was
   turned off. This database-driver write-once terminal-history guarantee does not apply to the cache
   history driver.
