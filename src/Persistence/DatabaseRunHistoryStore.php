@@ -34,6 +34,7 @@ use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
 use Throwable;
 
@@ -183,18 +184,33 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             // (the parallel boundary). Rotating the token here makes the stale worker's
             // first guarded write fail with LostSwarmLeaseException, so a reclaim of a
             // merely-slow worker can never let two run the continuation concurrently.
+            //
+            // The UPDATE matches the row exactly as this read saw it (status, token and
+            // lease), so a write nested on this connection between the read and the write
+            // (a cancel, a renewal, another reclaim) is kept and this reclaim loses (#745).
+            // It does not re-derive expiry in SQL: a bound Carbon is compared at whole
+            // seconds, which would refuse a lease that expired less than a second ago. The
+            // new token always changes a matched row, so 0 affected rows means it no
+            // longer matched, on MySQL too.
             if (($record->status ?? null) === 'running'
                 && ($record->leased_until ?? null) !== null
                 && $timestamp->gt(Carbon::parse((string) $record->leased_until))
             ) {
-                $this->table()->where('run_id', $runId)->update([
-                    'execution_token' => $executionToken,
-                    'leased_until' => $timestamp->copy()->addSeconds($leaseSeconds),
-                    'updated_at' => $timestamp,
-                    'expires_at' => DatabaseTtl::expiresAt($ttlSeconds),
-                ]);
+                $reclaimed = $this->table()
+                    ->where('run_id', $runId)
+                    ->where('status', 'running')
+                    ->where('execution_token', $record->execution_token ?? null)
+                    ->where('leased_until', $record->leased_until)
+                    ->update([
+                        'execution_token' => $executionToken,
+                        'leased_until' => $timestamp->copy()->addSeconds($leaseSeconds),
+                        'updated_at' => $timestamp,
+                        'expires_at' => DatabaseTtl::expiresAt($ttlSeconds),
+                    ]);
 
-                return QueuedRunAcquisition::reclaimed($executionToken);
+                return $reclaimed === 1
+                    ? QueuedRunAcquisition::reclaimed($executionToken)
+                    : QueuedRunAcquisition::duplicateRunning();
             }
 
             if (($record->status ?? null) !== 'waiting') {
@@ -209,7 +225,11 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
 
             $metadata['queue_hierarchical_waiting_parallel'] = false;
 
-            $this->table()->where('run_id', $runId)->update([
+            // Taken only while the history is still 'waiting', decided in this UPDATE, so a
+            // cancel or failure nested on this connection after the read is kept and no
+            // continuation runs (#745). The write always changes a matched row (status and
+            // token), so 0 affected rows means the history is no longer waiting.
+            $taken = $this->table()->where('run_id', $runId)->where('status', 'waiting')->update([
                 'status' => 'running',
                 'execution_token' => $executionToken,
                 'leased_until' => $timestamp->copy()->addSeconds($leaseSeconds),
@@ -218,7 +238,9 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
                 'expires_at' => DatabaseTtl::expiresAt($ttlSeconds),
             ]);
 
-            return QueuedRunAcquisition::fresh($executionToken);
+            return $taken === 1
+                ? QueuedRunAcquisition::fresh($executionToken)
+                : QueuedRunAcquisition::duplicateRunning();
         });
     }
 
@@ -513,7 +535,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
                 return;
             }
 
-            $this->table()->updateOrInsert(['run_id' => $runId], [
+            $values = [
                 'swarm_class' => $swarmClass,
                 'topology' => $topology,
                 'status' => 'failed',
@@ -530,10 +552,61 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
                 'finished_at' => $timestamp,
                 'execution_token' => null,
                 'leased_until' => null,
-            ]);
+            ];
 
-            $this->settleCallbacks($runId, CallbackSlot::Catch, $exception, $callbacksAvailable);
+            // The failure is written only to an open or missing history, decided in the
+            // write itself, so a terminal status written on this connection after the read
+            // above is kept (#745). An open row is never 'failed' and the write sets it, so
+            // 0 affected rows means the history has ended, on MySQL too.
+            $recorded = $existing === null
+                ? $this->insertPreflightFailure($runId, $values)
+                : $this->updateOpenHistory($runId, $values) === 1;
+
+            // Catch is armed only for a failure this write recorded: a run that ended
+            // first keeps the outcome it ended with, and a callback registered since then
+            // is not settled for the losing failure.
+            if ($recorded) {
+                $this->settleCallbacks($runId, CallbackSlot::Catch, $exception, $callbacksAvailable);
+            }
         }, alwaysTransactional: true);
+    }
+
+    /**
+     * Insert the preflight failure for a run with no history row yet, and report whether
+     * it was recorded. A row created on this connection since the locking read (there is
+     * no row to lock, so nothing waits for it) wins the insert's run_id conflict; the
+     * failure is then written to it only while it is open. Every other insert error is
+     * raised as before: Postgres ignores only the conflict, and MySQL and SQLite catch
+     * only a unique violation (both abort just the statement, not the transaction).
+     *
+     * @param  array<string, mixed>  $values
+     */
+    protected function insertPreflightFailure(string $runId, array $values): bool
+    {
+        $row = ['run_id' => $runId] + $values;
+
+        if ($this->connection->getDriverName() === 'pgsql') {
+            return $this->table()->insertOrIgnore($row) === 1
+                || $this->updateOpenHistory($runId, $values) === 1;
+        }
+
+        if (! in_array($this->connection->getDriverName(), ['mysql', 'mariadb', 'sqlite'], true)) {
+            return $this->table()->insert($row);
+        }
+
+        try {
+            return $this->table()->insert($row);
+        } catch (UniqueConstraintViolationException $exception) {
+            if ($this->updateOpenHistory($runId, $values) === 1) {
+                return true;
+            }
+
+            if (! $this->table()->where('run_id', $runId)->exists()) {
+                throw $exception;
+            }
+
+            return false;
+        }
     }
 
     /**

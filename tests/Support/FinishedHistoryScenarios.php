@@ -4,18 +4,31 @@ declare(strict_types=1);
 
 namespace BuiltByBerry\LaravelSwarm\Tests\Support;
 
+use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
+use BuiltByBerry\LaravelSwarm\Contracts\ClaimsQueuedRunExecution;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
+use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
+use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableBranch;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
+use BuiltByBerry\LaravelSwarm\Jobs\InvokeSwarm;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableChildSwarmCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
+use BuiltByBerry\LaravelSwarm\Runners\QueuedHierarchicalCoordinator;
+use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
+use BuiltByBerry\LaravelSwarm\Support\QueuedRunAcquisition;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeHierarchicalCoordinator;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeHierarchicalFullSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
+use Closure;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use RuntimeException;
 use stdClass;
 
@@ -133,6 +146,127 @@ final class FinishedHistoryScenarios
         });
 
         return $probe;
+    }
+
+    /**
+     * #745: a multi-worker queued hierarchical run whose join has released it: its durable
+     * row is 'pending' and its history 'waiting' for the continuation lease.
+     */
+    public static function queuedHierarchicalRunReleasedToJoin(): string
+    {
+        config()->set('queue.default', 'null');
+        config()->set('swarm.queue.hierarchical_parallel.coordination', 'multi_worker');
+
+        foreach ([ContextStore::class, ArtifactRepository::class, RunHistoryStore::class, DurableRunStore::class, SwarmRunner::class, QueuedHierarchicalCoordinator::class, DurableSwarmManager::class] as $abstract) {
+            app()->forgetInstance($abstract);
+        }
+
+        FakeHierarchicalCoordinator::fake([[
+            'start_at' => 'parallel_node',
+            'nodes' => [
+                'parallel_node' => ['type' => 'parallel', 'branches' => ['writer_node', 'editor_node'], 'next' => 'finish_node'],
+                'writer_node' => ['type' => 'worker', 'agent' => FakeWriter::class, 'prompt' => 'w'],
+                'editor_node' => ['type' => 'worker', 'agent' => FakeEditor::class, 'prompt' => 'e'],
+                'finish_node' => ['type' => 'finish', 'output_from' => 'editor_node'],
+            ],
+        ]]);
+
+        $runId = (string) Str::uuid();
+        (new InvokeSwarm(FakeHierarchicalFullSwarm::class, RunContext::from('finished-history-745', $runId)->toQueuePayload()))->handle(app(SwarmRunner::class));
+
+        $manager = app(DurableSwarmManager::class);
+        $branches = DB::table((string) config('swarm.tables.durable_branches', 'swarm_durable_branches'))->useWritePdo()->where('run_id', $runId)->pluck('branch_id');
+
+        foreach ($branches as $branchId) {
+            (new AdvanceDurableBranch($runId, (string) $branchId))->handle($manager);
+        }
+
+        return $runId;
+    }
+
+    public static function continuationLease(string $runId): QueuedRunAcquisition
+    {
+        $store = app(RunHistoryStore::class);
+
+        if (! $store instanceof ClaimsQueuedRunExecution) {
+            throw new RuntimeException('The continuation lease needs the database history store.');
+        }
+
+        return $store->acquireQueuedRunContinuationLease($runId, 3600, 300);
+    }
+
+    /**
+     * Travel to $seconds past the history's stored lease, read on the write connection.
+     */
+    public static function travelPastLease(string $runId, float $seconds): void
+    {
+        $leasedUntil = Carbon::parse((string) self::history($runId)['leased_until'], 'UTC');
+
+        Carbon::setTestNow($leasedUntil->addMilliseconds((int) round($seconds * 1000)));
+    }
+
+    public static function recordPreflightFailure(string $runId, string $swarmClass = FakeSequentialSwarm::class): void
+    {
+        app(RunHistoryStore::class)->recordPreflightFailure(
+            $runId,
+            $swarmClass,
+            'sequential',
+            RunContext::from('finished-history-745-preflight', $runId),
+            ['preflight' => true],
+            new RuntimeException('preflight failed'),
+            3600,
+        );
+    }
+
+    /**
+     * #745: run $nested once, on the same connection, just before the first $verb
+     * ('update' or 'insert') of the history row for $runId that $match accepts. The match
+     * never depends on the write's status condition, so it fires with and without the fix.
+     * The flag is set before $nested runs so its own writes cannot fire it again; the
+     * history is read back inside the hook as $probe->inside.
+     *
+     * @param  Closure(): void  $nested
+     * @param  (Closure(string, array<int, mixed>): bool)|null  $match
+     */
+    public static function nestBeforeHistoryWrite(string $runId, string $verb, Closure $nested, ?Closure $match = null): stdClass
+    {
+        $probe = new stdClass;
+        $probe->fired = 0;
+        $probe->inside = null;
+        $table = self::historyTable();
+
+        DB::connection()->beforeExecuting(static function (string $sql, array $bindings) use ($runId, $verb, $nested, $match, $table, $probe): void {
+            if ($probe->fired > 0
+                || preg_match('/^'.$verb.' (into )?[`"]?'.preg_quote($table, '/').'[`"]? /i', $sql) !== 1
+                || ! in_array($runId, $bindings, true)
+                || ($match !== null && ! $match($sql, $bindings))) {
+                return;
+            }
+
+            $probe->fired++;
+            $nested();
+            $probe->inside = self::history($runId);
+        });
+
+        return $probe;
+    }
+
+    public static function cancel(string $runId): Closure
+    {
+        return static function () use ($runId): void {
+            app(DurableSwarmManager::class)->cancel($runId);
+        };
+    }
+
+    /**
+     * Write $values to the history row of $runId directly, leaving the other columns as
+     * they are.
+     *
+     * @param  array<string, mixed>  $values
+     */
+    public static function setHistory(string $runId, array $values): void
+    {
+        DB::table(self::historyTable())->where('run_id', $runId)->update($values);
     }
 
     private static function driveToCompletion(string $runId, DurableSwarmManager $manager): void
