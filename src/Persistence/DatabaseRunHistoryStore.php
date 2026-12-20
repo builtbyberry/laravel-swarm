@@ -605,6 +605,14 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
      * KEEP_STEP_LEASE as $leaseSeconds to publish a wait that opened or closed while a step
      * may be running, and leave the lease to that step (#638).
      *
+     * A tokenless sync that does not finish the history never fails or cancels it (#737).
+     * Asked for failed or cancelled with $finished false, it writes the context, metadata,
+     * artifacts and expiry only, and only while the history is still open. The status, the
+     * finish time, the error and the callbacks are left to the run's own terminal write. A
+     * child outcome can be delivered inside that writer's transaction, after the run row is
+     * already failed or cancelled; ending the history there would make the writer's own
+     * write find an ended history and leave it with no finish.
+     *
      * @param  array<string, mixed>  $metadata
      */
     public function syncDurableState(string $runId, string $status, RunContext $context, array $metadata, int $ttlSeconds, bool $finished, ?string $executionToken = null, ?int $leaseSeconds = null): void
@@ -625,6 +633,13 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             if ($leaseSeconds !== self::KEEP_STEP_LEASE) {
                 $values['execution_token'] = null;
                 $values['leased_until'] = null;
+            }
+
+            if (! $finished && in_array($status, ['failed', 'cancelled'], true)) {
+                unset($values['status']);
+                $this->updateOpenHistory($runId, $values);
+
+                return;
             }
 
             if ($status === 'cancelled') {
