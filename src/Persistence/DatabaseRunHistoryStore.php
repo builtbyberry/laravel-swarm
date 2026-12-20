@@ -34,7 +34,6 @@ use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
-use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
 use Throwable;
 
@@ -572,65 +571,22 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
     }
 
     /**
-     * Insert the preflight failure for a run with no history row yet, and report whether
-     * it was recorded. The locking read found no row, so it locked nothing: a row can
-     * still be created before this insert, by a write nested on this connection or, on
-     * Postgres and on MySQL under READ COMMITTED, by another connection. That row wins
-     * the insert's run_id conflict, and the failure is then written to it only while it
-     * is open (#745).
-     *
-     * Postgres takes the conflict with ON CONFLICT DO NOTHING, so the transaction is not
-     * aborted. MySQL, MariaDB and SQLite abort only the failing statement on a unique
-     * violation, so the conflict is caught; every other driver takes the same path. Only
-     * a violation raised by this insert's own statement is taken as the conflict: a query
-     * listener runs before insert() returns, and a unique violation from a statement it
-     * runs is raised as it is, as is any other insert error. A savepoint is not used:
-     * rolling it back would also undo a nested write that created the row first.
+     * Write the preflight failure for a run the locking read found no history row for,
+     * and report whether it was recorded. A row created since that read (a write nested
+     * on this connection) is written only while it is open, so its terminal status is
+     * kept (#745). With no row, the failure is inserted. A row created between the check
+     * and the insert makes the insert raise, and nothing is caught: the error, like any
+     * other insert or query listener error, reaches the caller.
      *
      * @param  array<string, mixed>  $values
      */
     protected function insertPreflightFailure(string $runId, array $values): bool
     {
-        $row = ['run_id' => $runId] + $values;
-        $query = $this->table();
-
-        if ($this->connection->getDriverName() === 'pgsql') {
-            return $query->insertOrIgnore($row) === 1
-                || $this->updateOpenHistory($runId, $values) === 1;
+        if ($this->table()->where('run_id', $runId)->exists()) {
+            return $this->updateOpenHistory($runId, $values) === 1;
         }
 
-        try {
-            return $query->insert($row);
-        } catch (UniqueConstraintViolationException $exception) {
-            if (! $this->raisedByHistoryInsert($exception, $query, $row)) {
-                throw $exception;
-            }
-
-            if ($this->updateOpenHistory($runId, $values) === 1) {
-                return true;
-            }
-
-            // No row means the violation was on a unique key other than run_id.
-            if (! $this->table()->where('run_id', $runId)->exists()) {
-                throw $exception;
-            }
-
-            return false;
-        }
-    }
-
-    /**
-     * Whether a unique violation was raised by the history insert for $row itself, and
-     * not by a statement a query listener ran while that insert was being reported.
-     *
-     * @param  array<string, mixed>  $row
-     */
-    private function raisedByHistoryInsert(UniqueConstraintViolationException $exception, Builder $query, array $row): bool
-    {
-        // Compiled as Builder::insert() compiles a single row. Should the two ever differ,
-        // the conflict is raised instead of taken: loud, never a lost failure.
-        return $exception->getSql() === $query->getGrammar()->compileInsert($query, [$row])
-            && in_array($row['run_id'], $exception->getBindings(), true);
+        return $this->table()->insert(['run_id' => $runId] + $values);
     }
 
     /**

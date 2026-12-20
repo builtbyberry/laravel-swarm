@@ -220,7 +220,8 @@ final class FinishedHistoryScenarios
 
     /**
      * #745: run $nested once, on the same connection, just before the first $verb
-     * ('update' or 'insert') of the history row for $runId that $match accepts. The match
+     * ('update', 'insert' or 'exists', the existence check) of the history row for $runId
+     * that $match accepts. The match
      * never depends on the write's status condition, so it fires with and without the fix.
      * The flag is set before $nested runs so its own writes cannot fire it again; the
      * history is read back inside the hook as $probe->inside.
@@ -237,7 +238,7 @@ final class FinishedHistoryScenarios
 
         DB::connection()->beforeExecuting(static function (string $sql, array $bindings) use ($runId, $verb, $nested, $match, $table, $probe): void {
             if ($probe->fired > 0
-                || preg_match('/^'.$verb.' (into )?[`"]?'.preg_quote($table, '/').'[`"]? /i', $sql) !== 1
+                || preg_match(self::historyWritePattern($verb, $table), $sql) !== 1
                 || ! in_array($runId, $bindings, true)
                 || ($match !== null && ! $match($sql, $bindings))) {
                 return;
@@ -249,6 +250,15 @@ final class FinishedHistoryScenarios
         });
 
         return $probe;
+    }
+
+    private static function historyWritePattern(string $verb, string $table): string
+    {
+        $quoted = '[`"]?'.preg_quote($table, '/').'[`"]?';
+
+        return $verb === 'exists'
+            ? '/^select exists ?\\(select \\* from '.$quoted.' /i'
+            : '/^'.$verb.' (into )?'.$quoted.' /i';
     }
 
     public static function cancel(string $runId): Closure

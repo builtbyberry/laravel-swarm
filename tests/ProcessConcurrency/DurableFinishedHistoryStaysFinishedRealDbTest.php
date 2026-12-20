@@ -146,7 +146,7 @@ test('real db: a cancel nested before a preflight failure is kept', function ():
 
 test('real db: a preflight failure for a history created since its read is written only while it is open', function (string $created): void {
     $runId = (string) Str::uuid();
-    $probe = FinishedHistoryScenarios::nestBeforeHistoryWrite($runId, 'insert', static function () use ($runId, $created): void {
+    $probe = FinishedHistoryScenarios::nestBeforeHistoryWrite($runId, 'exists', static function () use ($runId, $created): void {
         app(RunHistoryStore::class)->start($runId, FakeSequentialSwarm::class, 'sequential', RunContext::from('created-745', $runId), [], 3600);
 
         if ($created === 'cancelled') {

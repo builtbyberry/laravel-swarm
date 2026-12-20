@@ -1488,7 +1488,7 @@ it('keeps flag-off callback-free terminal writers on their pre-feature transacti
     'complete' => ['complete', 2, 0],
     'fail' => ['fail', 2, 0],
     'failWithMetadata' => ['failWithMetadata', 3, 1],
-    'recordPreflightFailure' => ['recordPreflightFailure', 3, 1],
+    'recordPreflightFailure' => ['recordPreflightFailure', 4, 1],
     'cancelled syncDurableState' => ['cancelled', 2, 0],
 ]);
 

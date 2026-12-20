@@ -385,7 +385,9 @@ the read and the write is kept:
   takes no lease and does not run. A lease that expired less than a second ago is still
   reclaimed.
 - **`recordPreflightFailure()`.** The failure is written only to an open history, or as a
-  new row when the run has none; a row another write creates first wins. A preflight
+  new row when the run has none. A row another write creates before that check keeps its
+  ended status; if another writer inserts the row after the check, the insert error is
+  raised, as in v0.28. A preflight
   failure that loses keeps the run's ended history and does not arm `catch` callbacks. The
   caller can still dispatch `SwarmFailed` for the rejected attempt.
 
@@ -2114,9 +2116,10 @@ run when an exception occurs after completion, unchanged from v0.27 and tracked
 for a later release. Even with callbacks disabled, each finished database run
 performs one indexed callback-existence check. Callback-free terminal writes add
 no transaction except `recordPreflightFailure()`, which now always opens one
-transaction for its write-once check and its write (an `updateOrInsert()` in v0.28), so
-another process's write waits for it. In v0.28 a write nested on the same connection was
-not covered; from v0.30.0 the write itself excludes a finished row (#745).
+transaction for its write-once check and its write (an `updateOrInsert()` in v0.28): the
+history write and callback settlement share it. In v0.28 a write nested on the same
+connection was not covered; from v0.30.0 an update preserves a finished row (#745). If
+another writer inserts the row after the existence check, the insert error is raised.
 
 ### Native chat protocol adapters
 
