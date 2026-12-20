@@ -555,9 +555,9 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             ];
 
             // The failure is written only to an open or missing history, decided in the
-            // write itself, so a terminal status written on this connection after the read
-            // above is kept (#745). An open row is never 'failed' and the write sets it, so
-            // 0 affected rows means the history has ended, on MySQL too.
+            // write itself, so a terminal status written after the read above is kept
+            // (#745). An open row is never 'failed' and the write sets it, so 0 affected
+            // rows means the history has ended, on MySQL too.
             $recorded = $existing === null
                 ? $this->insertPreflightFailure($runId, $values)
                 : $this->updateOpenHistory($runId, $values) === 1;
@@ -573,40 +573,64 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
 
     /**
      * Insert the preflight failure for a run with no history row yet, and report whether
-     * it was recorded. A row created on this connection since the locking read (there is
-     * no row to lock, so nothing waits for it) wins the insert's run_id conflict; the
-     * failure is then written to it only while it is open. Every other insert error is
-     * raised as before: Postgres ignores only the conflict, and MySQL and SQLite catch
-     * only a unique violation (both abort just the statement, not the transaction).
+     * it was recorded. The locking read found no row, so it locked nothing: a row can
+     * still be created before this insert, by a write nested on this connection or, on
+     * Postgres and on MySQL under READ COMMITTED, by another connection. That row wins
+     * the insert's run_id conflict, and the failure is then written to it only while it
+     * is open (#745).
+     *
+     * Postgres takes the conflict with ON CONFLICT DO NOTHING, so the transaction is not
+     * aborted. MySQL, MariaDB and SQLite abort only the failing statement on a unique
+     * violation, so the conflict is caught; every other driver takes the same path. Only
+     * a violation raised by this insert's own statement is taken as the conflict: a query
+     * listener runs before insert() returns, and a unique violation from a statement it
+     * runs is raised as it is, as is any other insert error. A savepoint is not used:
+     * rolling it back would also undo a nested write that created the row first.
      *
      * @param  array<string, mixed>  $values
      */
     protected function insertPreflightFailure(string $runId, array $values): bool
     {
         $row = ['run_id' => $runId] + $values;
+        $query = $this->table();
 
         if ($this->connection->getDriverName() === 'pgsql') {
-            return $this->table()->insertOrIgnore($row) === 1
+            return $query->insertOrIgnore($row) === 1
                 || $this->updateOpenHistory($runId, $values) === 1;
         }
 
-        if (! in_array($this->connection->getDriverName(), ['mysql', 'mariadb', 'sqlite'], true)) {
-            return $this->table()->insert($row);
-        }
-
         try {
-            return $this->table()->insert($row);
+            return $query->insert($row);
         } catch (UniqueConstraintViolationException $exception) {
+            if (! $this->raisedByHistoryInsert($exception, $query, $row)) {
+                throw $exception;
+            }
+
             if ($this->updateOpenHistory($runId, $values) === 1) {
                 return true;
             }
 
+            // No row means the violation was on a unique key other than run_id.
             if (! $this->table()->where('run_id', $runId)->exists()) {
                 throw $exception;
             }
 
             return false;
         }
+    }
+
+    /**
+     * Whether a unique violation was raised by the history insert for $row itself, and
+     * not by a statement a query listener ran while that insert was being reported.
+     *
+     * @param  array<string, mixed>  $row
+     */
+    private function raisedByHistoryInsert(UniqueConstraintViolationException $exception, Builder $query, array $row): bool
+    {
+        // Compiled as Builder::insert() compiles a single row. Should the two ever differ,
+        // the conflict is raised instead of taken: loud, never a lost failure.
+        return $exception->getSql() === $query->getGrammar()->compileInsert($query, [$row])
+            && in_array($row['run_id'], $exception->getBindings(), true);
     }
 
     /**

@@ -39,7 +39,9 @@ use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\Events\TransactionBeginning;
 use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Database\QueryException;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Database\Schema\Builder as SchemaBuilder;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Bus;
@@ -1795,5 +1797,39 @@ it('does not settle a catch registered after a nested cancel for the preflight f
 
     expect($probe->fired)->toBe(1)
         ->and(FinishedHistoryScenarios::history($runId)['status'])->toBe('cancelled')
+        ->and(callbackTable()->where('run_id', $runId)->where('slot', 'catch')->value('status'))->toBe('registered');
+});
+
+it('raises a unique violation a query listener hits after the preflight failure is inserted (#745)', function (): void {
+    callbacksUseDatabase();
+
+    $runId = 'run-preflight-listener-745';
+    callbackOutbox()->register($runId, CallbackSlot::Catch, fn () => null);
+
+    Schema::create('preflight_listener_probe', fn (Blueprint $table) => $table->integer('id')->primary());
+    DB::table('preflight_listener_probe')->insert(['id' => 1]);
+
+    // A listener on the history insert, which Laravel runs before insert() returns, hits
+    // a unique violation on another table. That is not the history's run_id conflict.
+    $fired = 0;
+    Event::listen(QueryExecuted::class, function (QueryExecuted $query) use (&$fired): void {
+        if ($fired === 0 && str_starts_with($query->sql, 'insert into "swarm_run_histories"')) {
+            $fired++;
+            DB::table('preflight_listener_probe')->insert(['id' => 1]);
+        }
+    });
+
+    expect(fn () => app(RunHistoryStore::class)->recordPreflightFailure(
+        $runId,
+        'App\\Swarms\\SeamSwarm',
+        'sequential',
+        RunContext::fromTask('in'),
+        [],
+        new RuntimeException('input guardrail blocked in worker'),
+        3600,
+    ))->toThrow(UniqueConstraintViolationException::class, 'preflight_listener_probe');
+
+    expect($fired)->toBe(1)
+        ->and(DB::table('swarm_run_histories')->where('run_id', $runId)->exists())->toBeFalse()
         ->and(callbackTable()->where('run_id', $runId)->where('slot', 'catch')->value('status'))->toBe('registered');
 });
