@@ -21,7 +21,7 @@ Regardless of execution mode, Laravel Swarm applies a consistent terminal failur
 3. Artifacts and context from completed steps are preserved. Steps that already checkpointed (durable) or recorded (all modes) are not lost.
 4. The run ID remains valid for inspection via `SwarmHistory` and, for durable runs, `DurableSwarmManager::inspect()`.
 
-For input guardrail blocks on dispatch paths (`queue()`, `broadcastOnQueue()`, `dispatchDurable()`), the failure row is written before the exception propagates — so history is always present even if the run never started executing agents.
+For input guardrail blocks on dispatch paths (`queue()`, `broadcastOnQueue()`, `dispatchDurable()`), the failure row is written before the exception propagates — so history is always present even if the run never started executing agents. The one exception is a `dispatchDurable()` under the run ID of an existing durable run: that run's history is left alone, while the exception is still thrown and `SwarmFailed` still dispatched. The other entry points refuse a durable run's ID with `DurableRunIdInUseException` before guardrails run, and write nothing.
 
 ## Native Tool Failures
 

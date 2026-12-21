@@ -32,7 +32,7 @@ Do not confuse `guardrails.parallel_failure_policy` with durable branch join sem
 
 ## Failure semantics
 
-On `GuardrailViolation`, Swarm follows the same terminal failure path as other exceptions: persisted failure state, `SwarmFailed`, audit hooks, and telemetry `exception_class` including `GuardrailViolation`. For input guardrail blocks on dispatch paths (`queue`, `broadcastOnQueue`, `dispatchDurable`), the failure is recorded as a preflight failure row — history is written before the exception propagates, exactly as it is for `prompt()` and `stream()`.
+On `GuardrailViolation`, Swarm follows the same terminal failure path as other exceptions: persisted failure state, `SwarmFailed`, audit hooks, and telemetry `exception_class` including `GuardrailViolation`. For input guardrail blocks on dispatch paths (`queue`, `broadcastOnQueue`, `dispatchDurable`), the failure is recorded as a preflight failure row — history is written before the exception propagates, exactly as it is for `prompt()` and `stream()`. One exception: a `dispatchDurable()` under the run ID of an existing durable run leaves that run's history alone. It still throws `GuardrailViolation` and still dispatches `SwarmFailed` and the audit. Every other entry point refuses such a run ID before input guardrails run, with `DurableRunIdInUseException`.
 
 The exception exposes a stable **`policyCode`** field for the string policy identifier. Use `$e->policyCode` in application code — **not** `$e->code`. The property is named `policyCode` deliberately: PHP's `Exception::$code` is an inherited integer property, and declaring a `readonly string $code` on a subclass causes a fatal type conflict. `policyCode` is unambiguous and carries no inherited-property baggage.
 
