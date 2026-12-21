@@ -84,30 +84,30 @@ test('real db: a redelivered queued hierarchical job is not refused under its ow
     expect(Scenarios::snapshot($runId)['history']['status'])->toBe($before['history']['status']);
 });
 
-test('real db: on PostgreSQL a durable table found later in the search_path is still checked', function (string $input): void {
-    if (DB::connection()->getDriverName() !== 'pgsql') {
-        $this->markTestSkipped('search_path resolution is PostgreSQL only.');
-    }
+// search_path resolution is PostgreSQL only; registered only on that lane, which runs
+// with --fail-on-skipped.
+if (getenv('DB_CONNECTION') === 'pgsql') {
+    test('real db: on PostgreSQL a durable table found later in the search_path is still checked', function (string $input): void {
+        $runId = Scenarios::liveRun();
+        $before = Scenarios::snapshot($runId);
+        $path = (string) DB::scalar('show search_path');
 
-    $runId = Scenarios::liveRun();
-    $before = Scenarios::snapshot($runId);
-    $path = (string) DB::scalar('show search_path');
+        // A tenant schema first in the path, with the swarm tables only in the schema after it:
+        // current_schema() is the tenant schema, while unqualified queries still reach the tables.
+        DB::statement('create schema if not exists tenant_748');
+        DB::statement('set search_path to tenant_748, '.$path);
 
-    // A tenant schema first in the path, with the swarm tables only in the schema after it:
-    // current_schema() is the tenant schema, while unqualified queries still reach the tables.
-    DB::statement('create schema if not exists tenant_748');
-    DB::statement('set search_path to tenant_748, '.$path);
+        try {
+            $store = app(DurableRunStore::class);
+            (fn () => $this->durableTableExists = false)->call($store);
+            Scenarios::refakeAgents();
 
-    try {
-        $store = app(DurableRunStore::class);
-        (fn () => $this->durableTableExists = false)->call($store);
-        Scenarios::refakeAgents();
+            expect(fn () => Scenarios::entryPoints()['prompt']($input, $runId))->toThrow(DurableRunIdInUseException::class);
+            Scenarios::assertNoAgentRan();
+        } finally {
+            DB::statement('set search_path to '.$path);
+        }
 
-        expect(fn () => Scenarios::entryPoints()['prompt']($input, $runId))->toThrow(DurableRunIdInUseException::class);
-        Scenarios::assertNoAgentRan();
-    } finally {
-        DB::statement('set search_path to '.$path);
-    }
-
-    expect(Scenarios::snapshot($runId))->toBe($before);
-})->with('real db inputs');
+        expect(Scenarios::snapshot($runId))->toBe($before);
+    })->with('real db inputs');
+}
