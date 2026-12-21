@@ -54,6 +54,10 @@ it('keeps native rejection permanent when failure telemetry also fails', functio
         $calls++;
         throw $original;
     });
+    if ($kind === 'broadcast') {
+        // The job refuses a durable run's ID before it streams (#748).
+        $handler->shouldReceive('refuseDurableRunId')->once();
+    }
     app()->instance($service, $handler);
     $lookups = 0;
     $store = Mockery::mock(DurableRunStore::class);

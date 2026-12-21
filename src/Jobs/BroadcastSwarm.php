@@ -79,6 +79,7 @@ class BroadcastSwarm implements ShouldBeEncrypted, ShouldQueue
             // to suppress specific stream-event types from the broadcast. Resolve
             // the skip set once; excluded events advance the sequence position but
             // are neither broadcast nor recorded as broadcast telemetry.
+            $runner->refuseDurableRunId($context);
             $withoutBroadcasting = WithoutBroadcasting::eventsFor($swarm);
 
             $runner->stream($swarm, $context)
