@@ -375,7 +375,8 @@ write `syncDurableState()` makes when a step starts. It does not cover:
   [#748](#a-run-id-that-belongs-to-a-durable-run-is-refused-748));
 - writes made with an execution token, which are guarded by the lease as before;
 - writes that change no status, except the crash-recovery reclaim of a queued
-  continuation's lease below.
+  continuation's lease below and the context a child's outcome writes while its parent
+  fails or is cancelled (#737, below).
 
 Two writers that check the stored status with a locking read and then write decide it in
 their own write too (#745), so a cancel or failure nested on the same connection between
@@ -408,7 +409,8 @@ The cache history store is unchanged.
   on MySQL also for an open row the write did not change.
 - A subclass that replaces `syncDurableState()` must route its status writes without a
   guard token the same way, including the `running` write that installs a step's new
-  token and lease.
+  token and lease. A call that asks for `failed` or `cancelled` without finishing the
+  history writes no status at all (#737, below).
 - A subclass that overrides `acquireQueuedRunContinuationLease()` must keep the status
   condition (and, for a reclaim, the token and lease it read) in its UPDATE and return the
   lease only when that UPDATE took the row.
@@ -422,6 +424,27 @@ The cache history store is unchanged.
 
 A `RunHistoryStore` implementation that does not extend `DatabaseRunHistoryStore` gains
 no new method and is unaffected.
+
+### A child's outcome delivered while its parent fails or is cancelled keeps the parent's history finished (#737)
+
+No action is needed unless you extend `DatabaseRunHistoryStore`. A `syncDurableState()`
+call made without an execution token, with `$finished` false, that asks for `failed` or
+`cancelled` now writes only the run's context, metadata, artifacts and expiry, through
+`updateOpenHistory()`, and only while the history is still open. It leaves the status,
+the finish time, the error and the callbacks to the run's own failure or cancellation.
+Such a call comes from a child's outcome delivered while its parent fails or is
+cancelled. Before, it wrote the terminal status with no finish time, and for `cancelled`
+discarded the callbacks, so the parent's own failure or cancellation then found an ended
+history and wrote nothing. Calls that ask for `completed`, carry an execution token or
+finish the history are unchanged.
+
+- A subclass that overrides `update()` no longer sees this write. One that overrides
+  `updateOpenHistory()` does.
+- A subclass that replaces `syncDurableState()` must not write `failed` or `cancelled`
+  from such a call.
+
+Histories already left `failed` or `cancelled` with no finish time are not repaired. The
+cache history store is unchanged. There is no migration and no setting.
 
 ### A run ID that belongs to a durable run is refused (#748)
 

@@ -800,7 +800,8 @@ class DurableChildSwarmCoordinator
 
                 // History follows the parent: it stays waiting while another wait is open or
                 // the parent is still at its branch boundary, and is written before any join
-                // is released.
+                // is released. While the parent is failing or being cancelled, this writes the
+                // child's outcome only and leaves the history's ending to that writer (#737).
                 $updated = $this->runs->requireRun($parent['run_id']);
                 $this->historyStore->syncDurableState($parent['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($updated));
 
