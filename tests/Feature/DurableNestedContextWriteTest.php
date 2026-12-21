@@ -6,19 +6,14 @@ use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
-use BuiltByBerry\LaravelSwarm\Events\SwarmStarted;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableBranch;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\ResumeQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableChildSwarmCoordinator;
-use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableHierarchicalCoordinator;
-use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableLifecycleController;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRecoveryCoordinator;
-use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRunContext;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableSignalHandler;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableStepExecutionBuilder;
-use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableTopLevelParallelAdvancer;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\QueuedHierarchicalDurableCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
@@ -32,14 +27,12 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeReviewer;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeHierarchicalFullSwarm;
-use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeParallelSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
-use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\InStepWaitRetryChildSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
+use BuiltByBerry\LaravelSwarm\Tests\Support\NestedStepWriterScenarios;
 use BuiltByBerry\LaravelSwarm\Tests\Support\StepCloserOutcomes;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Event;
 
 /**
  * #733: every writer of a durable run's context reads the row with a locking read, changes
@@ -49,16 +42,22 @@ use Illuminate\Support\Facades\Event;
  * The write now lands only while the row's metadata is as the writer read it; otherwise it
  * reads the row again and writes only its own change over it.
  *
- * Each case: a step opens wait `b` on its own run, and a probe gated to one writer (its
+ * Most #733 cases here: wait `b` is open on the run, and a probe gated to one writer (its
  * class::method on the stack) signals `b`. The signal is accepted, and its outcome is in
- * the context and the history the writer leaves. Every agent is faked.
+ * the context and the history the writer leaves, with active-context capture off too. The
+ * other cases say what they expect instead: a close rolled back to its savepoint is in
+ * neither; a missing context row is written as before; a child dispatched inside a
+ * signal's publish keeps its dispatch record; and a queued fan-out with active-context
+ * capture off keeps a close that waitForBranches() merged. Every agent is faked.
+ *
+ * The per-writer matrix (#730) at the end of the file runs NestedStepWriterScenarios,
+ * shared with the real-DB suite: each writer at its locking read and, except the run's
+ * completion (by its UPDATE the run is already completed), before its UPDATE; a close of
+ * another run as a control; a child's outcome for the terminal writers; a write committed
+ * straight to the row inside a queued fan-out; and a signal that is only recorded there.
  */
 beforeEach(function (): void {
-    InStepWaitRetryScenarios::setUp();
-
-    foreach ([ContextStore::class, ArtifactRepository::class, SwarmRunner::class] as $abstract) {
-        app()->forgetInstance($abstract);
-    }
+    NestedStepWriterScenarios::setUp();
 });
 
 /**
@@ -127,6 +126,9 @@ function nestedWriteGated(array $gates): bool
 }
 
 /**
+ * The probe of the #733 cases in this file. A new probe point, for the matrix and later
+ * parts, goes in NestedStepWriterScenarios::probe() instead.
+ *
  * Run each of $nested once, in order, at the next matching query for $runId inside a
  * transaction while every class::method in $gates is on the stack: at the locking read
  * of the context row (`read`, after it ran), or just before the UPDATE of the row runs
@@ -218,37 +220,6 @@ function nestedWriteAdvance(string $runId, int $step, string $at, array $gates):
 
 dataset('nested write points', ['at the locking read' => 'read', 'before the UPDATE' => 'write']);
 
-test('a step\'s usage write keeps a signal nested in it (#733)', function (string $at): void {
-    nestedWriteFakeAgents(FakeWriter::class, nestedWriteOpenB(...));
-    $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-write-733')->runId;
-    InStepWaitRetryScenarios::advance($runId, 0);
-
-    nestedWriteExpectBKept($runId, nestedWriteAdvance($runId, 1, $at, [[DurableStepExecutionBuilder::class, 'persistStepContext']]));
-})->with('nested write points');
-
-test('a sequential checkpoint keeps a signal nested in it (#733)', function (string $at): void {
-    nestedWriteFakeAgents(FakeWriter::class, nestedWriteOpenB(...));
-    $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-write-733')->runId;
-    InStepWaitRetryScenarios::advance($runId, 0);
-
-    $results = nestedWriteAdvance($runId, 1, $at, [[DurableRunRecorder::class, 'checkpointSequential']]);
-
-    nestedWriteExpectBKept($runId, $results);
-    expect(app(DurableSwarmManager::class)->find($runId)['status'])->toBe('pending');
-})->with('nested write points');
-
-test('a run\'s completion keeps a signal nested in it (#733)', function (): void {
-    nestedWriteFakeAgents(FakeEditor::class, nestedWriteOpenB(...));
-    $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-write-733')->runId;
-    InStepWaitRetryScenarios::advance($runId, 0);
-    InStepWaitRetryScenarios::advance($runId, 1);
-
-    // At the locking read only: by the context's UPDATE the run is already marked
-    // completed in this transaction, and a signal then closes no wait.
-    nestedWriteExpectBKept($runId, nestedWriteAdvance($runId, 2, 'read', [[DurableRunRecorder::class, 'complete']]));
-    expect(app(DurableSwarmManager::class)->find($runId)['status'])->toBe('completed');
-});
-
 // With active-context capture turned off mid-run (a durable run cannot be dispatched
 // with it off), the stored context is a separate, redacted copy: the retry must build it
 // again from the merged context, or the copy it writes misses the nested signal.
@@ -270,77 +241,6 @@ test('a run\'s completion whose stored context is a redacted copy keeps a signal
 
     nestedWriteExpectBKept($runId, nestedWriteAdvance($runId, 2, 'read', [[DurableRunRecorder::class, 'complete']]));
 });
-
-test('a child\'s dispatch record keeps a signal nested in it, and the child is dispatched once (#733)', function (string $at): void {
-    $childRunId = null;
-    nestedWriteFakeAgents(FakeWriter::class, static function (string $runId) use (&$childRunId): void {
-        nestedWriteOpenB($runId);
-        $childRunId = app(DurableSwarmManager::class)->dispatchChildSwarm($runId, InStepWaitRetryChildSwarm::class, 'nested-write-child-733')->childRunId;
-    });
-    $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-write-733')->runId;
-    InStepWaitRetryScenarios::advance($runId, 0);
-
-    nestedWriteExpectBKept($runId, nestedWriteAdvance($runId, 1, $at, [[DurableChildSwarmCoordinator::class, 'persistChildIntent']]));
-    expect(array_keys((array) (nestedWriteContextMetadata($runId)['durable_dispatched_child_swarms'] ?? [])))->toBe([$childRunId])
-        ->and(DB::table('swarm_durable_runs')->where('parent_run_id', $runId)->count())->toBe(1);
-})->with('nested write points');
-
-test('a hierarchical checkpoint keeps a signal nested in it (#733)', function (string $topology, string $at): void {
-    [$dispatch, $step, $stepAgent] = StepCloserOutcomes::topologies()[$topology];
-    nestedWriteFakeAgents($stepAgent, nestedWriteOpenB(...));
-    $runId = $dispatch();
-
-    for ($before = 0; $before < $step; $before++) {
-        InStepWaitRetryScenarios::advance($runId, $before);
-    }
-
-    nestedWriteExpectBKept($runId, nestedWriteAdvance($runId, $step, $at, [[DurableRunRecorder::class, 'checkpointHierarchical']]));
-})->with(['dynamic hierarchical worker node (G3)', 'static hierarchical worker node (G4)'])
-    ->with('nested write points');
-
-test('a hierarchical fan-out keeps a signal nested in its context write (#733)', function (string $at): void {
-    // The fan-out step runs no worker agent: `b` is opened from the checkpoint hook, which
-    // runs under the step's lease just before checkpointBranchWait().
-    nestedWriteFakeAgents(FakeResearcher::class, static fn (): null => null);
-    StepCloserOutcomes::fakeHierarchicalFanOut();
-    $runId = FakeHierarchicalFullSwarm::make()->dispatchDurable('nested-write-733')->runId;
-    $manager = app(DurableSwarmManager::class);
-    InStepWaitRetryScenarios::advance($runId, 0);
-
-    $manager->beforeStepCheckpointForTesting(static function (string $hookRunId) use ($runId): void {
-        if ($hookRunId === $runId && DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'b')->doesntExist()) {
-            nestedWriteOpenB($runId);
-        }
-    });
-
-    try {
-        $results = nestedWriteAdvance($runId, 1, $at, [
-            [DatabaseDurableRunStore::class, 'waitForBranches'],
-            [DurableHierarchicalCoordinator::class, 'checkpointBranchWait'],
-        ]);
-    } finally {
-        $manager->beforeStepCheckpointForTesting(null);
-    }
-
-    nestedWriteExpectBKept($runId, $results);
-})->with('nested write points');
-
-test('a top-level parallel fan-out keeps a signal nested in its context write (#733)', function (string $at): void {
-    // The branches run the agents: `b` is opened from a SwarmStarted listener, after the
-    // builder and before the fan-out.
-    nestedWriteFakeAgents(FakeResearcher::class, static fn (): null => null);
-    $runId = FakeParallelSwarm::make()->dispatchDurable('nested-write-733')->runId;
-    Event::listen(SwarmStarted::class, static function (SwarmStarted $event) use ($runId): void {
-        if ($event->runId === $runId && DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'b')->doesntExist()) {
-            nestedWriteOpenB($runId);
-        }
-    });
-
-    nestedWriteExpectBKept($runId, nestedWriteAdvance($runId, 0, $at, [
-        [DatabaseDurableRunStore::class, 'waitForBranches'],
-        [DurableTopLevelParallelAdvancer::class, 'startBranches'],
-    ]));
-})->with('nested write points');
 
 test('a wait closer keeps a signal nested before its UPDATE (#733)', function (string $outer): void {
     nestedWriteFakeAgents(FakeResearcher::class, static fn (): null => null);
@@ -506,68 +406,8 @@ test('a child dispatched inside a signal\'s publish keeps its dispatch record an
     }
 })->with('nested write points');
 
-// The queued fan-out's own context writes (#733): a join released past its waits opens
-// no new wait, so a signal nested in the fan-out is only recorded (#730).
-test('a queued hierarchical join that passed its waits opens no wait for a signal nested in its fan-out (#733)', function (): void {
-    config()->set('queue.default', 'null');
-    config()->set('swarm.queue.hierarchical_parallel.coordination', 'multi_worker');
-    foreach ([ContextStore::class, ArtifactRepository::class, RunHistoryStore::class, DurableRunStore::class, SwarmRunner::class, QueuedHierarchicalCoordinator::class, DurableSwarmManager::class] as $abstract) {
-        app()->forgetInstance($abstract);
-    }
-
-    // On pass 2 the gather agent (the third researcher call) tries to open `b`: the join
-    // has released the run past its waits, so the wait is refused and the nested signal at
-    // enter()'s fan-out is only recorded.
-    FakeHierarchicalCoordinator::fake([[
-        'start_at' => 'gather_node',
-        'nodes' => [
-            'gather_node' => ['type' => 'worker', 'agent' => FakeResearcher::class, 'prompt' => 'gather', 'next' => 'parallel_node'],
-            'parallel_node' => ['type' => 'parallel', 'branches' => ['writer_node', 'editor_node'], 'next' => 'join_node'],
-            'writer_node' => ['type' => 'worker', 'agent' => FakeWriter::class, 'prompt' => 'write-branch'],
-            'editor_node' => ['type' => 'worker', 'agent' => FakeEditor::class, 'prompt' => 'edit-branch'],
-            'join_node' => ['type' => 'worker', 'agent' => FakeResearcher::class, 'prompt' => 'join', 'next' => 'finish_node', 'loop' => ['to' => 'gather_node', 'max_iterations' => 2]],
-            'finish_node' => ['type' => 'finish', 'output_from' => 'join_node'],
-        ],
-    ]]);
-    $researcherCalls = 0;
-    $openError = null;
-    $runId = 'nested-write-queued-733';
-    FakeResearcher::fake(static function () use (&$researcherCalls, &$openError, $runId): string {
-        if (++$researcherCalls === 3) {
-            try {
-                nestedWriteOpenB($runId);
-            } catch (Throwable $exception) {
-                $openError = $exception;
-            }
-        }
-
-        return 'researcher-out';
-    });
-    FakeWriter::fake(static fn (): string => 'writer-out');
-    FakeEditor::fake(static fn (): string => 'editor-out');
-
-    (new InvokeSwarm(FakeHierarchicalFullSwarm::class, RunContext::from('queued-nested-write-733', $runId)->toQueuePayload()))->handle(app(SwarmRunner::class));
-
-    $manager = app(DurableSwarmManager::class);
-
-    foreach (DB::table('swarm_durable_branches')->where('run_id', $runId)->get() as $branch) {
-        (new AdvanceDurableBranch($runId, (string) $branch->branch_id))->handle($manager);
-    }
-
-    $results = new stdClass;
-    $probe = nestedWriteProbe($runId, 'read', [
-        [DatabaseDurableRunStore::class, 'waitForBranches'],
-        [QueuedHierarchicalDurableCoordinator::class, 'enter'],
-    ], [nestedWriteSignal($runId, 'b', $results)]);
-
-    (new ResumeQueuedHierarchicalSwarm($runId))->handle(app(QueuedHierarchicalCoordinator::class));
-
-    expect($probe->fired)->toBe(1)
-        ->and($openError)->toBeInstanceOf(Throwable::class)
-        ->and($results->b ?? null)->toBe('recorded')
-        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'b')->exists())->toBeFalse();
-});
-
+// The queued fan-out's own context writes (#733), with active-context capture off; the
+// #730 matrix below covers both writes with it on.
 test('a queued hierarchical fan-out with active-context capture off keeps a close that waitForBranches() merged (#733)', function (): void {
     config()->set('queue.default', 'null');
     config()->set('swarm.queue.hierarchical_parallel.coordination', 'multi_worker');
@@ -625,35 +465,11 @@ test('a queued hierarchical fan-out with active-context capture off keeps a clos
     }
 });
 
-test('a run\'s failure or cancellation keeps a child outcome delivered inside its context write (#733)', function (string $settle): void {
-    $manager = app(DurableSwarmManager::class);
-    $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-terminal-733')->runId;
-    // The step that fails or is cancelled holds the lease; taken before the child's wait
-    // opens.
-    $token = $settle === 'immediate cancel' ? null : app(DurableRunStore::class)->acquireLease($runId, 0, 300);
-    $childRunId = $manager->dispatchChildSwarm($runId, FakeSequentialSwarm::class, 'child-task-733')->childRunId;
-    // No run status gates a child's outcome, so one can be delivered inside the
-    // transaction that fails or cancels its parent.
-    $deliver = static fn () => app(DurableChildSwarmCoordinator::class)->markChildTerminalIfNeeded($childRunId, 'completed', 'child-out', null);
+// #730: the per-writer matrix, shared with the real-DB suite (NestedStepWriterScenarios).
+test('a step writer keeps a close nested in its own context write (#730)', function (string $writer, string $point, string $target): void {
+    NestedStepWriterScenarios::run($writer, $point, $target);
+})->with(NestedStepWriterScenarios::cases());
 
-    if ($settle === 'immediate cancel') {
-        // At the read of the conditional write, not at loadContextForUpdate()'s read
-        // before it, so the write must retry to keep the outcome.
-        $probe = nestedWriteProbe($runId, 'read', [[DurableLifecycleController::class, 'cancel'], [DurableRunContext::class, 'mergeCloserOutcomes']], [$deliver]);
-        $manager->cancel($runId);
-    } else {
-        $context = RunContext::fromPayload((array) app(ContextStore::class)->find($runId), $runId);
-        $probe = nestedWriteProbe($runId, 'read', [[DurableRunRecorder::class, $settle]], [$deliver]);
-
-        expect($token)->toBeString();
-
-        $settle === 'fail'
-            ? app(DurableRunRecorder::class)->fail($runId, $token, new RuntimeException('step failed'), $context, 300)
-            : app(DurableRunRecorder::class)->cancel($runId, $token, $context);
-    }
-
-    expect($probe->fired)->toBe(1)
-        ->and($manager->find($runId)['status'])->toBe($settle === 'fail' ? 'failed' : 'cancelled')
-        ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'child:'.$childRunId)->value('status'))->toBe('child_completed')
-        ->and(nestedWriteContextMetadata($runId)['durable_child_runs'][$childRunId]['status'] ?? null)->toBe('completed');
-})->with(['fail' => 'fail', 'cancel' => 'cancel', 'immediate cancel' => 'immediate cancel']);
+test('a queued fan-out past its waits only records a signal nested in it (#730)', function (): void {
+    NestedStepWriterScenarios::queuedSignalOnlyRecorded();
+});
