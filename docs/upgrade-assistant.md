@@ -92,7 +92,9 @@ availability. Review a Composer dry-run before the intended update.
 The report's short checklist points to [Upgrading to v0.28.0](../UPGRADING.md#upgrading-to-v0280):
 migrate before the code swap on database persistence; configure `APP_KEY` before
 queueing; make authored parallel swarm classes container-resolvable with stable
-reconstructed slots; and treat database run-history terminal status as write-once.
+reconstructed slots; and treat database run-history terminal status as write-once
+(see [what that covers](../UPGRADING.md#run-history-is-write-once-on-database-persistence)
+and [its v0.30.0 extension](../UPGRADING.md#a-finished-runs-history-stays-finished-744)).
 Terminal workflow callbacks are experimental and default-off.
 
 Apply only reviewed action IDs with the same recipe and digest:

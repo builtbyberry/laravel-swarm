@@ -161,9 +161,7 @@ Common patterns:
 - Bind a test double for `BuiltByBerry\LaravelSwarm\Runners\Durable\DurableJobDispatcher`
   **before** resolving `DurableSwarmManager` so you can assert how many
   `AdvanceDurableSwarm` / `AdvanceDurableBranch` dispatches occurred or inject
-  controlled failures. With `swarm.durable.eager_dispatch` on, jobs pushed on
-  commit do not go through the double's `dispatchStep()` / `dispatchBranch()`;
-  observe them with `Queue::fake()` instead.
+  controlled failures. Override `pushStep()`, `pushBranch()` or `pushQueuedResumeById()` to intercept the database relay. Ordinary direct recovery still uses `dispatch*`. Observe eager on-commit pushes with `Queue::fake()`.
 - Bind `BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder` if you need to spy
   checkpoint writes; the service provider documents `makeWith` parameters.
 - With `swarm.durable.parallel.max_concurrent_branches` set, held branches are

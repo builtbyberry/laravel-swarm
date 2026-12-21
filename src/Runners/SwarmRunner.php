@@ -21,6 +21,7 @@ use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Events\SwarmCompleted;
 use BuiltByBerry\LaravelSwarm\Events\SwarmFailed;
 use BuiltByBerry\LaravelSwarm\Events\SwarmStarted;
+use BuiltByBerry\LaravelSwarm\Exceptions\DurableRunIdInUseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\GuardrailViolation;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
@@ -35,6 +36,7 @@ use BuiltByBerry\LaravelSwarm\Jobs\BroadcastSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeNativeAgentSettingsSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeNativeInputSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeSwarm;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableSwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\QueuedSwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\StreamableSwarmResponse;
@@ -192,6 +194,7 @@ class SwarmRunner
      */
     protected function runWithExecutionMode(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task, ExecutionMode $executionMode): ?SwarmResponse
     {
+        $this->refuseDurableRunId($task);
         $startedAt = MonotonicTime::now();
         $topology = $this->resolver->resolveTopology($swarm);
         $this->validator->ensureSwarmHasAgents($swarm);
@@ -385,6 +388,7 @@ class SwarmRunner
      */
     public function stream(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): StreamableSwarmResponse
     {
+        $this->refuseDurableRunId($task);
         $this->validator->ensureStreamableTopology($swarm);
         $topology = $this->resolver->resolveTopology($swarm);
         $context = RunContext::fromTask($task);
@@ -415,6 +419,7 @@ class SwarmRunner
         // Honor a swarm's #[WithoutBroadcasting(...)] declaration: excluded
         // stream-event types still flow through the returned stream (so replay
         // and terminal persistence are unaffected) but are never broadcast.
+        $this->refuseDurableRunId($task);
         $withoutBroadcasting = WithoutBroadcasting::eventsFor($swarm);
 
         return $this->stream($swarm, $task)
@@ -432,6 +437,7 @@ class SwarmRunner
      */
     public function queue(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): QueuedSwarmResponse
     {
+        $this->refuseDurableRunId($task);
         $this->validator->validateForDispatch($swarm);
         $this->validator->ensureQueueable($swarm);
         $this->validator->ensureContainerResolvable($swarm);
@@ -482,6 +488,7 @@ class SwarmRunner
      */
     public function broadcastOnQueue(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task, Channel|array $channels): QueuedSwarmResponse
     {
+        $this->refuseDurableRunId($task);
         $this->validator->ensureStreamableTopology($swarm);
         $this->validator->validateForDispatch($swarm);
         $this->validator->ensureQueueable($swarm);
@@ -583,6 +590,54 @@ class SwarmRunner
         return new DurableSwarmResponse($pendingDispatch, $this->durable, $start->runId);
     }
 
+    /**
+     * Refuse to start a non-durable run under the run ID of an existing durable run,
+     * before anything runs or is written. Only a caller-supplied RunContext can carry
+     * an existing run ID: every other task form starts under a fresh one.
+     *
+     * @param  SwarmTaskInput  $task
+     */
+    public function refuseDurableRunId(string|array|RunContext|AgentInput|UserMessage $task): void
+    {
+        if ($task instanceof RunContext && $this->ownedByDurableRun($task->runId)) {
+            throw DurableRunIdInUseException::forRunId($task->runId);
+        }
+    }
+
+    /**
+     * Whether a durable run owns this run ID. Asked only when this process keeps a
+     * database record a run could overwrite: history, context, or callbacks (which
+     * follow the global persistence driver). A process that keeps everything in the
+     * cache writes nothing a durable run owns, and makes no query.
+     */
+    protected function ownedByDurableRun(string $runId): bool
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || ! $this->writesDatabaseRunRecords()) {
+            return false;
+        }
+
+        return $this->durableRuns->isDurableRun($runId);
+    }
+
+    protected function writesDatabaseRunRecords(): bool
+    {
+        $global = $this->config->get('swarm.persistence.driver', 'cache');
+
+        if ($global === 'database') {
+            return true;
+        }
+
+        foreach (['history', 'context'] as $store) {
+            $driver = $this->config->get("swarm.{$store}.driver");
+
+            if ((blank($driver) ? $global : $driver) === 'database') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     protected function assertNativeRecipientsExist(Swarm $swarm, Topology $topology, RunContext $context): void
     {
         if ($topology === Topology::Hierarchical) {
@@ -627,15 +682,19 @@ class SwarmRunner
         $contextTtl = (int) $this->config->get('swarm.context.ttl', 3600);
         $context->mergeMetadata($violation->safeContextMetadata());
 
-        $this->historyStore->recordPreflightFailure(
-            $context->runId,
-            $swarm::class,
-            $topology->value,
-            $context,
-            $context->metadata,
-            $violation,
-            $contextTtl,
-        );
+        // A durable dispatch rejected under a durable run's own ID leaves that run's
+        // history alone; the event and the audit still report the rejected attempt.
+        if (! ($executionMode === ExecutionMode::Durable && $this->ownedByDurableRun($context->runId))) {
+            $this->historyStore->recordPreflightFailure(
+                $context->runId,
+                $swarm::class,
+                $topology->value,
+                $context,
+                $context->metadata,
+                $violation,
+                $contextTtl,
+            );
+        }
 
         $this->events->dispatch(new SwarmFailed(
             runId: $context->runId,

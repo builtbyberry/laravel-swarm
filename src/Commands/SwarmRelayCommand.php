@@ -13,9 +13,11 @@ use BuiltByBerry\LaravelSwarm\Contracts\CallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
 use BuiltByBerry\LaravelSwarm\Enums\DurableDispatchType;
 use BuiltByBerry\LaravelSwarm\Enums\RelayLane;
+use BuiltByBerry\LaravelSwarm\Exceptions\DeferredIsolationUnsupportedException;
 use BuiltByBerry\LaravelSwarm\Responses\AuditDrainResult;
 use BuiltByBerry\LaravelSwarm\Responses\CallbackDrainResult;
 use BuiltByBerry\LaravelSwarm\Responses\DrainResult;
+use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use Closure;
 use Illuminate\Console\Command;
 use Illuminate\Contracts\Cache\Factory as CacheFactory;
@@ -36,6 +38,7 @@ class SwarmRelayCommand extends Command
     // --release-lease asks before releasing; with no terminal to answer it the
     // question takes its default (no) instead of waiting on stdin.
     use DetachesUnanswerableStdin;
+    use SafeReporting;
 
     /**
      * The hint swarm:health and swarm:recover append when relay work is aging. The
@@ -173,9 +176,12 @@ class SwarmRelayCommand extends Command
           shorten the sleep. A held lane is skipped for that cycle only.
 
           Prefer a daemon when you want sub-minute polling without a framework boot
-          per tick. With eager dispatch on, a schedule entry every minute is
-          usually enough and needs no process supervisor. Do not also schedule
-          swarm:relay for the same lanes beside a daemon.
+          per tick. With eager dispatch on, on connections that eagerly push steps
+          and branches, a schedule entry every minute is usually enough and needs
+          no process supervisor. The relay still delivers every continuation on a
+          sync or deferred connection (it runs each one inside its drain) and every
+          queued hierarchical resume, so there its cadence governs delivery. Do not
+          also schedule swarm:relay for the same lanes beside a daemon.
 
           Stopping. SIGTERM or SIGINT lets the current cycle finish (every
           remaining selected lane's batch and its reporting), then exits 0; a stop
@@ -719,21 +725,55 @@ class SwarmRelayCommand extends Command
      * in-process deadline cannot interrupt a drain that hangs, so a batch that
      * outlives half its lease, or all of it, is reported instead (RDM-LEASE-RENEWAL).
      *
+     * A durable drain that stops at a deferred delivery it cannot run safely
+     * (DeferredIsolationUnsupportedException) keeps its partial result, releases its
+     * lease and lets the remaining lanes drain; the stop is rethrown after the last
+     * lane. A later lane that throws after the stop is reported, and the stop stays
+     * the error the caller sees.
+     *
      * @param  array<string, Closure(): (DrainResult|AuditDrainResult|CallbackDrainResult)>  $drainers
      * @param  RelayBatch  $batch
      * @param  Closure(RelayLane): void  $onContended
      */
     private function drainBatch(array $drainers, CommandOverlapGuard $overlap, array &$batch, Closure $onContended, int $leaseSeconds): void
     {
+        $stopped = null;
+
         foreach ($drainers as $laneValue => $drain) {
             $lane = RelayLane::from($laneValue);
             $startedAt = Carbon::now();
 
-            $result = $overlap->run($lane->leaseKey(), static function () use ($drain, $laneValue, &$batch): int {
-                $batch['results'][$laneValue] = $drain();
+            try {
+                $result = $overlap->run($lane->leaseKey(), static function () use ($drain, $laneValue, &$batch, &$stopped): int {
+                    try {
+                        $batch['results'][$laneValue] = $drain();
+                    } catch (DeferredIsolationUnsupportedException $exception) {
+                        if ($laneValue !== RelayLane::Durable->value) {
+                            throw $exception;
+                        }
 
-                return self::SUCCESS;
-            });
+                        // The durable drain stopped at a deferred delivery it could not
+                        // run safely: keep what it did and the stop itself, and return
+                        // normally so the lane's lease is released as usual. The stopped
+                        // job cannot run while the other lanes drain: the outbox
+                        // disarmed its deferred handle.
+                        $batch['results'][$laneValue] = $exception->result;
+                        $stopped = $exception;
+                    }
+
+                    return self::SUCCESS;
+                });
+            } catch (Throwable $exception) {
+                if ($stopped === null) {
+                    throw $exception;
+                }
+
+                // A failure after the durable stop (a lease release, or a later lane):
+                // report it, and keep the stop as the run's error so its cause is not lost.
+                $this->safeReport($exception);
+
+                continue;
+            }
 
             if ($result === null) {
                 $batch['contended'][] = $laneValue;
@@ -743,6 +783,10 @@ class SwarmRelayCommand extends Command
             }
 
             $this->warnIfBatchNearedLease($lane, (int) floor($startedAt->diffInSeconds(Carbon::now(), true)), $leaseSeconds);
+        }
+
+        if ($stopped !== null) {
+            throw $stopped;
         }
     }
 

@@ -21,7 +21,7 @@ Regardless of execution mode, Laravel Swarm applies a consistent terminal failur
 3. Artifacts and context from completed steps are preserved. Steps that already checkpointed (durable) or recorded (all modes) are not lost.
 4. The run ID remains valid for inspection via `SwarmHistory` and, for durable runs, `DurableSwarmManager::inspect()`.
 
-For input guardrail blocks on dispatch paths (`queue()`, `broadcastOnQueue()`, `dispatchDurable()`), the failure row is written before the exception propagates — so history is always present even if the run never started executing agents.
+For input guardrail blocks on dispatch paths (`queue()`, `broadcastOnQueue()`, `dispatchDurable()`), the failure row is written before the exception propagates — so history is always present even if the run never started executing agents. The one exception is a `dispatchDurable()` under the run ID of an existing durable run: that run's history is left alone, while the exception is still thrown and `SwarmFailed` still dispatched. The other entry points refuse a durable run's ID with `DurableRunIdInUseException` before guardrails run, and write nothing.
 
 ## Native Tool Failures
 
@@ -593,7 +593,12 @@ Callback deliveries are persisted in `swarm_callback_deliveries`.
   reuse that positive result. An installation without the callback table re-probes once per terminal
   write so a migration becomes visible without a worker restart. It then retains that writer's
   pre-feature transaction behavior, except `recordPreflightFailure()` always uses one transaction
-  to make its write-once check atomic. The indexed
+  for its write-once check, and the history write and callback settlement share it. Its write itself
+  excludes a finished row, so a cancel or failure nested on the same connection between its locking read and
+  its write is kept, and `catch` is armed in that transaction only when the preflight failure was
+  recorded. This covers the stored history and callback settlement only: the caller can still
+  dispatch `SwarmFailed` for the rejected attempt. If another writer inserts the run's history after
+  its existence check, the insert error is raised. The indexed
   check cannot be removed safely: another process may have registered the row before the switch was
   turned off. This database-driver write-once terminal-history guarantee does not apply to the cache
   history driver.

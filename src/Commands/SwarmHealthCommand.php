@@ -22,6 +22,7 @@ use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableOutbox;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableEagerDispatcher;
 use BuiltByBerry\LaravelSwarm\Streaming\Parallel\ParallelProcessStreamTransport;
 use BuiltByBerry\LaravelSwarm\Streaming\Parallel\ParallelStreamLimits;
+use BuiltByBerry\LaravelSwarm\Support\QueueConnectionName;
 use Carbon\CarbonInterface;
 use Illuminate\Concurrency\ConcurrencyManager;
 use Illuminate\Concurrency\ProcessDriver;
@@ -31,6 +32,7 @@ use Illuminate\Contracts\Filesystem\Factory;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Queue\QueueManager;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Throwable;
 
@@ -315,10 +317,11 @@ class SwarmHealthCommand extends Command
     }
 
     /**
-     * The durable dispatch mode and the relay guidance that is true for it. Eager
-     * dispatch is reported as it takes effect: the flag is ignored on the sync driver
-     * and on a failover chain that can reach it (DurableEagerDispatcher::runsInProcess()),
-     * where every step and branch still waits for the relay. In every mode the
+     * The durable dispatch mode and the relay guidance that is true for it, for the
+     * durable queue connection (swarm.durable.queue.connection, read as a run stores
+     * it; a falsy name is shown as queue.default's). Eager dispatch is reported as
+     * it takes effect there: inactive where DurableEagerDispatcher::runsInProcess()
+     * leaves that connection's steps and branches to the relay. In every mode the
      * relay may run on a schedule or as one long-lived --daemon process.
      *
      * @return list<array{component: string, driver: string, store: string, status: string, details: string}>
@@ -327,22 +330,25 @@ class SwarmHealthCommand extends Command
     {
         $flag = (bool) $config->get('swarm.durable.eager_dispatch', false);
         $configured = $config->get('swarm.durable.queue.connection');
-        $queueConnection = is_string($configured) && $configured !== '' ? $configured : null;
+        // A falsy name ('' or '0') means queue.default, as QueueManager reads it.
+        $queueConnection = QueueConnectionName::normalize(is_string($configured) ? $configured : null);
         $connectionName = $queueConnection ?? (string) $config->get('queue.default', 'sync');
         // Classified from the name a run stores, as the runtime classifies it.
         $eager = $app->make(DurableEagerDispatcher::class)->directFor(is_string($configured) ? $configured : null);
 
         $eagerDetails = match (true) {
             $eager => "on (swarm.durable.eager_dispatch) — durable steps and branches on queue connection [{$connectionName}] are pushed when the transaction that makes them runnable commits",
-            $flag => "inactive — swarm.durable.eager_dispatch is on, but queue connection [{$connectionName}] uses the sync driver or a failover chain that can fall back to one, so nothing is pushed eagerly and every step and branch waits for swarm:relay",
+            $flag => "inactive — queue connection [{$connectionName}] can run a job in the pushing process, directly or through failover. Steps and branches using this connection wait for swarm:relay. See docs/configuration.md#durable-eager-dispatch",
             default => 'off (swarm.durable.eager_dispatch) — each durable step and branch reaches the queue when swarm:relay drains its outbox row',
         };
 
         $howToRun = 'run swarm:relay for the durable lane (a bare swarm:relay, or --type=step --type=branch --type=queued_resume) either scheduled every minute — derive withoutOverlapping() minutes from swarm.commands.overlap.lease_seconds — or as one long-lived swarm:relay --daemon under a process supervisor';
 
-        $relayDetails = $eager
-            ? "Eager dispatch pushes steps and branches, but the relay is still required: it reclaims lost pushes and drives queued hierarchical resume jobs — {$howToRun}"
-            : "Durable execution advances only through swarm:relay — {$howToRun}";
+        $relayDetails = match (true) {
+            $eager => "Eager dispatch pushes steps and branches, but the relay is still required: it reclaims lost pushes and drives queued hierarchical resume jobs — {$howToRun}",
+            $flag => "Steps and branches routed through queue connection [{$connectionName}] advance only through swarm:relay, which also drives queued hierarchical resume jobs — {$howToRun}",
+            default => "Durable execution advances only through swarm:relay — {$howToRun}",
+        };
 
         return [
             [
@@ -829,7 +835,6 @@ class SwarmHealthCommand extends Command
     protected function runQueueRoutingCheck(ConfigRepository $config, Connection $connection): array
     {
         $outboxTable = (string) $config->get('swarm.tables.durable_outbox', 'swarm_durable_outbox');
-        $knownConnections = array_keys((array) $config->get('queue.connections', []));
 
         try {
             if (! $connection->getSchemaBuilder()->hasTable($outboxTable)) {
@@ -842,10 +847,19 @@ class SwarmHealthCommand extends Command
                 ];
             }
 
-            $unknownCount = $connection->table($outboxTable)
-                ->whereNotNull('queue_connection')
-                ->whereNotIn('queue_connection', $knownConnections)
-                ->count();
+            $laravel = $this->getLaravel();
+            $queues = $laravel->bound('queue') ? $laravel->make('queue') : null;
+            $queues = $queues instanceof QueueManager ? $queues : null;
+
+            // Each distinct stored name is read once as the relay reads it
+            // (QueueConnectionName) and its rows are counted together.
+            $unknownCount = 0;
+
+            foreach ($this->storedConnectionCounts($connection, $outboxTable) as $name => $rows) {
+                if (QueueConnectionName::unresolvable((string) $name, $config, $queues)) {
+                    $unknownCount += $rows;
+                }
+            }
 
             if ($unknownCount > 0) {
                 return [
@@ -853,7 +867,7 @@ class SwarmHealthCommand extends Command
                     'driver' => 'database',
                     'store' => 'n/a',
                     'status' => 'warning',
-                    'details' => "{$unknownCount} row(s) reference an unknown queue_connection — these will be permanently skipped at drain. Verify queue.connections matches what was stored when runs were dispatched.",
+                    'details' => "{$unknownCount} row(s) reference an unknown queue_connection in this process. A relay that has neither configured nor already connected that name deletes the row without pushing it. Verify queue.connections matches what was stored when runs were dispatched.",
                 ];
             }
 
@@ -873,6 +887,50 @@ class SwarmHealthCommand extends Command
                 'details' => $exception->getMessage(),
             ];
         }
+    }
+
+    /**
+     * The outbox's stored queue connection names with their row counts, compared
+     * byte for byte so a case-insensitive collation cannot merge two names
+     * ('Worker' and 'worker' are different connections to Laravel). Grouped in the
+     * database under a binary comparison on MySQL, MariaDB, PostgreSQL and SQLite;
+     * on any other driver the names are streamed and counted here.
+     *
+     * @return array<string, int>
+     */
+    protected function storedConnectionCounts(Connection $connection, string $outboxTable): array
+    {
+        $expression = match ($connection->getDriverName()) {
+            'mysql', 'mariadb' => 'CAST(`queue_connection` AS BINARY)',
+            'pgsql' => '"queue_connection" COLLATE "C"',
+            'sqlite' => '"queue_connection" COLLATE BINARY',
+            default => null,
+        };
+
+        /** @var array<string, int> $counts */
+        $counts = [];
+
+        if ($expression === null) {
+            foreach ($connection->table($outboxTable)->select('queue_connection')->whereNotNull('queue_connection')->cursor() as $row) {
+                $name = (string) $row->queue_connection;
+                $counts[$name] = ($counts[$name] ?? 0) + 1;
+            }
+
+            return $counts;
+        }
+
+        $rows = $connection->table($outboxTable)
+            ->selectRaw($expression.' AS stored_name, COUNT(*) AS stored_rows')
+            ->whereNotNull('queue_connection')
+            ->groupByRaw($expression)
+            ->get();
+
+        foreach ($rows as $row) {
+            $name = (string) $row->stored_name;
+            $counts[$name] = ($counts[$name] ?? 0) + (int) $row->stored_rows;
+        }
+
+        return $counts;
     }
 
     /**

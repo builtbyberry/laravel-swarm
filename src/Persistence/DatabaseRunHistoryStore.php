@@ -183,18 +183,33 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             // (the parallel boundary). Rotating the token here makes the stale worker's
             // first guarded write fail with LostSwarmLeaseException, so a reclaim of a
             // merely-slow worker can never let two run the continuation concurrently.
+            //
+            // The UPDATE matches the row exactly as this read saw it (status, token and
+            // lease), so a write nested on this connection between the read and the write
+            // (a cancel, a renewal, another reclaim) is kept and this reclaim loses (#745).
+            // It does not re-derive expiry in SQL: a bound Carbon is compared at whole
+            // seconds, which would refuse a lease that expired less than a second ago. The
+            // new token always changes a matched row, so 0 affected rows means it no
+            // longer matched, on MySQL too.
             if (($record->status ?? null) === 'running'
                 && ($record->leased_until ?? null) !== null
                 && $timestamp->gt(Carbon::parse((string) $record->leased_until))
             ) {
-                $this->table()->where('run_id', $runId)->update([
-                    'execution_token' => $executionToken,
-                    'leased_until' => $timestamp->copy()->addSeconds($leaseSeconds),
-                    'updated_at' => $timestamp,
-                    'expires_at' => DatabaseTtl::expiresAt($ttlSeconds),
-                ]);
+                $reclaimed = $this->table()
+                    ->where('run_id', $runId)
+                    ->where('status', 'running')
+                    ->where('execution_token', $record->execution_token ?? null)
+                    ->where('leased_until', $record->leased_until)
+                    ->update([
+                        'execution_token' => $executionToken,
+                        'leased_until' => $timestamp->copy()->addSeconds($leaseSeconds),
+                        'updated_at' => $timestamp,
+                        'expires_at' => DatabaseTtl::expiresAt($ttlSeconds),
+                    ]);
 
-                return QueuedRunAcquisition::reclaimed($executionToken);
+                return $reclaimed === 1
+                    ? QueuedRunAcquisition::reclaimed($executionToken)
+                    : QueuedRunAcquisition::duplicateRunning();
             }
 
             if (($record->status ?? null) !== 'waiting') {
@@ -209,7 +224,11 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
 
             $metadata['queue_hierarchical_waiting_parallel'] = false;
 
-            $this->table()->where('run_id', $runId)->update([
+            // Taken only while the history is still 'waiting', decided in this UPDATE, so a
+            // cancel or failure nested on this connection after the read is kept and no
+            // continuation runs (#745). The write always changes a matched row (status and
+            // token), so 0 affected rows means the history is no longer waiting.
+            $taken = $this->table()->where('run_id', $runId)->where('status', 'waiting')->update([
                 'status' => 'running',
                 'execution_token' => $executionToken,
                 'leased_until' => $timestamp->copy()->addSeconds($leaseSeconds),
@@ -218,7 +237,9 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
                 'expires_at' => DatabaseTtl::expiresAt($ttlSeconds),
             ]);
 
-            return QueuedRunAcquisition::fresh($executionToken);
+            return $taken === 1
+                ? QueuedRunAcquisition::fresh($executionToken)
+                : QueuedRunAcquisition::duplicateRunning();
         });
     }
 
@@ -513,7 +534,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
                 return;
             }
 
-            $this->table()->updateOrInsert(['run_id' => $runId], [
+            $values = [
                 'swarm_class' => $swarmClass,
                 'topology' => $topology,
                 'status' => 'failed',
@@ -530,10 +551,42 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
                 'finished_at' => $timestamp,
                 'execution_token' => null,
                 'leased_until' => null,
-            ]);
+            ];
 
-            $this->settleCallbacks($runId, CallbackSlot::Catch, $exception, $callbacksAvailable);
+            // The failure is written only to an open or missing history, decided in the
+            // write itself, so a terminal status written after the read above is kept
+            // (#745). An open row is never 'failed' and the write sets it, so 0 affected
+            // rows means the history has ended, on MySQL too.
+            $recorded = $existing === null
+                ? $this->insertPreflightFailure($runId, $values)
+                : $this->updateOpenHistory($runId, $values) === 1;
+
+            // Catch is armed only for a failure this write recorded: a run that ended
+            // first keeps the outcome it ended with, and a callback registered since then
+            // is not settled for the losing failure.
+            if ($recorded) {
+                $this->settleCallbacks($runId, CallbackSlot::Catch, $exception, $callbacksAvailable);
+            }
         }, alwaysTransactional: true);
+    }
+
+    /**
+     * Write the preflight failure for a run the locking read found no history row for,
+     * and report whether it was recorded. A row created since that read (a write nested
+     * on this connection) is written only while it is open, so its terminal status is
+     * kept (#745). With no row, the failure is inserted. A row created between the check
+     * and the insert makes the insert raise, and nothing is caught: the error, like any
+     * other insert or query listener error, reaches the caller.
+     *
+     * @param  array<string, mixed>  $values
+     */
+    protected function insertPreflightFailure(string $runId, array $values): bool
+    {
+        if ($this->table()->where('run_id', $runId)->exists()) {
+            return $this->updateOpenHistory($runId, $values) === 1;
+        }
+
+        return $this->table()->insert(['run_id' => $runId] + $values);
     }
 
     /**
@@ -551,6 +604,14 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
      * not, and it ends that lease: the row is owned by nobody afterwards. Pass
      * KEEP_STEP_LEASE as $leaseSeconds to publish a wait that opened or closed while a step
      * may be running, and leave the lease to that step (#638).
+     *
+     * A tokenless sync that does not finish the history never fails or cancels it (#737).
+     * Asked for failed or cancelled with $finished false, it writes the context, metadata,
+     * artifacts and expiry only, and only while the history is still open. The status, the
+     * finish time, the error and the callbacks are left to the run's own terminal write. A
+     * child outcome can be delivered inside that writer's transaction, after the run row is
+     * already failed or cancelled; ending the history there would make the writer's own
+     * write find an ended history and leave it with no finish.
      *
      * @param  array<string, mixed>  $metadata
      */
@@ -572,6 +633,13 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             if ($leaseSeconds !== self::KEEP_STEP_LEASE) {
                 $values['execution_token'] = null;
                 $values['leased_until'] = null;
+            }
+
+            if (! $finished && in_array($status, ['failed', 'cancelled'], true)) {
+                unset($values['status']);
+                $this->updateOpenHistory($runId, $values);
+
+                return;
             }
 
             if ($status === 'cancelled') {
@@ -729,6 +797,13 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
      * safe because those writes clear execution_token and so always change the
      * row; a lease-guarded write that keeps the token must not arm anything on 1.
      *
+     * Without an execution token, a write that sets a status goes through
+     * updateOpenHistory(): once the stored status is completed, failed or cancelled,
+     * it writes nothing and returns 0. A history that has ended is never set back to
+     * waiting, paused, pending or running by a later publish (for example wait() on a
+     * cancelled run). start() resets a reused run id through its own updateOrInsert(),
+     * so a new run under an old id is unaffected.
+     *
      * @param  array<string, mixed>  $values
      */
     protected function update(string $runId, array $values, ?string $executionToken = null, ?int $leaseSeconds = null): int
@@ -752,11 +827,31 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             return $updated === 0 && $this->stillHoldsLease($query) ? 1 : $updated;
         }
 
-        if (isset($values['status']) && is_string($values['status']) && $this->isTerminalStatus($values['status'])) {
-            $query->whereNotIn('status', ['completed', 'failed', 'cancelled']);
+        if (array_key_exists('status', $values)) {
+            return $this->updateOpenHistory($runId, $values);
         }
 
         return $query->update($values);
+    }
+
+    /**
+     * Write $values to the run's history only while its stored status is not
+     * completed, failed or cancelled, decided in this one UPDATE so a write nested
+     * on the same connection cannot slip between a check and the write. Stamps
+     * updated_at when $values has none. Returns the database's affected-row count.
+     * An ended or missing history returns 0. On MySQL, an unchanged open row can
+     * also return 0.
+     *
+     * @param  array<string, mixed>  $values
+     */
+    protected function updateOpenHistory(string $runId, array $values): int
+    {
+        $values['updated_at'] ??= Carbon::now('UTC');
+
+        return $this->table()
+            ->where('run_id', $runId)
+            ->whereNotIn('status', ['completed', 'failed', 'cancelled'])
+            ->update($values);
     }
 
     protected function isTerminalStatus(string $status): bool

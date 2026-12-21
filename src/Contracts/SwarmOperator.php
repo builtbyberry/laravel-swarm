@@ -80,7 +80,15 @@ interface SwarmOperator
      * single `runId` or a `swarmClass`. Idempotent: recovery is lease-guarded,
      * so a double dispatch is safe.
      *
+     * Inside an application transaction, recovery stops and rethrows the close
+     * failure if rollback to the closer's own savepoint fails. Other failed
+     * wait-timeout closes are logged and skipped. Retrying the application
+     * transaction can repeat external effects.
+     *
      * @return array<int, string> the run ids that were redispatched
+     *
+     * @throws \Throwable when a wait-timeout close fails inside an application transaction
+     *                    and its savepoint cannot be rolled back
      */
     public function recover(?string $runId = null, ?string $swarmClass = null, int $limit = 50): array;
 }

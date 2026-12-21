@@ -919,16 +919,21 @@ return [
          * The row is written already reserved, so the relay leaves it alone while
          * the pushed job is in flight. If the push is lost, the relay reclaims the
          * row once its reservation is older than relay.reservation_timeout_seconds —
-         * keep swarm:relay scheduled (everyMinute is enough) as the recovery sweep.
-         * A job that waits in the queue longer than that timeout is pushed a second
-         * time by the relay; the duplicate is a safe no-op. With the flag on,
-         * signal() / resume() include that push on the calling request's path, so
-         * give the queue connection a bounded timeout. Nothing is pushed eagerly on
-         * the sync driver, or on a failover connection whose push can fall through
-         * to a sync connection. Those rows stay with the relay. A connection name
-         * the relay would not accept (not a queue.connections key as stored, such
-         * as '1') is pushed eagerly. The deferred and background drivers are still
-         * pushed eagerly (run in the application after the response).
+         * keep swarm:relay scheduled (everyMinute is enough) as the recovery sweep
+         * on connections that eagerly push steps and branches. A job that waits in
+         * the queue longer than that timeout is pushed a second time by the relay;
+         * the duplicate is a safe no-op. With the flag on, signal() / resume()
+         * include that push on the calling request's path, so give the queue
+         * connection a bounded timeout.
+         *
+         * Nothing is pushed eagerly on the sync or deferred drivers, or on a
+         * failover connection whose push can reach either before a terminal
+         * member. These rows wait for the relay to push them. When a sync or
+         * deferred member accepts the push, the job runs inside the relay's drain.
+         * When a worker-backed member accepts it, a worker runs the job. There the
+         * relay cadence governs delivery. Connection names
+         * are read as Laravel reads them ('' and '0' mean queue.default). The
+         * background driver is still pushed eagerly.
          */
         'eager_dispatch' => filter_var(env('SWARM_DURABLE_EAGER_DISPATCH', false), FILTER_VALIDATE_BOOLEAN),
 
