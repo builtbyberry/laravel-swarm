@@ -109,6 +109,12 @@ $context = RunContext::from(
 );
 ```
 
+A run ID that belongs to a durable run, live or ended, cannot be reused by an ordinary run.
+`prompt()`, `run()`, `stream()`, `broadcast()`, `broadcastNow()`, `queue()` and
+`broadcastOnQueue()` throw `DurableRunIdInUseException` before anything runs, and the
+durable run is left as it was. A second `dispatchDurable()` under the same ID is refused by
+the durable run's own record. Use a different key for each kind of run.
+
 ### `$input`
 
 **Type:** `string`

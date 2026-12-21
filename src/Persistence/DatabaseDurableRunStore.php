@@ -80,6 +80,8 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
     protected CitationEvidenceCodec $citations;
 
+    protected bool $durableTableExists = false;
+
     protected NativeStepResultCodec $nativeResults;
 
     public function __construct(
@@ -158,6 +160,56 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
                 }
             }
         }
+    }
+
+    /**
+     * Whether a step-durable run owns this run ID.
+     *
+     * A multi-worker queued hierarchical run keeps its own row under its own run ID
+     * (coordination_profile queue_hierarchical_parallel); that row belongs to an
+     * ordinary queued run, so it is not counted. A missing table owns nothing.
+     * Reads the write connection, so a run created earlier in this request is seen.
+     */
+    public function isDurableRun(string $runId): bool
+    {
+        if (! $this->durableTableExists()) {
+            return false;
+        }
+
+        return $this->table()
+            ->useWritePdo()
+            ->where('run_id', $runId)
+            ->where(function (Builder $query): void {
+                $query->whereNull('coordination_profile')
+                    ->orWhere('coordination_profile', '!=', CoordinationProfile::QueueHierarchicalParallel->value);
+            })
+            ->exists();
+    }
+
+    /**
+     * Only a table that exists is remembered: a worker that started before the
+     * durable migration ran sees the table once it is created.
+     */
+    protected function durableTableExists(): bool
+    {
+        if ($this->durableTableExists) {
+            return true;
+        }
+
+        $table = (string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs');
+
+        // PostgreSQL's hasTable() looks only in current_schema(), but an unqualified
+        // query resolves the table through the whole search_path. Ask the same way
+        // the queries resolve it, so a table found later in the path is not missed.
+        if ($this->connection->getDriverName() === 'pgsql') {
+            return $this->durableTableExists = (bool) $this->connection->scalar(
+                'select to_regclass(?) is not null',
+                [$this->connection->getQueryGrammar()->wrapTable($table)],
+                false,
+            );
+        }
+
+        return $this->durableTableExists = $this->connection->getSchemaBuilder()->hasTable($table);
     }
 
     public function find(string $runId): ?array

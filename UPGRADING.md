@@ -370,7 +370,9 @@ the same connection between a check and the write cannot get past it.
 This covers status writes made through `update()` without a token, including the `running`
 write `syncDurableState()` makes when a step starts. It does not cover:
 
-- `start()`, which still resets the history of a reused run ID for the new run;
+- `start()`, which still resets the history of a reused run ID for the new run (a run ID
+  that belongs to a durable run is now refused before `start()`; see
+  [#748](#a-run-id-that-belongs-to-a-durable-run-is-refused-748));
 - writes made with an execution token, which are guarded by the lease as before;
 - writes that change no status, except the crash-recovery reclaim of a queued
   continuation's lease below.
@@ -420,6 +422,47 @@ The cache history store is unchanged.
 
 A `RunHistoryStore` implementation that does not extend `DatabaseRunHistoryStore` gains
 no new method and is unaffected.
+
+### A run ID that belongs to a durable run is refused (#748)
+
+No action is needed unless you start ordinary runs under run IDs you also give to
+`dispatchDurable()`, for example an idempotency key shared between the two.
+
+`prompt()`, `run()`, `stream()`, `broadcast()`, `broadcastNow()`, `queue()` and
+`broadcastOnQueue()` now throw `DurableRunIdInUseException` when given a `RunContext` whose
+run ID belongs to a durable run, live or ended. They throw before the call's own
+validation, before input guardrails, before any agent runs and before anything is
+written. Before, these calls ran under the durable run's ID and wrote over its history,
+stored context and callbacks. `stream()` throws when it is called, not when the stream is
+read. Give each run its own run ID; `RunContext::from()` without `runId:` always does.
+
+**Queued jobs.** A queued `InvokeSwarm` or `BroadcastSwarm` job (and their native-input
+variants) handled under such an ID now throws from `handle()`. With valid input, an
+`InvokeSwarm` job used to do nothing. It can only collide when the job was queued before
+`dispatchDurable()` took the ID. With `swarm.queue.tries` above 1, Laravel retries the job
+before marking it failed.
+
+**`dispatchDurable()`.** Valid input under an existing ID is refused by the durable row, as
+before. Input that an input guardrail rejects still throws `GuardrailViolation` and still
+dispatches `SwarmFailed` and the `run.failed` audit for the rejected attempt. It no longer
+writes the durable run's history. Both of those still carry the durable run's ID, so a
+listener keyed on run ID sees `SwarmFailed` for a run that may still be running.
+
+**What it costs.** One indexed `exists` query on `swarm_durable_runs` per call given a
+`RunContext`, when any of `swarm.persistence.driver`, `swarm.history.driver` or
+`swarm.context.driver` is `database`. A process with all three on `cache` makes no query.
+A missing durable table owns nothing.
+
+**What it does not cover.**
+
+- A custom `DurableRunStore` binding: the check reads the bundled
+  `DatabaseDurableRunStore` and its subclasses only.
+- A run ID whose durable row was pruned.
+- A durable run created after the check, including one committed while the caller's own
+  transaction holds an older snapshot (MySQL, MariaDB or PostgreSQL `REPEATABLE READ`).
+- A stream obtained before the ID became durable and read after.
+- A multi-worker queued hierarchical run's own durable record, which belongs to an ordinary
+  queued run and is not counted.
 
 ### The relay runs `deferred` steps in its own cycle (#705)
 
