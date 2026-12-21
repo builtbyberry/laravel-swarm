@@ -198,6 +198,17 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
         $table = (string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs');
 
+        // PostgreSQL's hasTable() looks only in current_schema(), but an unqualified
+        // query resolves the table through the whole search_path. Ask the same way
+        // the queries resolve it, so a table found later in the path is not missed.
+        if ($this->connection->getDriverName() === 'pgsql') {
+            return $this->durableTableExists = (bool) $this->connection->scalar(
+                'select to_regclass(?) is not null',
+                [$this->connection->getQueryGrammar()->wrapTable($table)],
+                false,
+            );
+        }
+
         return $this->durableTableExists = $this->connection->getSchemaBuilder()->hasTable($table);
     }
 
