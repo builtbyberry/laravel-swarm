@@ -400,6 +400,25 @@ accepted, as before; a child's outcome is still delivered and kept. When it arri
 while the run is failing or being cancelled, the run's history still records that it
 failed or was cancelled and when it ended, and for a failure its error (#737).
 
+The run's history keeps such a close too, along with everything the writer recorded
+there. This holds for a close nested after the writer saved the context, or inside its
+write of the history, and for the writers that only publish the run's status: opening a
+wait, pausing, resuming, and a step's start. The history's status follows the run: a run
+that the nested close released is not left `waiting` in its history (#735). A close is not
+added to the history when it lands:
+
+- after the writer's last database query, for example a child's outcome delivered from a
+  listener of Laravel's `TransactionCommitting` event, or from a query listener on that
+  last query itself;
+- through a second database connection;
+- inside each of ten repairs in a row. Before each repair the writer reads the run, the
+  history and the context again, and after the tenth it stops.
+
+The context still holds the outcome in these cases, and `signalPayload()` and
+`waitOutcome()` read it. The next write of the run's open history adds it there. A finished
+history has no later write, so it stays without it. Other changes that your hooks make to
+the context are not copied to the history.
+
 A write that keeps missing does not write over the newer row. It fails with a
 `SwarmException` naming the run, and the transaction it ran in rolls back (a signal's
 caller receives the exception, a step's job fails as it would for any other error in
@@ -427,6 +446,10 @@ while the run is paused. When it is resumed, it has nothing left to wait on and
 its next step is queued (or, at a parallel join, it returns to its branches). A
 timeout that passed during the pause does not undo it: the wait is already
 closed.
+
+Opening a wait or dispatching a child swarm on a paused run does not change its status
+either, and the run's history keeps saying `paused` (before v0.30.0 it said `waiting`).
+Resuming sets both to `waiting` while such a wait is open (#735).
 
 Sending the same delivery again after resume with a new idempotency key (the
 workaround earlier releases needed) does not apply it twice. The wait it was

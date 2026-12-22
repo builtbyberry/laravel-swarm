@@ -62,6 +62,7 @@ class DurableStepExecutionBuilder
             // (#652).
             $this->runs->mergeCloserOutcomes($context);
             $this->historyStore->syncDurableState($runId, 'running', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, $token, $stepLeaseSeconds);
+            $this->historyStore->keepNestedCloses($runId, followRun: true);
         });
 
         if ($expectedStepIndex === 0 && $run['current_step_index'] === null) {

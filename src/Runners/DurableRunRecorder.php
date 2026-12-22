@@ -55,7 +55,12 @@ class DurableRunRecorder
             // or a fan-out that began long ago, left to expire. markFailed() has checked the
             // durable lease, which decides who may end the run, and a history that has
             // already ended is left alone.
+            $open = $this->historyStore->isOpen($runId);
             $this->historyStore->fail($runId, $exception, $this->ttlSeconds());
+
+            if ($open) {
+                $this->historyStore->keepNestedCloses($runId, endedAs: 'failed');
+            }
         });
         $this->audit->emit('durable.failed', [
             'run_id' => $runId,
@@ -88,7 +93,12 @@ class DurableRunRecorder
             // can still be delivered inside this transaction, as no status gates it, and is
             // kept.
             $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
+            $open = $this->historyStore->isOpen($runId);
             $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), true);
+
+            if ($open) {
+                $this->historyStore->keepNestedCloses($runId, endedAs: 'cancelled');
+            }
         });
         $this->audit->emit('durable.cancelled', [
             'run_id' => $runId,
@@ -151,6 +161,7 @@ class DurableRunRecorder
             if ($withTransaction !== null) {
                 ($withTransaction)();
             }
+            $this->historyStore->keepNestedCloses($runId, endedAs: 'completed');
         });
         $this->audit->emit('durable.completed', [
             'run_id' => $runId,
@@ -241,6 +252,7 @@ class DurableRunRecorder
             if ($withTransaction !== null) {
                 ($withTransaction)($waitsUncounted);
             }
+            $this->historyStore->keepNestedCloses($runId, followRun: true);
         }, attempts: 3);
         $this->audit->emit('durable.checkpointed_hierarchical', [
             'run_id' => $runId,
@@ -279,6 +291,7 @@ class DurableRunRecorder
             if ($withTransaction !== null) {
                 ($withTransaction)($waitsUncounted);
             }
+            $this->historyStore->keepNestedCloses($runId, followRun: true);
         }, attempts: 3);
         $this->audit->emit('durable.checkpointed', [
             'run_id' => $runId,

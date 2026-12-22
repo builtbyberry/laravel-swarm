@@ -146,7 +146,7 @@ class DurableLifecycleController
                     }
 
                     $updated = $this->runs->requireRun($runId);
-                    $context = $this->runs->loadContext($runId);
+                    $context = $this->runs->loadContextForUpdate($runId);
                     $this->historyStore->syncDurableState($runId, $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
 
                     if ($updated['status'] === 'waiting') {
@@ -275,7 +275,12 @@ class DurableLifecycleController
                 // gates it, and is kept.
                 $context = $this->runs->loadContextForUpdate($runId);
                 $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
+                $open = $this->historyStore->isOpen($runId);
                 $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), true);
+
+                if ($open) {
+                    $this->historyStore->keepNestedCloses($runId, endedAs: 'cancelled');
+                }
             }
 
             return true;

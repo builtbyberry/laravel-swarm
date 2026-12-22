@@ -446,6 +446,53 @@ finish the history are unchanged.
 Histories already left `failed` or `cancelled` with no finish time are not repaired. The
 cache history store is unchanged. There is no migration and no setting.
 
+### A run's history keeps a nested close, and a paused run's history says paused (#735)
+
+No action is needed unless you read a paused run's history status or extend
+`DatabaseRunHistoryStore`.
+
+**A close nested late in a writer's transaction.** The stored context already kept a signal,
+wait timeout or child outcome that your code delivered inside another write of the same run
+([#667, #733](#a-context-write-nested-inside-another-one-is-kept-667-733)). The run's history
+did not when the close came after that writer had saved the context: the writer then put its
+older copy in the history, which could also stay `waiting` or `running` for a run that the
+close had released. A child's outcome delivered while its parent finished could be missing
+from the parent's history for good. The history now holds both, and its status follows the
+run. [Durable Waits And Signals](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing)
+lists the closes this does not cover.
+
+**A paused run.** `wait()` and `dispatchChildSwarm()` on a paused run set its history to
+`waiting` while the run itself stayed `paused`. The history now says `paused` too, whether or
+not anything is nested. If a dashboard or query counts such runs by history status, they move
+from `waiting` to `paused`. Resuming sets both to `waiting` while the wait is open.
+
+**Extra queries.** Each durable write of the history is followed, in the same transaction, by
+a read of the run, history and context rows. A matching history incurs reads only. A history
+that lacks a signal, wait outcome or child entry its context holds, for example one written by
+an earlier version, gains it at the run's next durable write. Finished histories are not
+repaired. When your own metadata has a key that begins with a NUL byte, such a repair can store
+an empty JSON object elsewhere in that history as an empty list.
+
+**Subclasses and custom stores.** `DatabaseRunHistoryStore` is `@internal`; if you subclass it
+(unsupported):
+
+- The check is the new `keepNestedCloses()`, which `syncDurableState()` calls after its write.
+  An override of `syncDurableState()` that does not call the parent must call it after a
+  write that leaves the history open, inside the same transaction: with `followRun: true`
+  when it was given no execution token, and otherwise with the run ID alone.
+- The run's completion, failure, cancellation and step checkpoints call it themselves, so
+  those writes, and an override of `complete()` or `fail()`, need no change.
+- A subclass that already declares `isOpen()`, `keepNestedCloses()`,
+  `statusAfterNestedClose()`, `lockedRunStatus()`, `closerKeysMissingFrom()`,
+  `boundContextStore()` or another method of the same name as a new one must rename it or
+  match its signature.
+- The check needs the bound `ContextStore` to be a `DatabaseContextStore` on the same
+  connection, as durable runs do. With any other store it does nothing, and the history is
+  written as before.
+
+The `RunHistoryStore` contract gains no method, and the cache history store is unchanged. There
+is no migration and no setting.
+
 ### A run ID that belongs to a durable run is refused (#748)
 
 No action is needed unless you start ordinary runs under run IDs you also give to
