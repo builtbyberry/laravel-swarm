@@ -477,12 +477,11 @@ an empty JSON object elsewhere in that history as an empty list.
 (unsupported):
 
 - The check is the new `keepNestedCloses()`, which `syncDurableState()` calls after its write.
-  An override of `syncDurableState()` that does not call the parent must call it, inside the
-  same transaction and after its own write: with `followRun: true` for a write without an
-  execution token that leaves the history open, with `endedAs: 'cancelled'` for one that
-  cancelled it, and otherwise with the run ID alone.
-- The run's completion, its failure and its step checkpoints call it themselves, so an
-  override of `complete()` or `fail()` needs no change.
+  An override of `syncDurableState()` that does not call the parent must call it after a
+  write that leaves the history open, inside the same transaction: with `followRun: true`
+  when it was given no execution token, and otherwise with the run ID alone.
+- The run's completion, failure, cancellation and step checkpoints call it themselves, so
+  those writes, and an override of `complete()` or `fail()`, need no change.
 - A subclass that already declares `isOpen()`, `keepNestedCloses()`,
   `statusAfterNestedClose()`, `lockedRunStatus()`, `closerKeysMissingFrom()`,
   `boundContextStore()` or another method of the same name as a new one must rename it or

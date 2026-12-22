@@ -93,7 +93,12 @@ class DurableRunRecorder
             // can still be delivered inside this transaction, as no status gates it, and is
             // kept.
             $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
+            $open = $this->historyStore->isOpen($runId);
             $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->ttlSeconds(), true);
+
+            if ($open) {
+                $this->historyStore->keepNestedCloses($runId, endedAs: 'cancelled');
+            }
         });
         $this->audit->emit('durable.cancelled', [
             'run_id' => $runId,

@@ -37,10 +37,10 @@ test('real engine: resume locks the run, the context and then the history (#735)
     HistoryNestedCloseScenarios::resumeLocksInOrder();
 });
 
-test('Postgres: an open foreign-key insert blocks no history check (#735)', function (): void {
-    if (DB::connection()->getDriverName() !== 'pgsql') {
-        $this->markTestSkipped('Only Postgres has a lock an UPDATE takes that lets foreign-key checks pass.');
-    }
-
-    HistoryNestedCloseScenarios::openForeignKeyInsertBlocksNoWriter();
-});
+// Only Postgres has a lock an UPDATE takes that lets foreign-key checks pass. The case is not
+// registered elsewhere, as the real-DB lanes fail on a skipped test.
+if (getenv('DB_CONNECTION') === 'pgsql') {
+    test('Postgres: an open foreign-key insert blocks no history check (#735)', function (): void {
+        HistoryNestedCloseScenarios::openForeignKeyInsertBlocksNoWriter();
+    });
+}

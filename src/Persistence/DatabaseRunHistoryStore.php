@@ -662,7 +662,6 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
 
                     if ($updated === 1) {
                         $this->discardCallbacks($runId, $callbacksAvailable);
-                        $this->keepNestedCloses($runId, endedAs: 'cancelled');
                     }
                 });
 

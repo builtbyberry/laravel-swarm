@@ -48,7 +48,9 @@ final class HistoryNestedCloseScenarios
             'an entry only the history holds is kept' => ['historyOnlyEntryIsKept'],
             'a scalar under a closer key adds no entry' => ['scalarAddsNoEntry'],
             'a wait named 0 stays a list' => ['listStaysAList'],
-            'a failure that finds the history ended leaves it alone' => ['endedHistoryIsLeftAlone'],
+            'a failure that finds the history ended leaves it alone' => ['endedHistoryIsLeftAlone', 'failed'],
+            'a cancel that finds the history ended leaves it alone' => ['endedHistoryIsLeftAlone', 'cancelled'],
+            'an immediate cancel that finds the history ended leaves it alone' => ['endedHistoryIsLeftAlone', 'cancelled', 'immediate'],
         ];
 
         foreach (['child dispatch', 'wait opener'] as $opener) {
@@ -243,17 +245,27 @@ final class HistoryNestedCloseScenarios
         }
     }
 
-    private static function endedHistoryIsLeftAlone(): void
+    private static function endedHistoryIsLeftAlone(string $status, string $cancel = 'by its step'): void
     {
-        [$runId, $token, $child] = Scenarios::leasedRunWithChild();
+        if ($cancel === 'immediate') {
+            $runId = self::dispatch();
+            $child = self::child($runId);
+        } else {
+            [$runId, $token, $child] = Scenarios::leasedRunWithChild();
+        }
+
         self::finish($child)();
         self::editHistory($runId, static fn (array $metadata): array => array_diff_key($metadata, ['durable_child_runs' => true]));
-        DB::table('swarm_run_histories')->where('run_id', $runId)->update(['status' => 'failed', 'finished_at' => now('UTC')->subMinute()]);
+        DB::table('swarm_run_histories')->where('run_id', $runId)->update(['status' => $status, 'finished_at' => now('UTC')->subMinute()]);
         $ended = (array) DB::table('swarm_run_histories')->where('run_id', $runId)->first();
 
-        self::fail($runId, $token);
+        match (true) {
+            $cancel === 'immediate' => app(DurableSwarmManager::class)->cancel($runId),
+            $status === 'cancelled' => app(DurableRunRecorder::class)->cancel($runId, $token, self::context($runId)),
+            default => self::fail($runId, $token),
+        };
 
-        expect(Scenarios::runRow($runId)['status'])->toBe('failed')
+        expect(Scenarios::runRow($runId)['status'])->toBe($status)
             ->and((array) DB::table('swarm_run_histories')->where('run_id', $runId)->first())->toBe($ended);
     }
 
