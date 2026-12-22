@@ -9,6 +9,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\CallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\ChecksCitationStorage;
 use BuiltByBerry\LaravelSwarm\Contracts\ChecksNativeStepResultStorage;
 use BuiltByBerry\LaravelSwarm\Contracts\ClaimsQueuedRunExecution;
+use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\ReadableRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RecordsCitationSteps;
 use BuiltByBerry\LaravelSwarm\Contracts\RecordsContextualRunFailure;
@@ -20,6 +21,7 @@ use BuiltByBerry\LaravelSwarm\Exceptions\MissingQueueLeaseSchemaException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\Concerns\ConfirmsHeldLease;
 use BuiltByBerry\LaravelSwarm\Persistence\Concerns\InteractsWithJsonColumns;
+use BuiltByBerry\LaravelSwarm\Persistence\Concerns\WritesContextIfMetadataUnchanged;
 use BuiltByBerry\LaravelSwarm\Responses\CitationEvidence;
 use BuiltByBerry\LaravelSwarm\Responses\CitationEvidenceLimits;
 use BuiltByBerry\LaravelSwarm\Responses\NativeStepResult;
@@ -27,10 +29,12 @@ use BuiltByBerry\LaravelSwarm\Responses\SwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmStep;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmTerminalContext;
 use BuiltByBerry\LaravelSwarm\Support\DatabaseTtl;
+use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\PersistedRunContextMatcher;
 use BuiltByBerry\LaravelSwarm\Support\QueuedRunAcquisition;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
+use Illuminate\Container\Container;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
@@ -44,6 +48,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
 {
     use ConfirmsHeldLease;
     use InteractsWithJsonColumns;
+    use WritesContextIfMetadataUnchanged;
 
     /**
      * The $leaseSeconds of a syncDurableState() write that leaves the step's lease alone.
@@ -51,6 +56,11 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
      * @internal
      */
     public const KEEP_STEP_LEASE = -1;
+
+    private const NESTED_CLOSE_ROUNDS = 10;
+
+    /** Deeper than anything json_encode() stores at its default depth. */
+    private const STORED_JSON_DEPTH = 1024;
 
     protected CitationEvidenceCodec $citations;
 
@@ -638,6 +648,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             if (! $finished && in_array($status, ['failed', 'cancelled'], true)) {
                 unset($values['status']);
                 $this->updateOpenHistory($runId, $values);
+                $this->keepNestedCloses($runId);
 
                 return;
             }
@@ -651,6 +662,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
 
                     if ($updated === 1) {
                         $this->discardCallbacks($runId, $callbacksAvailable);
+                        $this->keepNestedCloses($runId, endedAs: 'cancelled');
                     }
                 });
 
@@ -658,6 +670,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             }
 
             $this->update($runId, $values);
+            $this->keepNestedCloses($runId, followRun: true);
 
             return;
         }
@@ -666,6 +679,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             $values['execution_token'] = $executionToken;
             $values['leased_until'] = Carbon::now('UTC')->addSeconds($leaseSeconds ?? 0);
             $this->update($runId, $values);
+            $this->keepNestedCloses($runId);
 
             return;
         }
@@ -678,6 +692,258 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
         if ($updated === 0) {
             throw new LostSwarmLeaseException("Durable swarm run [{$runId}] no longer owns the execution lease.");
         }
+
+        $this->keepNestedCloses($runId);
+    }
+
+    /**
+     * Whether the run's history is still open, with a locking read.
+     *
+     * @internal
+     */
+    public function isOpen(string $runId): bool
+    {
+        $status = $this->table()->where('run_id', $runId)->lockForUpdate()->value('status');
+
+        return $status !== null && ! $this->isTerminalStatus((string) $status);
+    }
+
+    /**
+     * Bring the stored history up to the closes that ran inside the caller's transaction
+     * since the caller read what it published (#735): a query listener or a hook can close
+     * a wait there, and the caller's own write then covers the one that close made. Call it
+     * after the write, inside that transaction, with the run and context rows held.
+     *
+     * The stored row is compared with the context row and the run row, not with what the
+     * caller published, and is written only where they differ: the closer keys in `metadata`
+     * and `context.metadata`, and with $followRun the status, where a close moved the run on
+     * (running, waiting, pending, in that order) or the run is paused. The write lands only on the row as it was
+     * read, so a change made by a hook on it is read again, not overwritten.
+     *
+     * An ended history is left alone unless the caller ended it: $endedAs is that status.
+     *
+     * @internal
+     */
+    public function keepNestedCloses(string $runId, bool $followRun = false, ?string $endedAs = null): void
+    {
+        $contexts = $this->boundContextStore();
+
+        for ($round = 0; $contexts !== null && $round < self::NESTED_CLOSE_ROUNDS; $round++) {
+            // The writer already holds the run and context locks before this history read, so
+            // reading the context last preserves the lock order (#655). It is last because a
+            // close that a listener fires on an earlier read is then in it, also when the
+            // history has ended and refused that close. A run being dispatched has no row yet,
+            // so no close to keep.
+            $run = $this->lockedRunStatus($runId);
+
+            if ($run === null) {
+                return;
+            }
+
+            $history = $this->table()->where('run_id', $runId)->lockForUpdate()->first(['status', 'metadata', 'context']);
+            $context = $contexts->findMetadataForWrite($runId);
+
+            if ($context === null || $history === null) {
+                return;
+            }
+
+            $status = (string) $history->status;
+
+            if ($this->isTerminalStatus($status) && $status !== $endedAs) {
+                return;
+            }
+
+            $values = $this->closerKeysMissingFrom($history, $context['metadata'], $context['metadata_text']);
+
+            if ($followRun && ($moved = $this->statusAfterNestedClose($run, $status)) !== null) {
+                $values['status'] = $moved;
+            }
+
+            if ($values === []) {
+                return;
+            }
+
+            $query = $this->table()->where('run_id', $runId)->where('status', $status);
+            $this->whereColumnTextIs($query, 'metadata', (string) $history->metadata);
+            $history->context === null
+                ? $query->whereNull('context')
+                : $this->whereColumnTextIs($query, 'context', (string) $history->context);
+            $query->update([...$values, 'updated_at' => Carbon::now('UTC')]);
+        }
+    }
+
+    /**
+     * The status a close nested in this transaction left the run in, when it is further on
+     * than the history's, and 'paused' for a paused run that a wait or child opened on it
+     * published as waiting. Null for every other pair: a running or ended run, and a history
+     * already past it, are the writers' own to publish.
+     */
+    protected function statusAfterNestedClose(string $run, string $status): ?string
+    {
+        return match (true) {
+            $run === 'pending' && in_array($status, ['running', 'waiting'], true),
+            $run === 'waiting' && $status === 'running',
+            $run === 'paused' && $status === 'waiting' => $run,
+            default => null,
+        };
+    }
+
+    protected function lockedRunStatus(string $runId): ?string
+    {
+        $run = $this->connection
+            ->table((string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs'))
+            ->where('run_id', $runId);
+
+        // Not a locking read of a missing row: a run is dispatched by the same transaction
+        // that then inserts it, and MySQL's gap locks would deadlock two such dispatches.
+        if (! $run->clone()->useWritePdo()->exists()) {
+            return null;
+        }
+
+        $status = $run->lockForUpdate()->value('status');
+
+        return $status === null ? null : (string) $status;
+    }
+
+    /**
+     * @param  array<string, mixed>  $current  the context row's metadata
+     * @return array<string, string> the history columns to write, encoded; empty when both hold every closer key
+     */
+    protected function closerKeysMissingFrom(object $history, array $current, string $currentText): array
+    {
+        $current = array_intersect_key($current, array_flip(DurableCloserOutcomes::KEYS));
+        $entries = $this->asObjects($currentText);
+
+        if (! is_object($entries) || self::sorted(array_intersect_key($this->asArray($currentText), $current)) !== self::sorted($current)) {
+            // A context store that decodes the column its own way: its values are the ones.
+            $entries = (object) $current;
+        }
+
+        $values = [];
+        $missing = $this->missingEntries($current, $this->asArray((string) $history->metadata));
+
+        if ($missing !== []) {
+            $target = $this->asObjects((string) $history->metadata);
+            $target = is_object($target) ? $target : new \stdClass;
+            $this->putEntries($target, $missing, $entries);
+            $values['metadata'] = $this->encodeStored($target);
+        }
+
+        $context = $history->context === null ? [] : $this->asArray((string) $history->context);
+
+        if (is_array($context['metadata'] ?? null) && ($missing = $this->missingEntries($current, $context['metadata'])) !== []) {
+            $target = $this->asObjects((string) $history->context);
+            $target->metadata = (object) $target->metadata;
+            $this->putEntries($target->metadata, $missing, $entries);
+            $values['context'] = $this->encodeStored($target);
+        }
+
+        return $values;
+    }
+
+    /**
+     * The entries of each closer key that $stored lacks or holds with another value, by name.
+     * Entries only $stored has are its own and stay, as in DurableCloserOutcomes::mergeInto().
+     *
+     * @param  array<string, mixed>  $current
+     * @param  array<array-key, mixed>  $stored
+     * @return array<string, list<array-key>>
+     */
+    private function missingEntries(array $current, array $stored): array
+    {
+        $missing = [];
+
+        foreach ($current as $key => $map) {
+            foreach (is_array($map) ? $map : [] as $name => $entry) {
+                $held = is_array($stored[$key] ?? null) ? $stored[$key] : [];
+
+                if (! array_key_exists($name, $held) || self::sorted($held[$name]) !== self::sorted($entry)) {
+                    $missing[$key][] = $name;
+                }
+            }
+        }
+
+        return $missing;
+    }
+
+    /**
+     * @param  array<string, list<array-key>>  $missing
+     */
+    private function putEntries(object $target, array $missing, object $source): void
+    {
+        foreach ($missing as $key => $names) {
+            $stored = $target->{$key} ?? null;
+            $shape = is_array($stored) || is_object($stored) ? $stored : $source->{$key};
+            $held = $shape === $stored ? (array) $stored : [];
+            $from = (array) $source->{$key};
+
+            foreach ($names as $name) {
+                $held[$name] = $from[$name];
+            }
+
+            $target->{$key} = is_array($shape) && array_is_list($held) ? $held : (object) $held;
+        }
+    }
+
+    /**
+     * @return array<array-key, mixed>
+     */
+    private function asArray(string $json): array
+    {
+        $decoded = json_decode($json, true, self::STORED_JSON_DEPTH, JSON_THROW_ON_ERROR);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * JSON decoded with objects as objects. PHP refuses a member name that begins with a
+     * NUL that way; such a document is read as arrays, as every other reader reads it.
+     */
+    private function asObjects(string $json): mixed
+    {
+        try {
+            return json_decode($json, false, self::STORED_JSON_DEPTH, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            $decoded = $this->asArray($json);
+
+            if (is_array($decoded['metadata'] ?? null)) {
+                $decoded['metadata'] = (object) $decoded['metadata'];
+            }
+
+            return (object) $decoded;
+        }
+    }
+
+    private function encodeStored(object $value): string
+    {
+        return json_encode($value, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION, self::STORED_JSON_DEPTH);
+    }
+
+    private static function sorted(mixed $value): mixed
+    {
+        if (! is_array($value)) {
+            return $value;
+        }
+
+        ksort($value);
+
+        return array_map(self::sorted(...), $value);
+    }
+
+    /**
+     * The bound context store, when it is a DatabaseContextStore on this connection.
+     * Durable dispatch requires one; resolved on each call, as the binding may change.
+     */
+    private function boundContextStore(): ?DatabaseContextStore
+    {
+        $container = Container::getInstance();
+
+        return $container->bound(ContextStore::class) ? $this->contextStoreOnThisConnection($container->make(ContextStore::class)) : null;
+    }
+
+    private function contextStoreOnThisConnection(ContextStore $store): ?DatabaseContextStore
+    {
+        return $store instanceof DatabaseContextStore && $store->connection() === $this->connection ? $store : null;
     }
 
     /**

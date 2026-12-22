@@ -146,7 +146,7 @@ class DurableLifecycleController
                     }
 
                     $updated = $this->runs->requireRun($runId);
-                    $context = $this->runs->loadContext($runId);
+                    $context = $this->runs->loadContextForUpdate($runId);
                     $this->historyStore->syncDurableState($runId, $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
 
                     if ($updated['status'] === 'waiting') {

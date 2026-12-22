@@ -15,10 +15,13 @@ use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableBranch;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\ResumeQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
+use BuiltByBerry\LaravelSwarm\Responses\SwarmResponse;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableChildSwarmCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableHierarchicalCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableLifecycleController;
+use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRecoveryCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableRunContext;
+use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableSignalHandler;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableStepExecutionBuilder;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableTopLevelParallelAdvancer;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\QueuedHierarchicalDurableCoordinator;
@@ -50,7 +53,7 @@ use stdClass;
 use Throwable;
 
 /**
- * #730: each durable writer of a run's context keeps a close of the same run nested inside
+ * #730, #735: each durable writer of a run's context and history keeps a close of the same run nested inside
  * its own read and save of the row, in the same transaction (#733 made the writes
  * conditional). Shared by the sqlite Feature suite (DurableNestedContextWriteTest) and the
  * real-DB ProcessConcurrency suite (DurableNestedContextWriteRealDbTest).
@@ -60,11 +63,13 @@ use Throwable;
  * - writer: one physical context write, named by the class::method frames on the stack
  *   (its gates);
  * - point: where in that write the nested action runs (probe()): just after the writer's
- *   locking read of the context row, or just before its UPDATE of the row;
+ *   locking read of the context row, just before or just after its UPDATE of the row, or
+ *   just before or just after its UPDATE of the history (#735);
  * - target: the writer's own run, or another run. The other run is a control: its close is
  *   kept on its own run, and nothing of it reaches the writer's.
- * A later part adds probe points (after the UPDATE, inside the history write) as new arms
- * of probe() and new cases, each with the gates for that point.
+ * A point is listed for a writer only where a nested close is lost there without #733 or
+ * #735. The writers that change no context themselves (a wait opener, pause, resume, a held
+ * checkpoint, a step's start) are listed at their history write alone.
  *
  * The nested action on the writer's own run is what can happen there: a signal of a wait
  * the step opened, a child's outcome once the run is failing or cancelled (a signal is
@@ -80,6 +85,12 @@ final class NestedStepWriterScenarios
 
     public const WRITE = 'write';
 
+    public const AFTER = 'after its write';
+
+    public const HISTORY = 'history write';
+
+    public const HISTORY_AFTER = 'after its history write';
+
     public const SAME_RUN = 'same run';
 
     public const OTHER_RUN = 'another run';
@@ -93,6 +104,8 @@ final class NestedStepWriterScenarios
     private const LOCKING_READ = '/^select (\*|[`"]?metadata[`"]?) from [`"]?swarm_contexts[`"]? /i';
 
     private const CONTEXT_UPDATE = '/^update [`"]?swarm_contexts[`"]? /i';
+
+    private const HISTORY_UPDATE = '/^update [`"]?swarm_run_histories[`"]? /i';
 
     /**
      * Hierarchical worker nodes: [the node the step runs, the next node, its output]. Keyed
@@ -126,7 +139,9 @@ final class NestedStepWriterScenarios
                 $cases["{$writer}, at its {$point}"] = [$writer, $point, self::SAME_RUN];
             }
 
-            $cases["{$writer}, another run's close at its read"] = [$writer, self::READ, self::OTHER_RUN];
+            if (in_array(self::READ, $points, true)) {
+                $cases["{$writer}, another run's close at its read"] = [$writer, self::READ, self::OTHER_RUN];
+            }
         }
 
         return $cases;
@@ -140,21 +155,35 @@ final class NestedStepWriterScenarios
     public static function writers(): array
     {
         return [
+            // Its history is written by the step's checkpoint, which reads the context again.
             'step usage' => [self::READ, self::WRITE],
-            'sequential checkpoint' => [self::READ, self::WRITE],
+            'sequential checkpoint' => [self::READ, self::WRITE, self::AFTER, self::HISTORY],
             // By the context's UPDATE the run is marked completed in this transaction, and a
-            // signal then closes no wait.
+            // signal then closes no wait; a child's outcome is still delivered.
             'completion' => [self::READ],
-            'child dispatch record' => [self::READ, self::WRITE],
-            'dynamic hierarchical worker node (G3)' => [self::READ, self::WRITE],
-            'static hierarchical worker node (G4)' => [self::READ, self::WRITE],
-            'hierarchical fan-out' => [self::READ, self::WRITE],
-            'top-level parallel fan-out' => [self::READ, self::WRITE],
+            'completion, child outcome' => [self::AFTER, self::HISTORY, self::HISTORY_AFTER],
+            'child dispatch record' => [self::READ, self::WRITE, self::AFTER, self::HISTORY],
+            // The run is moved on before the history write, and a signal then closes no wait.
+            'dynamic hierarchical worker node (G3)' => [self::READ, self::WRITE, self::AFTER],
+            'static hierarchical worker node (G4)' => [self::READ, self::WRITE, self::AFTER],
+            'dynamic hierarchical worker node (G3), child outcome' => [self::HISTORY],
+            'static hierarchical worker node (G4), child outcome' => [self::HISTORY],
+            'hierarchical fan-out' => [self::READ, self::WRITE, self::AFTER, self::HISTORY],
+            'top-level parallel fan-out' => [self::READ, self::WRITE, self::AFTER, self::HISTORY],
             'queued fan-out, branch write' => [self::READ, self::WRITE],
-            'queued fan-out, coordinator write' => [self::READ, self::WRITE],
-            'failure' => [self::READ, self::WRITE],
-            'cancellation' => [self::READ, self::WRITE],
-            'immediate cancellation' => [self::READ, self::WRITE],
+            'queued fan-out, coordinator write' => [self::READ, self::WRITE, self::AFTER, self::HISTORY, self::HISTORY_AFTER],
+            'failure' => [self::READ, self::WRITE, self::HISTORY_AFTER],
+            'cancellation' => [self::READ, self::WRITE, self::AFTER, self::HISTORY, self::HISTORY_AFTER],
+            'immediate cancellation' => [self::READ, self::WRITE, self::AFTER, self::HISTORY, self::HISTORY_AFTER],
+            'signal' => [self::AFTER, self::HISTORY],
+            'wait timeout' => [self::AFTER, self::HISTORY],
+            'child outcome' => [self::AFTER, self::HISTORY],
+            'wait opener' => [self::HISTORY],
+            'pause' => [self::HISTORY],
+            'pause at a step boundary' => [self::HISTORY],
+            'resume' => [self::HISTORY],
+            'held checkpoint' => [self::HISTORY],
+            'step start' => [self::HISTORY],
         ];
     }
 
@@ -172,6 +201,12 @@ final class NestedStepWriterScenarios
             'queued fan-out, branch write',
             'queued fan-out, coordinator write' => self::queuedFanOut($writer, $point, $target),
             'failure', 'cancellation', 'immediate cancellation' => self::terminal($writer, $point, $target),
+            'completion, child outcome' => self::completionWithChild($point),
+            'dynamic hierarchical worker node (G3), child outcome',
+            'static hierarchical worker node (G4), child outcome' => self::hierarchicalCheckpointWithChild(substr($writer, 0, -strlen(', child outcome')), $point),
+            'signal', 'wait timeout', 'child outcome' => self::closer($writer, $point),
+            'wait opener', 'resume', 'held checkpoint' => self::publisherWithSignal($writer, $point),
+            'pause', 'pause at a step boundary', 'step start' => self::publisherWithChild($writer, $point),
             default => throw new RuntimeException("No #730 writer [{$writer}]."),
         };
     }
@@ -332,6 +367,7 @@ final class NestedStepWriterScenarios
 
         expect((int) $run['next_step_index'])->toBe($step + 1, 'next step')
             ->and($run['status'])->toBe('pending', 'run status')
+            ->and(self::history($runId)['status'])->toBe('pending', 'history status')
             ->and($run['route_cursor']['completed_node_ids'] ?? null)->toBe([$node], 'cursor: completed nodes')
             ->and($run['route_cursor']['current_node_id'] ?? null)->toBe($nextNode, 'cursor: current node')
             ->and(app(DurableRunStore::class)->hierarchicalNodeOutputsFor($runId, [$node]))->toBe([$node => $output], 'node output')
@@ -474,7 +510,7 @@ final class NestedStepWriterScenarios
      * once the run is terminal, but a child's outcome is delivered whatever the parent's
      * status, so the nested close is a child's outcome. The probe is in the conditional
      * write: at its read in mergeCloserOutcomes() (for the immediate cancel, not the
-     * full-context load before it), or before its UPDATE in putMergedContext().
+     * full-context load before it), or at its UPDATE in putMergedContext().
      */
     private static function terminal(string $writer, string $point, string $target): void
     {
@@ -492,10 +528,7 @@ final class NestedStepWriterScenarios
             'cancellation' => [DurableRunRecorder::class, 'cancel'],
             'immediate cancellation' => [DurableLifecycleController::class, 'cancel'],
             default => throw new RuntimeException("No #730 terminal writer [{$writer}]."),
-        }, [DurableRunContext::class, $point === self::READ ? 'mergeCloserOutcomes' : 'putMergedContext']], static function (stdClass $probe) use ($parent, $childRunId): void {
-            $probe->waitId = DB::table('swarm_durable_waits')->where('run_id', $parent)->where('name', 'child:'.$childRunId)->where('status', 'waiting')->value('id');
-            app(DurableChildSwarmCoordinator::class)->markChildTerminalIfNeeded($childRunId, 'completed', 'child-out', null);
-        });
+        }, [DurableRunContext::class, $point === self::READ ? 'mergeCloserOutcomes' : 'putMergedContext']], self::childOutcome($parent, $childRunId));
 
         try {
             if ($writer === 'immediate cancellation') {
@@ -535,6 +568,161 @@ final class NestedStepWriterScenarios
         if ($writer === 'failure') {
             expect($history['error']['message'] ?? null)->toBe('step failed (#730)', 'history error');
         }
+    }
+
+    /**
+     * DurableRunRecorder::complete() with an optional child still open: its outcome is
+     * delivered whatever the parent's status.
+     */
+    private static function completionWithChild(string $point): void
+    {
+        self::fakeAgents();
+        [$runId, $token, $childRunId] = self::leasedRunWithChild();
+        $context = RunContext::fromPayload(self::contextRow($runId), $runId);
+        $probe = self::probe($runId, $point, [[DurableRunRecorder::class, 'complete']], self::childOutcome($runId, $childRunId));
+
+        // The step's start publishes its lease to the history; complete() checks it.
+        DB::table('swarm_run_histories')->where('run_id', $runId)->update(['execution_token' => $token, 'leased_until' => now('UTC')->addMinutes(5)]);
+
+        try {
+            app(DurableRunRecorder::class)->complete($runId, $token, $context, new SwarmResponse(output: 'out', context: $context, metadata: $context->metadata), 300);
+        } finally {
+            $probe->armed = false;
+        }
+
+        self::expectNestedChild($probe, $runId, $childRunId, 'completed');
+        expect(self::history($runId)['output'])->toBe('out', 'history output')
+            ->and(self::history($runId)['finished_at'] ?? null)->not->toBeNull('history finished_at');
+    }
+
+    /**
+     * DurableRunRecorder::checkpointHierarchical() with a child the step dispatched, whose
+     * outcome closes the run's only wait once the checkpoint has written the context.
+     */
+    private static function hierarchicalCheckpointWithChild(string $topology, string $point): void
+    {
+        [$dispatch, $step, $stepAgent] = StepCloserOutcomes::topologies()[$topology];
+        $child = new stdClass;
+        self::fakeAgents($stepAgent, static function (string $runId) use ($child): void {
+            $child->runId = app(DurableSwarmManager::class)->dispatchChildSwarm($runId, FakeSequentialSwarm::class, 'nested-step-writer-child-735')->childRunId;
+        });
+        $runId = $dispatch();
+
+        for ($before = 0; $before < $step; $before++) {
+            self::advance($runId, $before);
+        }
+
+        $probe = self::probe($runId, $point, [[DurableRunRecorder::class, 'checkpointHierarchical']], static function (stdClass $probe) use ($runId, $child): void {
+            self::childOutcome($runId, $child->runId)($probe);
+        });
+
+        try {
+            self::advance($runId, $step);
+        } finally {
+            $probe->armed = false;
+        }
+
+        self::expectNestedChild($probe, $runId, $child->runId, 'pending');
+        expect((int) self::runRow($runId)['next_step_index'])->toBe($step + 1, 'next step');
+    }
+
+    /**
+     * A closer of wait `a` (NestedCloseScenarios), with the run's last open wait `b`
+     * signalled inside its publish: the run is released, and the history says so.
+     */
+    private static function closer(string $closer, string $point): void
+    {
+        NestedCloseScenarios::setUp();
+        $outer = NestedCloseScenarios::closers()[$closer];
+        ['runId' => $runId, 'childRunId' => $childRunId] = NestedCloseScenarios::run($outer);
+
+        $probe = self::probe($runId, $point, [match ($outer) {
+            'signal' => [DurableSignalHandler::class, 'publishAcceptance'],
+            'timeout' => [DurableRecoveryCoordinator::class, 'closeTimedOutWait'],
+            default => [DurableChildSwarmCoordinator::class, 'reconcileTerminalChild'],
+        }], self::signal($runId));
+
+        try {
+            NestedCloseScenarios::closeA($outer, $runId);
+        } finally {
+            $probe->armed = false;
+        }
+
+        self::expectNestedSignal($probe, $runId, null);
+        NestedCloseScenarios::expectBothOutcomes($runId, $outer, $childRunId);
+        self::expectStatus($runId, 'pending');
+    }
+
+    /**
+     * A writer that publishes the run's status and changes no context itself, with `b`
+     * signalled inside its history write: DurableSignalHandler::wait() opening `a`,
+     * DurableLifecycleController::resume(), and DurableRunRecorder::publishHeld() for a step
+     * checkpointed while `b` holds the run.
+     */
+    private static function publisherWithSignal(string $writer, string $point): void
+    {
+        self::fakeAgents($writer === 'held checkpoint' ? FakeWriter::class : null, self::openB(...));
+        $manager = app(DurableSwarmManager::class);
+        $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-step-writer-735')->runId;
+
+        if ($writer === 'held checkpoint') {
+            self::advance($runId, 0);
+        } else {
+            self::openB($runId);
+        }
+
+        if ($writer === 'resume') {
+            $manager->pause($runId);
+        }
+
+        $probe = self::probe($runId, $point, [match ($writer) {
+            'wait opener' => [DurableSignalHandler::class, 'wait'],
+            'resume' => [DurableLifecycleController::class, 'resume'],
+            default => [DurableRunRecorder::class, 'publishHeld'],
+        }], self::signal($runId));
+
+        try {
+            match ($writer) {
+                'wait opener' => $manager->wait($runId, 'a'),
+                'resume' => $manager->resume($runId),
+                default => self::advance($runId, 1),
+            };
+        } finally {
+            $probe->armed = false;
+        }
+
+        self::expectNestedSignal($probe, $runId, null);
+        // The opener's own wait `a` still holds the run.
+        self::expectStatus($runId, $writer === 'wait opener' ? 'waiting' : 'pending');
+    }
+
+    /**
+     * The same with a child's outcome, which is delivered to a run in any status:
+     * DurableLifecycleController::pause(), DurableRunRecorder::pauseAtBoundary(), and
+     * DurableStepExecutionBuilder::build() as a step starts.
+     */
+    private static function publisherWithChild(string $writer, string $point): void
+    {
+        self::fakeAgents();
+        [$runId, $token, $childRunId, $run] = self::leasedRunWithChild();
+        $context = RunContext::fromPayload(self::contextRow($runId), $runId);
+        $probe = self::probe($runId, $point, [match ($writer) {
+            'pause' => [DurableLifecycleController::class, 'pause'],
+            'pause at a step boundary' => [DurableRunRecorder::class, 'pauseAtBoundary'],
+            default => [DurableStepExecutionBuilder::class, 'build'],
+        }], self::childOutcome($runId, $childRunId));
+
+        try {
+            match ($writer) {
+                'pause' => app(DurableSwarmManager::class)->pause($runId),
+                'pause at a step boundary' => app(DurableRunRecorder::class)->pauseAtBoundary($runId, $token, $context),
+                default => app(DurableStepExecutionBuilder::class)->build($run, $token, $context, 0, 300),
+            };
+        } finally {
+            $probe->armed = false;
+        }
+
+        self::expectNestedChild($probe, $runId, $childRunId, $writer === 'step start' ? 'running' : 'paused');
     }
 
     /**
@@ -635,6 +823,23 @@ final class NestedStepWriterScenarios
     }
 
     /**
+     * A run whose first step holds the lease and that has one open child, dispatched after
+     * the lease was taken: [run, lease token, child, the run's row as dispatched].
+     *
+     * @return array{0: string, 1: string, 2: string, 3: array<string, mixed>}
+     */
+    public static function leasedRunWithChild(): array
+    {
+        $runId = FakeSequentialSwarm::make()->dispatchDurable('nested-step-writer-735')->runId;
+        $run = self::runRow($runId);
+        $token = app(DurableRunStore::class)->acquireLease($runId, 0, 300);
+
+        expect($token)->toBeString();
+
+        return [$runId, (string) $token, app(DurableSwarmManager::class)->dispatchChildSwarm($runId, FakeSequentialSwarm::class, 'nested-step-writer-child-735')->childRunId, $run];
+    }
+
+    /**
      * A second run, waiting on `b`, ready before the writer's transaction begins.
      */
     public static function otherRun(): string
@@ -721,7 +926,10 @@ final class NestedStepWriterScenarios
      * - READ: just after the writer's locking read of the context row (a query listener;
      *   on sqlite, whose grammar has no lock clause, the same read without one);
      * - WRITE: just before the writer's UPDATE of the context row runs (a beforeExecuting
-     *   callback).
+     *   callback);
+     * - AFTER: just after that UPDATE ran (a query listener);
+     * - HISTORY, HISTORY_AFTER: just before and just after the writer's UPDATE of the history.
+     *   Only the writer's own gates count there: the frames of the context write are gone.
      * The returned probe counts the runs in `fired`; set `armed` false to disarm it.
      *
      * @param  list<array{0: class-string, 1: string}>  $gates
@@ -735,6 +943,10 @@ final class NestedStepWriterScenarios
         $probe->armed = true;
         $probe->running = false;
         $connection = DB::connection();
+
+        if (in_array($point, [self::HISTORY, self::HISTORY_AFTER], true)) {
+            $gates = array_values(array_filter($gates, static fn (array $gate): bool => ! in_array($gate[0], [DatabaseDurableRunStore::class, DurableRunContext::class], true)));
+        }
 
         $fire = static function (Connection $on, string $sql, array $bindings) use ($runId, $point, $gates, $notIn, $nested, $probe, $connection): void {
             if (! $probe->armed
@@ -759,8 +971,8 @@ final class NestedStepWriterScenarios
         };
 
         match ($point) {
-            self::READ => DB::listen(static fn (QueryExecuted $query) => $fire($query->connection, $query->sql, $query->bindings)),
-            self::WRITE => $connection->beforeExecuting(static fn (string $sql, array $bindings, Connection $on) => $fire($on, $sql, $bindings)),
+            self::READ, self::AFTER, self::HISTORY_AFTER => DB::listen(static fn (QueryExecuted $query) => $fire($query->connection, $query->sql, $query->bindings)),
+            self::WRITE, self::HISTORY => $connection->beforeExecuting(static fn (string $sql, array $bindings, Connection $on) => $fire($on, $sql, $bindings)),
             default => throw new RuntimeException("No #730 probe point [{$point}]."),
         };
 
@@ -769,8 +981,12 @@ final class NestedStepWriterScenarios
 
     private static function matches(Connection $on, string $point, string $sql): bool
     {
-        if ($point === self::WRITE) {
+        if ($point === self::WRITE || $point === self::AFTER) {
             return preg_match(self::CONTEXT_UPDATE, $sql) === 1;
+        }
+
+        if ($point === self::HISTORY || $point === self::HISTORY_AFTER) {
+            return preg_match(self::HISTORY_UPDATE, $sql) === 1;
         }
 
         return preg_match(self::LOCKING_READ, $sql) === 1
@@ -801,6 +1017,20 @@ final class NestedStepWriterScenarios
         }
 
         return true;
+    }
+
+    /**
+     * A nested outcome of the child $childRunId of $parent. Records on the probe the id of
+     * the child's open wait (read just before, in the same transaction).
+     *
+     * @return Closure(stdClass): void
+     */
+    public static function childOutcome(string $parent, string $childRunId): Closure
+    {
+        return static function (stdClass $probe) use ($parent, $childRunId): void {
+            $probe->waitId = DB::table('swarm_durable_waits')->where('run_id', $parent)->where('name', 'child:'.$childRunId)->where('status', 'waiting')->value('id');
+            app(DurableChildSwarmCoordinator::class)->markChildTerminalIfNeeded($childRunId, 'completed', 'child-out', null);
+        };
     }
 
     /**
@@ -899,6 +1129,27 @@ final class NestedStepWriterScenarios
     }
 
     /**
+     * The nested child's outcome ran once and is kept, and the run and its history are $status.
+     */
+    private static function expectNestedChild(stdClass $probe, string $runId, string $childRunId, string $status): void
+    {
+        expect($probe->fired)->toBe(1, 'nested child outcome ran')
+            ->and($probe->waitId ?? null)->not->toBeNull('the child\'s wait was open at the nested outcome');
+
+        self::expectChildClosedOnce($runId, $childRunId, $probe->waitId);
+        self::expectStatus($runId, $status);
+    }
+
+    /**
+     * The run row and the history have the same status.
+     */
+    public static function expectStatus(string $runId, string $status): void
+    {
+        expect(self::runRow($runId)['status'])->toBe($status, 'run status')
+            ->and(self::history($runId)['status'])->toBe($status, 'history status');
+    }
+
+    /**
      * A sequential step checkpointed: its output is the context's last output (the next
      * step's input) in the stored context and the history's, and the run is past it.
      */
@@ -908,8 +1159,8 @@ final class NestedStepWriterScenarios
 
         expect(self::contextRow($runId)['data']['last_output'] ?? null)->toBe($output, 'context output')
             ->and(self::history($runId)['context']['data']['last_output'] ?? null)->toBe($output, 'history context output')
-            ->and((int) $run['next_step_index'])->toBe($step + 1, 'next step')
-            ->and($run['status'])->toBe('pending', 'run status');
+            ->and((int) $run['next_step_index'])->toBe($step + 1, 'next step');
+        self::expectStatus($runId, 'pending');
     }
 
     /**

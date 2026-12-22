@@ -27,20 +27,30 @@ trait WritesContextIfMetadataUnchanged
 {
     protected function whereContextMetadataIs(Builder $query, string $metadataText): Builder
     {
+        return $this->whereColumnTextIs($query, 'metadata', $metadataText);
+    }
+
+    /**
+     * The same condition on any JSON column. $column is a fixed name, never input.
+     *
+     * @param  literal-string  $column
+     */
+    protected function whereColumnTextIs(Builder $query, string $column, string $text): Builder
+    {
         if ($this->connection instanceof MySqlConnection && ! $this->connection->isMaria()) {
-            return $query->whereRaw('`metadata` = cast(? as json)', [$metadataText]);
+            return $query->whereRaw("`{$column}` = cast(? as json)", [$text]);
         }
 
         if ($this->connection->getDriverName() === 'pgsql') {
-            return $query->whereRaw('"metadata"::text = ?', [$metadataText]);
+            return $query->whereRaw("\"{$column}\"::text = ?", [$text]);
         }
 
         if ($this->connection->getDriverName() === 'sqlsrv') {
             // nvarchar takes the database's collation, case-insensitive by default: compare
             // the text exactly, so a nested write that differs only in case is not matched.
-            return $query->whereRaw('[metadata] COLLATE Latin1_General_100_BIN2 = ?', [$metadataText]);
+            return $query->whereRaw("[{$column}] COLLATE Latin1_General_100_BIN2 = ?", [$text]);
         }
 
-        return $query->where('metadata', $metadataText);
+        return $query->where($column, $text);
     }
 }
