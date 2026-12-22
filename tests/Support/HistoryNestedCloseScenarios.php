@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace BuiltByBerry\LaravelSwarm\Tests\Support;
 
+use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableChildSwarmCoordinator;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableStepExecutionBuilder;
 use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
@@ -337,7 +338,7 @@ final class HistoryNestedCloseScenarios
             $sql = strtolower(str_replace(['`', '"'], '', $query->sql));
             $inserted = $inserted || str_starts_with($sql, 'insert into swarm_durable_runs ');
 
-            if (! $inserted && str_contains($sql, ' from swarm_durable_runs ') && str_contains($sql, 'for update')) {
+            if (! $inserted && str_contains($sql, ' from swarm_durable_runs ') && preg_match('/ for (no key )?update$/', $sql) === 1) {
                 $locked[] = $sql;
             }
         });
@@ -359,7 +360,7 @@ final class HistoryNestedCloseScenarios
             $sql = str_replace(['`', '"'], '', $query->sql);
 
             // Either statement locks the row it names.
-            if (preg_match('/^(?:update |select .* from (?=.* for update$))(swarm_durable_runs|swarm_contexts|swarm_run_histories) /i', $sql, $match) === 1) {
+            if (preg_match('/^(?:update |select .* from (?=.* for (?:no key )?update$))(swarm_durable_runs|swarm_contexts|swarm_run_histories) /i', $sql, $match) === 1) {
                 $locked[] = $match[1];
             }
         });
@@ -367,6 +368,40 @@ final class HistoryNestedCloseScenarios
         app(DurableSwarmManager::class)->resume($runId);
 
         expect(array_values(array_unique($locked)))->toBe(['swarm_durable_runs', 'swarm_contexts', 'swarm_run_histories']);
+    }
+
+    /**
+     * Postgres: an open transaction that inserted a row referring to the run or to its
+     * history holds KEY SHARE on that row. A writer's own UPDATE does not wait for it, so
+     * its locking reads must not either.
+     */
+    public static function openForeignKeyInsertBlocksNoWriter(): void
+    {
+        $runId = self::dispatch();
+        $failed = self::dispatch();
+        $token = app(DurableRunStore::class)->acquireLease($failed, 0, 300);
+        expect($token)->toBeString();
+
+        config()->set('database.connections.other-735', config('database.connections.'.DB::getDefaultConnection()));
+        $other = DB::connection('other-735');
+        $other->beginTransaction();
+        DB::statement("set lock_timeout = '2s'");
+
+        try {
+            foreach (['swarm_durable_runs', 'swarm_run_histories'] as $table) {
+                expect($other->table($table)->whereIn('run_id', [$runId, $failed])->lock('for key share')->pluck('run_id'))->toHaveCount(2);
+            }
+
+            app(DurableSwarmManager::class)->pause($runId);
+            self::fail($failed, (string) $token);
+        } finally {
+            $other->rollBack();
+            DB::purge('other-735');
+            DB::statement('set lock_timeout = 0');
+        }
+
+        expect(Scenarios::history($runId)['status'])->toBe('paused')
+            ->and(Scenarios::history($failed)['status'])->toBe('failed');
     }
 
     // ---------------------------------------------------------------- helpers

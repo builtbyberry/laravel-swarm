@@ -703,7 +703,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
      */
     public function isOpen(string $runId): bool
     {
-        $status = $this->table()->where('run_id', $runId)->lockForUpdate()->value('status');
+        $status = $this->lockRow($this->table()->where('run_id', $runId))->value('status');
 
         return $status !== null && ! $this->isTerminalStatus((string) $status);
     }
@@ -740,7 +740,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
                 return;
             }
 
-            $history = $this->table()->where('run_id', $runId)->lockForUpdate()->first(['status', 'metadata', 'context']);
+            $history = $this->lockRow($this->table()->where('run_id', $runId))->first(['status', 'metadata', 'context']);
             $context = $contexts->findMetadataForWrite($runId);
 
             if ($context === null || $history === null) {
@@ -800,9 +800,22 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
             return null;
         }
 
-        $status = $run->lockForUpdate()->value('status');
+        $status = $this->lockRow($run)->value('status');
 
         return $status === null ? null : (string) $status;
+    }
+
+    /**
+     * The lock an UPDATE of the row takes, as DatabaseDurableRunStore::lockRunRow() does.
+     * On Postgres FOR UPDATE is stronger: it would wait for every open transaction that
+     * inserted a row referring to this one (a signal, a label, a run step), and deadlock
+     * with one that then updates the run.
+     */
+    protected function lockRow(Builder $query): Builder
+    {
+        return $this->connection->getDriverName() === 'pgsql'
+            ? $query->lock('for no key update')
+            : $query->lockForUpdate();
     }
 
     /**

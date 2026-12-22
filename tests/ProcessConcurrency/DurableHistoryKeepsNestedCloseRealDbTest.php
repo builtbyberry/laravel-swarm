@@ -36,3 +36,11 @@ test('real engine: a dispatch takes no lock on its run row before the row exists
 test('real engine: resume locks the run, the context and then the history (#735)', function (): void {
     HistoryNestedCloseScenarios::resumeLocksInOrder();
 });
+
+test('Postgres: an open foreign-key insert blocks no history check (#735)', function (): void {
+    if (DB::connection()->getDriverName() !== 'pgsql') {
+        $this->markTestSkipped('Only Postgres has a lock an UPDATE takes that lets foreign-key checks pass.');
+    }
+
+    HistoryNestedCloseScenarios::openForeignKeyInsertBlocksNoWriter();
+});
