@@ -66,6 +66,10 @@ $child->childSwarmClass;
 `dedupeKey` is optional. Use it when retried parent work might request the same
 child intent again.
 
+A queued `multi_worker` hierarchical parent refuses a child with a `SwarmException` until its
+first parallel group is being saved (#740). See
+[Creating a wait from application code](durable-waits-and-signals.md#creating-a-wait-from-application-code).
+
 Dispatching again with a child run ID that already exists does not start a second
 run. A child that is already claimed, running or completed is left as it is, and
 the parent waits for that child's outcome; if the child has already completed,

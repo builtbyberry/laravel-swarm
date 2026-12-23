@@ -641,6 +641,48 @@ the closer's savepoint, for example by rolling back to an older one. Outside a
 transaction nothing changes. The join phases of the sweep, which run before the wait
 timeouts, do not stop this way yet (#739). There is no migration and no setting.
 
+### A wait opened too early on a queued hierarchical run is refused (#740)
+
+This concerns a hierarchical swarm run with `queue()` while
+`swarm.queue.hierarchical_parallel.coordination` is `multi_worker`, on the bundled
+database store.
+
+**A new exception.** `DurableSwarmManager::wait()` and `dispatchChildSwarm()` now throw a
+`SwarmException` when they are called on such a run after its durable record is created and
+before its first parallel group is saved. The message says that the run's `first parallel
+group has not been saved yet, so nothing was written`. Before, the wait was created and the
+run then never moved again. Open the wait once the run is waiting on its branches. If your
+code makes the call from inside the run's own worker, such as in a query listener or a
+database hook, and does not catch the exception, the run fails.
+
+**A write inside the fan-out is kept.** A wait, signal, wait timeout or child swarm that your
+code makes in the same database transaction as the fan-out, once that transaction has put the
+run in `waiting`, is now saved with it. Before, the fan-out was rolled back and the accepted
+signal was lost. A wait opened earlier in that transaction is refused.
+
+**An accepted signal can still be lost in one case.** A signal accepted inside the fan-out's
+transaction goes with it if that transaction rolls back or its worker is killed before it
+commits, and so does the wait it closed. Sending the signal again is not enough: it is not
+accepted until the wait is open again. If the run failed, dispatch it again. If it is still
+active, open the wait again once the run is waiting on its branches, then send the signal. The
+worker warns when the fan-out's own transaction fails. It cannot warn when it is killed, or
+when a transaction of yours around the whole job rolls back later. A signal sent from anywhere else is not
+affected.
+
+**New warnings.** These were silent. If you alert on warnings, expect:
+
+- `a queued swarm worker lost the execution lease of its run and stopped`, from a run
+  started with `queue()`. `failure`, when present, names the error the worker could not record.
+  Expect it too when you cancel a run while its worker is running.
+- `a queued hierarchical fan-out failed and was rolled back`. The exception is still thrown.
+- `a queued hierarchical fan-out reported an error after its writes were made`. Check the run
+  before you repeat a wait or a signal.
+
+Each carries `run_id`, `swarm_class` and the exception's class. There is no migration and no
+setting. A custom `DurableRunStore` should refuse the early wait in `createWait()` as well. A
+subclass of the bundled store that overrides `lockRunRow()` must also return
+`coordination_profile` from it.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0

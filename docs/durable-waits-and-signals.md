@@ -129,6 +129,19 @@ to a queued hierarchical continuation while its durable coordination row remains
 in the released `pending` state. A running step-durable step can create its own
 wait, and ordinary pending step boundaries remain supported.
 
+A queued `multi_worker` hierarchical run can take a wait or a child swarm only once its
+first parallel group is being saved. Between the creation of its durable record and the moment
+the run becomes `waiting`, `wait()` and `dispatchChildSwarm()` throw `SwarmException` and
+write nothing (#740). Open the wait once the run is waiting on its branches.
+
+A signal accepted inside the database transaction that saves a parallel group, for example
+from a query listener, is saved with the group. If that transaction rolls back, or its worker
+dies before it commits, the signal is lost although `signal()` answered that it was accepted,
+and so is the wait it closed. Open the wait again before you send the signal again; if the
+run failed, dispatch it again. The worker warns when the fan-out's own transaction fails.
+It cannot warn when it is killed, or when a transaction of yours around the whole job rolls
+back later.
+
 The database coordination uses committed reads. Internally, a creation epoch on
 the run detects a wait committed across the join's wait scan; no wait-row lock
 is taken after the run lock. An older application snapshot can conservatively
@@ -172,7 +185,8 @@ deadline (`swarm.timeout`, 300 seconds by default, or `#[Timeout]`).
 
 Holding a run needs the bundled database store. With another store, or for a queued
 `multi_worker` hierarchical run, a step that opens a wait while it runs can lose its
-result and be repeated after the wait.
+result and be repeated after the wait. A wait opened inside the queued run's own fan-out is
+saved with it (#740).
 
 A wait opened by the run's **last** step has no next step to hold. The run completes at
 once, and closing the wait later changes nothing. The exception is a

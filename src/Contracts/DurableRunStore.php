@@ -278,7 +278,9 @@ interface DurableRunStore
      * Open a named wait on the run. A store that refuses a wait close it cannot prove
      * complete (see releaseWaitWithSignal()) must record, with each wait it creates,
      * what it needs to tell later whether a transaction sees every wait created on the
-     * run.
+     * run. A store should refuse, before it writes anything, a wait on a queued
+     * hierarchical run whose first parallel group has not been saved (#740): such a run
+     * has no boundary to wait at.
      *
      * @see DatabaseDurableRunStore::createWait()
      *
