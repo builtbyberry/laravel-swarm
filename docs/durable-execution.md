@@ -1131,7 +1131,10 @@ else, whatever its type, keeps the row:
   hierarchical resume always throws before it takes its lease, the row is delivered
   again after each reservation timeout for as long as it keeps throwing. Fix the
   reported error to clear it.
-- If an inline step's checkpoint rolls back, a delivery after the step's lease
+- If an inline step's checkpoint rolls back, the step keeps its lease
+  (`swarm.durable.step_timeout`, default `300`). A delivery while the lease is held
+  finds nothing to do and the row is deleted, so the run then needs `swarm:recover`;
+  with the default timeouts this is the usual case. A delivery after the lease
   expires can repeat the agent call, even when `swarm:recover` is off, until the run
   reaches its deadline.
 
