@@ -43,11 +43,11 @@ class LeaseManager
      * No-op when:
      *   - no durable row exists for this runId
      *   - the row is not a QueueHierarchicalParallel coordination run
-     *   - another worker holds the lease
+     *   - the lease is held, except at step index 0, where the caller settles the run
+     *     under the token already on the row
      *
-     * Used exclusively by the queued-hierarchical post-join resume path where
-     * the orchestrator detected an exception and needs to surface failure
-     * through the coordination row in addition to the history row.
+     * Call it only after the run's history was failed under the queue lease: that is the
+     * proof that the run is the caller's.
      */
     public function failCoordinationRunIfQueueHierarchicalParallel(string $runId, Throwable $exception): void
     {
@@ -57,13 +57,20 @@ class LeaseManager
             return;
         }
 
-        $lease = self::acquireCoordinationLease($this->durableRuns, $fresh);
+        $token = self::acquireCoordinationLease($this->durableRuns, $fresh)['token'] ?? null;
 
-        if ($lease === null) {
+        // A replayed first fan-out that failed still has the durable lease taken to save it
+        // (#756): it is taken before the transaction that rolled back. The caller has failed
+        // the history under its queue lease, so the run is its own to settle.
+        if ($token === null && (int) $fresh['next_step_index'] === 0) {
+            $token = $fresh['execution_token'] ?? null;
+        }
+
+        if (! is_string($token)) {
             return;
         }
 
-        $this->durableRuns->markFailed($runId, $lease['token'], $this->capture->failureArray($exception));
+        $this->durableRuns->markFailed($runId, $token, $this->capture->failureArray($exception));
     }
 
     /**

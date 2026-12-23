@@ -784,7 +784,7 @@ Note: for `queue()` and `broadcastOnQueue()`, input guardrails run twice — onc
 - Releases timed-out durable waits
 - Delivers the outcome of a child swarm whose parent was never told, and continues the parent (with a custom store, only an outcome already recorded on the child)
 
-Recovery is safe to run repeatedly — it is idempotent. It does not replay completed steps. Schedule it frequently:
+Recovery is safe to run repeatedly — it is idempotent. It does not replay completed steps, except the workers before the first parallel group of a coordinated `queue()` run whose group was never saved; see [Hierarchical Routing](hierarchical-routing.md#queue). Schedule it frequently:
 
 ```php
 use Illuminate\Support\Facades\Schedule;

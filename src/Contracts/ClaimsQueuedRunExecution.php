@@ -26,8 +26,8 @@ interface ClaimsQueuedRunExecution
      * A `pending` durable row still at step index 0 has no saved parallel group: its first fan-out rolled back
      * or its worker died in it. Refuse it, writing nothing, while its durable lease is live. When an expired
      * `running` history is reclaimed there, return `reclaimed($token, replaysFirstFanOut: true)`: the workers
-     * before the first group then run again from the stored route plan. Without that flag such a run is not
-     * replayed, and is selected for recovery again once the lease taken here has expired.
+     * before the first group then run again from the stored route plan. Without that flag the
+     * continuation is refused after the lease is taken, no worker is called, and the run stays `running`.
      */
     public function acquireQueuedRunContinuationLease(string $runId, int $ttlSeconds, int $leaseSeconds): QueuedRunAcquisition;
 }

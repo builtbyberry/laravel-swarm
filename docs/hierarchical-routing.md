@@ -515,10 +515,12 @@ for a durable branch fan-out example.
 
 - **The coordinator is not called again.** The route plan it returned is stored with the durable record.
 - **The workers before the first parallel group run again**, each time the run is recovered at this point. Their earlier output was not saved with the plan, so their provider calls are paid for again, and any side effects of their tools happen again. Make those tools idempotent, or start the plan at the parallel group.
-- **The group's branches run once.** No branch job exists until the group is saved, and a group that was saved is never replayed.
+- **The group's branches are not repeated by this recovery.** No branch job exists until the group is saved, and a group that was saved is never replayed. A branch whose own worker dies can still run again.
 - Usage, the step count and one-shot messages end as they do for a run that was not interrupted: the lost calls are not added to the run's usage.
+- A worker that runs again replaces its history step. Its step events and audit records are sent again, and with artifact capture on its artifact is stored again.
+- **There is no limit on these recoveries.** The resume job must finish the workers before the group within `swarm.durable.step_timeout` plus `swarm.durable.job.timeout_margin_seconds`; raise the first if they need longer. A `recovery_count` that keeps rising on the run's `swarm_durable_runs` row shows a repeat, and `php artisan swarm:cancel <run-id>` stops it.
 
-An ordinary error that rolls the group back, such as a lock-wait timeout or an exception from your branch routing, fails the run with that error, on the first attempt and on recovery alike. A worker that dies earlier, before the durable record exists, leaves nothing for `swarm:recover` to continue. If you raised `swarm.queue.tries`, a redelivered job may start the run over from the coordinator instead.
+An ordinary error that rolls the group back, such as a lock-wait timeout or an exception from your branch routing, fails the run with that error, on the first attempt and on recovery alike. So does an error from a worker that runs again, such as a provider error or the swarm timeout. A worker that dies earlier, before the durable record exists, leaves nothing for `swarm:recover` to continue. If you raised `swarm.queue.tries`, a redelivered job may start the run over from the coordinator instead.
 
 A wait or child swarm opened on the run in that window is refused; see [Durable waits and signals](durable-waits-and-signals.md#creating-a-wait-from-application-code).
 
@@ -535,7 +537,7 @@ Use this checklist when a run stays `waiting` longer than expected:
 5. **Warnings:** Search the log for the run ID (`run_id`). These warnings were added in v0.30.0 (#740):
    - `a queued hierarchical fan-out failed and was rolled back`: nothing from that fan-out was saved. If the run failed, dispatch it again. If it is still `running`, `swarm:recover` continues it.
    - `a queued hierarchical fan-out reported an error after its writes were made`: it may have been saved. Check the run and its branches before you repeat anything.
-   - `a queued swarm worker lost the execution lease of its run and stopped`: another worker took the run over, its lease expired, or it was cancelled or changed from outside. Check the run's status; a run you cancelled needs nothing, and one left `running` is continued by `swarm:recover`.
+   - `a queued swarm worker lost the execution lease of its run and stopped`: another worker took the run over, its lease expired, or it was cancelled or changed from outside. Check the run's status; a run you cancelled needs nothing, and one left `running` is continued by `swarm:recover` if it has a `swarm_durable_runs` row. Without one, dispatch it again.
 
 `php artisan swarm:status` and `php artisan swarm:history` include a **Phase** column: coordinated parallel waits show `parallel_join` while other rows show `—`.
 

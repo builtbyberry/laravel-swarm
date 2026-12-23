@@ -583,7 +583,7 @@ batches, which skips that lane for the rest of the run and exits non-zero:
 select the backlogged lane with `--type` or pause its schedule entry, and re-run
 until the command exits 0.
 
-The same `swarm:recover` loop redispatches **coordinated queue hierarchical parallel** joins (`coordination_profile = queue_hierarchical_parallel` on `swarm_durable_runs`): stale `waiting` parents with terminal branch rows release to `pending` and, in the same transaction, write an outbox row for `ResumeQueuedHierarchicalSwarm`, which the next `swarm:relay` run pushes. Branch rows are recovered the same way as durable parallel branches. A join recovery releases is delivered only by `swarm:relay` (or, for step-durable runs, by eager dispatch), so schedule the relay alongside `swarm:recover`.
+The same `swarm:recover` loop redispatches **coordinated queue hierarchical parallel** joins (`coordination_profile = queue_hierarchical_parallel` on `swarm_durable_runs`): stale `waiting` parents with terminal branch rows release to `pending` and, in the same transaction, write an outbox row for `ResumeQueuedHierarchicalSwarm`, which the next `swarm:relay` run pushes. Branch rows are recovered the same way as durable parallel branches. A join recovery releases is delivered only by `swarm:relay` (or, for step-durable runs, by eager dispatch), so schedule the relay alongside `swarm:recover`. The loop also continues a coordinated queue run whose first parallel group was never saved; the workers before that group run again. See [Hierarchical Routing](hierarchical-routing.md#queue).
 
 `swarm:recover` is not a cleanup task like pruning. It is the safety net for
 durable runs that were checkpointed successfully but never dispatched their next

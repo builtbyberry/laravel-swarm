@@ -799,7 +799,8 @@ class SwarmRunner
         $contextTtl = (int) $this->config->get('swarm.context.ttl', 3600);
         $queueLeaseSeconds = $this->leases->resolveQueueLeaseSeconds($timeoutSeconds);
 
-        // The lease is taken only while the run is released to its join; a stray or
+        // The lease is taken only while the run is released to its join, or while its first
+        // fan-out was never saved and the durable lease taken for it is past; a stray or
         // duplicate delivery is acknowledged here as a no-op.
         $acquisition = $this->historyStore->acquireQueuedRunContinuationLease($runId, $contextTtl, $queueLeaseSeconds);
 

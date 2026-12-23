@@ -1185,7 +1185,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
      *
      * @return 'leased'|'free'|null
      */
-    private function unsavedFirstFanOut(string $runId, Carbon $now): ?string
+    protected function unsavedFirstFanOut(string $runId, Carbon $now): ?string
     {
         $row = fn (): Builder => $this->connection
             ->table((string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs'))
@@ -1203,8 +1203,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
 
     /**
      * Throw unless $executionToken still holds the run's queue lease, and renew the lease.
-     * The replay of a first fan-out calls it before each worker call and each write that the
-     * token does not guard itself (#756).
+     * Unlike a plain check it writes: a held lease is extended by $leaseSeconds (#756).
      *
      * @internal
      *

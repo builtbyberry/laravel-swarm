@@ -202,6 +202,12 @@ test('an ordinary error that rolls back the first fan-out fails the run with tha
         ->and(DB::table('swarm_durable_branches')->where('run_id', $runId)->count())->toBe(0)
         ->and($this->failed)->toBe([$runId])
         ->and(Scenarios::recover($runId))->toBeFalse('a failed run is not recovered');
+
+    // A first attempt leaves its durable row pending, as it did before #756.
+    if ($recovery) {
+        expect(FanOuts::row('swarm_durable_runs', $runId)->status)->toBe('failed')
+            ->and(FanOuts::row('swarm_durable_runs', $runId)->finished_at)->not->toBeNull();
+    }
 })->with(['routing a branch', 'inside the transaction'])->with(['first attempt' => false, 'recovery' => true]);
 
 test('an error after a recovered fan-out was saved does not fail the run or replay it (#756)', function (): void {

@@ -32,9 +32,9 @@ final class QueuedRunAcquisition
     }
 
     /**
-     * A queued-hierarchical continuation whose run is not released to its join: its
-     * durable row is still waiting at a boundary, paused or finished. Nothing was taken
-     * and the history row was left as it was.
+     * A queued-hierarchical continuation that may not start: its durable row is still
+     * waiting at a boundary, paused or finished, or is at step index 0 under a live
+     * durable lease. Nothing was taken and the history row was left as it was.
      */
     public static function notReleased(): self
     {
