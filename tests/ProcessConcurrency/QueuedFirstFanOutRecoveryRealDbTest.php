@@ -65,8 +65,9 @@ test('real db: an ordinary error in a recovered first fan-out fails the run (#75
     Scenarios::recover($runId);
     FanOuts::insideFanOut($runId, static fn () => DB::statement('select * from no_such_table_756'));
 
-    expect(FanOuts::thrownBy(static fn () => FanOuts::resume($runId)))->not->toBeNull()
+    expect(FanOuts::thrownBy(static fn () => FanOuts::resume($runId))?->getMessage())->toContain('no_such_table_756')
         ->and(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('failed')
+        ->and(FanOuts::row('swarm_run_histories', $runId)->error)->toContain('no_such_table_756')
         ->and(FanOuts::row('swarm_durable_runs', $runId)->status)->toBe('failed')
         ->and(DB::table('swarm_durable_branches')->where('run_id', $runId)->count())->toBe(0);
 });

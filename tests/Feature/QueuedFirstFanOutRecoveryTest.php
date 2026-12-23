@@ -210,6 +210,52 @@ test('an ordinary error that rolls back the first fan-out fails the run with tha
     }
 })->with(['routing a branch', 'inside the transaction'])->with(['first attempt' => false, 'recovery' => true]);
 
+test('an error from a worker that runs again fails the run with that error (#756)', function (): void {
+    $runId = Scenarios::plan();
+    Scenarios::strand($runId);
+    Scenarios::recover($runId);
+    FakeResearcher::fake(static fn () => throw new DomainException('the provider broke'));
+
+    expect(fn () => FanOuts::resume($runId))->toThrow(DomainException::class, 'the provider broke');
+
+    expect(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('failed')
+        ->and(FanOuts::row('swarm_durable_runs', $runId)->status)->toBe('failed')
+        ->and($this->failed)->toBe([$runId]);
+});
+
+test('an ordinary error in a later fan-out still leaves the run to recovery (#756)', function (): void {
+    $runId = FanOuts::plan(loops: true);
+    FanOuts::invoke($runId);
+    FanOuts::runBranches($runId);
+    FanOuts::insideFanOut($runId, static fn () => throw new DomainException('the application broke'));
+
+    expect(fn () => FanOuts::resume($runId))->toThrow(DomainException::class, 'the application broke');
+
+    expect(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('running')
+        ->and($this->failed)->toBe([]);
+});
+
+test('a replay holds its lease through a slow worker (#756)', function (): void {
+    $runId = Scenarios::plan();
+    Scenarios::strand($runId);
+    Scenarios::recover($runId);
+
+    // The worker is called just before the lease taken by the claim would end, and
+    // returns after it.
+    Event::listen(SwarmStepStarted::class, static function () use ($runId): void {
+        Carbon::setTestNow(Carbon::parse(FanOuts::row('swarm_run_histories', $runId)->leased_until, 'UTC')->subSecond());
+    });
+    FakeResearcher::fake(static function (): string {
+        Carbon::setTestNow(Carbon::now()->addSeconds(5));
+
+        return 'gathered';
+    });
+
+    FanOuts::resume($runId);
+
+    expect(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('waiting');
+});
+
 test('an error after a recovered fan-out was saved does not fail the run or replay it (#756)', function (): void {
     $runId = Scenarios::plan();
     Scenarios::strand($runId);
