@@ -584,6 +584,11 @@ Validate a stored connection name the way the relay does, with the `@internal`
 the removed list of known connections, or leave validation to `parent::dispatchEntry()`. An override must return the bus push result of the
 accepting queue (a `DeferredCallback` on `deferred`); otherwise the relay cannot run that
 step in its cycle, and on `deferred` the job waits for the end of the command as before.
+A plain `UnexpectedValueException` thrown from an override of `dispatchEntry()`,
+`extractStepIndex()` or `extractBranchId()` no longer deletes the row: the relay keeps it
+and retries it (#741). Throw the `@internal`
+`BuiltByBerry\LaravelSwarm\Persistence\Exceptions\InvalidOutboxEntryException` for a row
+that can never be delivered.
 
 **A custom `DurableJobDispatcher` that intercepted relay pushes.** `DurableJobDispatcher`
 is `@internal`; if you extend it (unsupported), note that the relay now calls

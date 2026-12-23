@@ -24,6 +24,7 @@ use BuiltByBerry\LaravelSwarm\Jobs\ResumeNativeAgentSettingsQueuedHierarchicalSw
 use BuiltByBerry\LaravelSwarm\Jobs\ResumeNativeInputQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\ResumeQueuedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableOutbox;
+use BuiltByBerry\LaravelSwarm\Persistence\Exceptions\InvalidOutboxEntryException;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmTerminalContext;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableJobDispatcher;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
@@ -771,7 +772,7 @@ test('control: a cold name with no config is skipped, reported and deleted', fun
 
     $result = app(DurableOutbox::class)->drain([], 100);
 
-    Exceptions::assertReported(fn (UnexpectedValueException $e): bool => str_contains($e->getMessage(), 'Unknown queue_connection [relay-nowhere]'));
+    Exceptions::assertReported(fn (InvalidOutboxEntryException $e): bool => str_contains($e->getMessage(), 'Unknown queue_connection [relay-nowhere]'));
     expect($result->skipped)->toBe(1)
         ->and($result->dispatched)->toBe(0)
         ->and(relayDeferredRowExists($rowId))->toBeFalse();
@@ -786,7 +787,7 @@ test('a dotted stored name that does not lead to a connection config is skipped,
 
     $result = app(DurableOutbox::class)->drain([], 100);
 
-    Exceptions::assertReported(fn (UnexpectedValueException $e): bool => str_contains($e->getMessage(), "Unknown queue_connection [{$stored}]"));
+    Exceptions::assertReported(fn (InvalidOutboxEntryException $e): bool => str_contains($e->getMessage(), "Unknown queue_connection [{$stored}]"));
     expect($result->skipped)->toBe(1)
         ->and($result->dispatched)->toBe(0)
         ->and($result->failed)->toBe(0)
