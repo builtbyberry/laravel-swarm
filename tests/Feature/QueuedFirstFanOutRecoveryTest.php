@@ -7,7 +7,9 @@ use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
+use BuiltByBerry\LaravelSwarm\Contracts\SwarmMemory;
 use BuiltByBerry\LaravelSwarm\Enums\ExecutionMode;
+use BuiltByBerry\LaravelSwarm\Enums\MemoryScope;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Events\SwarmFailed;
 use BuiltByBerry\LaravelSwarm\Events\SwarmStepCompleted;
@@ -18,6 +20,8 @@ use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceNativeAgentSettingsDurableBranch;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeNativeAgentSettingsSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\ResumeNativeAgentSettingsQueuedHierarchicalSwarm;
+use BuiltByBerry\LaravelSwarm\Memory\ConversationPropagationPolicy;
+use BuiltByBerry\LaravelSwarm\Memory\RunContextMemoryReader;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
@@ -28,7 +32,10 @@ use BuiltByBerry\LaravelSwarm\Support\NativeInputManager;
 use BuiltByBerry\LaravelSwarm\Support\NativeInputRecipient;
 use BuiltByBerry\LaravelSwarm\Support\QueuedRunAcquisition;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeHierarchicalCoordinator;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeRoutedHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Support\QueuedFanOutWaitScenarios as FanOuts;
 use BuiltByBerry\LaravelSwarm\Tests\Support\QueuedFirstFanOutRecoveryScenarios as Scenarios;
@@ -253,6 +260,68 @@ test('a recovered run whose durable lease ended before its error was recorded st
     expect(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('failed')
         ->and(FanOuts::row('swarm_durable_runs', $runId)->status)->toBe('failed')
         ->and($this->failed)->toBe([$runId]);
+});
+
+test('a worker that runs again is not shown the output of the lost attempt (#756)', function (bool $transcript): void {
+    if ($transcript) {
+        config()->set('swarm.memory.capture_step_output', true);
+        config()->set('swarm.memory.propagation_policy', ConversationPropagationPolicy::class);
+        FanOuts::rebuild();
+    }
+
+    $views = [];
+    $see = static function (string $prompt, string $agent) use (&$views): string {
+        // What an agent with RemembersRunContext sends to its provider.
+        $views[$agent][] = array_map(static fn ($message): string => (string) $message->content, app(RunContextMemoryReader::class)->messages(null));
+
+        return $agent.' output '.count($views[$agent]);
+    };
+    $runId = Scenarios::plan();
+    FakeHierarchicalCoordinator::fake([['start_at' => 'first', 'nodes' => [
+        'first' => ['type' => 'worker', 'agent' => FakeResearcher::class, 'prompt' => 'first', 'next' => 'second'],
+        'second' => ['type' => 'worker', 'agent' => FakeWriter::class, 'prompt' => 'second', 'next' => 'group'],
+        'group' => ['type' => 'parallel', 'branches' => ['left', 'right'], 'next' => 'end'],
+        'left' => ['type' => 'worker', 'agent' => FakeWriter::class, 'prompt' => 'left'],
+        'right' => ['type' => 'worker', 'agent' => FakeEditor::class, 'prompt' => 'right'],
+        'end' => ['type' => 'finish', 'output_from' => 'right'],
+    ]]]);
+    FakeResearcher::fake(static fn (string $prompt): string => $see($prompt, 'first'));
+    FakeWriter::fake(static fn (string $prompt): string => $see($prompt, 'second'));
+    Scenarios::strand($runId);
+    app(SwarmMemory::class)->put(MemoryScope::Run, $runId, 'brief', 'written by the application');
+
+    Scenarios::recover($runId);
+    FanOuts::resume($runId);
+
+    expect($views['first'])->toHaveCount(2)
+        ->and($views['second'])->toHaveCount(2)
+        ->and(implode("\n", $views['first'][1]))->toContain('start_at')->not->toContain(' output ')->not->toContain('steps: 3')
+        ->and(implode("\n", $views['second'][1]))->toContain('first output 2')->not->toContain('first output 1')->not->toContain('second output')
+        ->and(count($views['first'][1]))->toBe(count($views['first'][0]) + ($transcript ? 0 : 1), 'the first view, and what the application wrote')
+        ->and(app(SwarmMemory::class)->get(MemoryScope::Run, $runId, 'brief'))->toBe('written by the application')
+        ->and(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('waiting');
+})->with(['default view' => false, 'transcript of step outputs' => true]);
+
+test('a run cancelled after its recovery was claimed keeps its memory (#756)', function (): void {
+    $runId = Scenarios::plan();
+    Scenarios::strand($runId);
+    Scenarios::recover($runId);
+    $armed = true;
+    DB::listen(static function (QueryExecuted $query) use ($runId, &$armed): void {
+        // The continuation reads its context once it holds the lease.
+        if ($armed && str_starts_with($query->sql, 'select * from "swarm_contexts"') && FanOuts::row('swarm_run_histories', $runId)->execution_token !== null
+            && in_array('readQueuedHierarchicalContinuation', array_column(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS), 'function'), true)) {
+            $armed = false;
+            app(DurableSwarmManager::class)->cancel($runId);
+        }
+    });
+
+    FanOuts::resume($runId);
+
+    expect($armed)->toBeFalse('the run was cancelled')
+        ->and(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('cancelled')
+        ->and(app(SwarmMemory::class)->get(MemoryScope::Run, $runId, 'last_output'))->toBe('gathered 1')
+        ->and(firstFanOutCalls('researcher'))->toBe(1);
 });
 
 test('a stored plan without a parallel group cannot be replayed (#756)', function (): void {

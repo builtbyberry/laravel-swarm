@@ -9,6 +9,7 @@ use BuiltByBerry\LaravelSwarm\Audit\Actor;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmMemory;
 use BuiltByBerry\LaravelSwarm\Enums\MemoryScope;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use BuiltByBerry\LaravelSwarm\Memory\SwarmMemoryKeys;
 use BuiltByBerry\LaravelSwarm\Responses\DurableWaitOutcome;
 use BuiltByBerry\LaravelSwarm\Responses\SwarmArtifact;
 use Illuminate\Container\Container;
@@ -721,6 +722,30 @@ class RunContext implements ArrayAccess
         if ($memory !== null) {
             $memory->forget(MemoryScope::Run, $this->runId, $key);
         }
+    }
+
+    /**
+     * Put the run's data and Run-scoped memory back to what the coordinator's step left, before
+     * the workers after it run again (#756). Only what the framework records for a step is
+     * taken out; what the application wrote stays.
+     *
+     * @internal
+     */
+    public function rewindToCoordinator(string $coordinatorOutput): void
+    {
+        $keys = array_map(strval(...), array_keys($this->data));
+
+        foreach ($this->resolveMemory()?->all(MemoryScope::Run, $this->runId) ?? [] as $entry) {
+            $keys[] = $entry->key;
+        }
+
+        foreach (array_unique($keys) as $key) {
+            if ($key === 'hierarchical_node_outputs' || SwarmMemoryKeys::stepIndexOf($key) > 0) {
+                $this->offsetUnset($key);
+            }
+        }
+
+        $this->mergeData(['last_output' => $coordinatorOutput, 'steps' => 1]);
     }
 
     /**

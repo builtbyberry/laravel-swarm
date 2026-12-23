@@ -469,6 +469,14 @@ class HierarchicalRunner
             $state->nativeSettingsAttempt->stage($recipient->settingsId());
         }
 
+        // The lost attempt left its workers' outputs in the run's memory. A worker that runs
+        // again must not be shown its own output, or that of a worker after it.
+        if ($state->verifyOwnership !== null) {
+            ($state->verifyOwnership)();
+        }
+
+        $state->context->rewindToCoordinator(json_encode($plan->toArray(), JSON_THROW_ON_ERROR));
+
         $coordinatorUsage = [];
 
         foreach ((array) ($state->historyStore->find($state->context->runId)['steps'] ?? []) as $step) {
