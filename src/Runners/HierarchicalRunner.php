@@ -1737,11 +1737,15 @@ class HierarchicalRunner
         }
 
         $this->stepsRecorder->started($state, $index, $agent::class, $input);
-        $snapshot = $this->snapshots->snapshot(
-            $state->context->runId,
-            $index,
-            $this->view->present($state->swarm, $state->context, $agent),
-        );
+        $view = $this->view->present($state->swarm, $state->context, $agent);
+
+        // Application code has run since the last check, and the snapshot of the earlier
+        // attempt is replaced here (#756).
+        if ($state->beforeInvocation !== null) {
+            ($state->beforeInvocation)();
+        }
+
+        $snapshot = $this->snapshots->snapshot($state->context->runId, $index, $view);
 
         $startedAt = MonotonicTime::now();
         ActiveRunContext::enter($state->context->runId, $state->swarm::class, $state->context);
@@ -1750,12 +1754,8 @@ class HierarchicalRunner
             $recipient = ($metadata['node_role'] ?? null) === 'coordinator'
                 ? 'generated:coordinator'
                 : ($state->topology === Topology::StaticHierarchical ? 'static:' : 'generated:').(string) ($metadata['node_id'] ?? $index);
-            if ($state->beforeInvocation !== null) {
-                ($state->beforeInvocation)();
-            }
-
             $invocation = $state->context->nativeInvocation($recipient, $input, $state->nativeSettingsAttempt);
-            $response = NativeAgentInvoker::prompt($agent, $invocation, $state->context->runId);
+            $response = NativeAgentInvoker::prompt($agent, $invocation, $state->context->runId, $state->beforeInvocation);
             $this->outcomes->validateResponse($response);
         } finally {
             ActiveRunContext::exit($state->context->runId);

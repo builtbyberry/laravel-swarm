@@ -6,6 +6,7 @@ namespace BuiltByBerry\LaravelSwarm\Runners;
 
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Enums\CoordinationProfile;
+use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Throwable;
 
@@ -13,8 +14,7 @@ use Throwable;
  * Lease lifecycle helpers for the runner orchestrator.
  *
  * Owns the lease-seconds policy used for queued execution and the
- * coordination-run failure path that runs inside a freshly acquired durable
- * lease. Lease acquisition for non-coordination paths still flows through the
+ * coordination-run failure path that runs inside a durable lease. Lease acquisition for non-coordination paths still flows through the
  * RunHistoryStore directly because the early-return shape (race lost → abandon
  * run) is part of orchestrator flow control.
  *
@@ -57,20 +57,29 @@ class LeaseManager
             return;
         }
 
-        $token = self::acquireCoordinationLease($this->durableRuns, $fresh)['token'] ?? null;
+        $failure = $this->capture->failureArray($exception);
+        $held = $fresh['execution_token'] ?? null;
 
         // A replayed first fan-out that failed still has the durable lease taken to save it
         // (#756): it is taken before the transaction that rolled back. The caller has failed
-        // the history under its queue lease, so the run is its own to settle.
-        if ($token === null && (int) $fresh['next_step_index'] === 0) {
-            $token = $fresh['execution_token'] ?? null;
+        // the history under its queue lease, so the run is its own to settle. A lease that
+        // has ended by now can be taken again below.
+        if ((int) $fresh['next_step_index'] === 0 && is_string($held)) {
+            try {
+                $this->durableRuns->markFailed($runId, $held, $failure);
+
+                return;
+            } catch (LostDurableLeaseException) {
+            }
         }
 
-        if (! is_string($token)) {
+        $lease = self::acquireCoordinationLease($this->durableRuns, $fresh);
+
+        if ($lease === null) {
             return;
         }
 
-        $this->durableRuns->markFailed($runId, $token, $this->capture->failureArray($exception));
+        $this->durableRuns->markFailed($runId, $lease['token'], $failure);
     }
 
     /**

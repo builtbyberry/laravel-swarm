@@ -72,6 +72,10 @@ test('real db: an ordinary error in a recovered first fan-out fails the run (#75
         ->and(DB::table('swarm_durable_branches')->where('run_id', $runId)->count())->toBe(0);
 });
 
+test('real db: a run whose worker may still be saving its first fan-out is left alone (#756)', function (): void {
+    Scenarios::assertLeftAloneUnderLiveLease();
+});
+
 test('real db: a continuation that reads the run from an older snapshot replays nothing (#756)', function (): void {
     Scenarios::assertOldSnapshotReplaysNothing();
 });

@@ -19,7 +19,7 @@ interface ClaimsQueuedRunExecution
      * or reclaim it from a continuation whose worker died (history row `running` with an expired lease).
      *
      * Either way the lease is taken only while the run's durable coordination row is `pending` — released to
-     * its join. Any other durable state (still `waiting` at a boundary, paused, terminal) means a stray or
+     * its join, or at step index 0 (below). Any other durable state (still `waiting` at a boundary, paused, terminal) means a stray or
      * duplicate resume: return a non-acquired outcome and leave the history row untouched, so the resume for
      * the actual release can still take it. Read the durable row with a lock, before the history row.
      *

@@ -2,9 +2,11 @@
 
 declare(strict_types=1);
 
+use BuiltByBerry\LaravelSwarm\Audit\SwarmAuditDispatcher;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
+use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
 use BuiltByBerry\LaravelSwarm\Enums\ExecutionMode;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Events\SwarmFailed;
@@ -56,6 +58,38 @@ afterEach(function (): void {
 function firstFanOutCalls(string $agent): int
 {
     return count(array_filter(Scenarios::calls(), static fn (string $call): bool => str_starts_with($call, $agent)));
+}
+
+/**
+ * A run whose agents were given one-shot messages, stranded in its first fan-out.
+ *
+ * @param  array<string, NativeInputRecipient>  $recipients
+ * @return array{0: string, 1: RunContext}
+ */
+function firstFanOutNativeRun(array $recipients): array
+{
+    config()->set('swarm.native_inputs.enabled', true);
+    config()->set('swarm.native_agent_settings.enabled', true);
+    config()->set('swarm.persistence.encrypt_at_rest', true);
+    config()->set('swarm.history.driver', 'database');
+    config()->set('swarm.native_inputs.disk', 'local');
+    app()->forgetInstance(NativeInputManager::class);
+    FanOuts::rebuild();
+
+    $runId = Scenarios::plan();
+    $context = RunContext::from('first-fan-out-756', $runId)->withAgentConfiguration(array_values(array_map(
+        static fn (NativeInputRecipient $recipient, string $name): NativeInputRecipient => $recipient->withMessages([new UserMessage($name.'-history')]),
+        $recipients,
+        array_keys($recipients),
+    )));
+    app(NativeInputManager::class)->admit($context, Topology::Hierarchical, ExecutionMode::Queue);
+
+    $probe = FanOuts::insideFanOut($runId, static fn () => throw new LostSwarmLeaseException('the worker is gone'));
+    (new InvokeNativeAgentSettingsSwarm(FakeRoutedHierarchicalSwarm::class, $context->toQueuePayload()))->handle(app(SwarmRunner::class));
+    $probe->armed = false;
+    Scenarios::assertStranded($runId);
+
+    return [$runId, $context];
 }
 
 /** Swap in a durable store whose next lease attempt does not succeed. */
@@ -119,19 +153,7 @@ test('a saved fan-out is never replayed (#756)', function (): void {
 });
 
 test('a run whose worker may still be saving its first fan-out is left alone (#756)', function (): void {
-    $runId = Scenarios::plan();
-    Scenarios::strand($runId);
-    DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['leased_until' => Carbon::now('UTC')->addHours(3)]);
-    $calls = Scenarios::calls();
-
-    expect(Scenarios::recover($runId))->toBeFalse('not selected');
-
-    $rows = fn (): string => json_encode([FanOuts::row('swarm_run_histories', $runId), FanOuts::row('swarm_durable_runs', $runId)]);
-    $before = $rows();
-    FanOuts::resume($runId);
-
-    expect($rows())->toBe($before, 'nothing written')
-        ->and(Scenarios::calls())->toBe($calls);
+    Scenarios::assertLeftAloneUnderLiveLease();
 });
 
 test('a run cancelled while its first fan-out is replayed calls no further agent and stays cancelled (#756)', function (string $when): void {
@@ -140,6 +162,9 @@ test('a run cancelled while its first fan-out is replayed calls no further agent
     Scenarios::recover($runId);
     $armed = true;
     $atCancel = null;
+    $snapshot = static fn (): string => json_encode(DB::table('swarm_memory_snapshots')->where('run_id', $runId)->where('step_index', 1)->get());
+    $firstSnapshot = $snapshot();
+    expect($firstSnapshot)->not->toBe('[]');
     $cancel = static function () use ($runId, &$armed, &$atCancel): void {
         $armed = false;
         app(DurableSwarmManager::class)->cancel($runId);
@@ -179,6 +204,7 @@ test('a run cancelled while its first fan-out is replayed calls no further agent
         ->and(json_encode(FanOuts::row('swarm_contexts', $runId)))->toBe($atCancel, 'the ended context is not written over')
         ->and(DB::table('swarm_durable_branches')->where('run_id', $runId)->count())->toBe(0)
         ->and($completed)->toBe(0, 'no step of an ended run is announced')
+        ->and($when !== 'before the worker is prompted' || $snapshot() === $firstSnapshot)->toBeTrue('the first attempt keeps its snapshot')
         ->and($this->failed)->toBe([]);
 })->with(['before the worker is prompted', 'after its step was written', 'just before its context would be written']);
 
@@ -209,6 +235,63 @@ test('an ordinary error that rolls back the first fan-out fails the run with tha
             ->and(FanOuts::row('swarm_durable_runs', $runId)->finished_at)->not->toBeNull();
     }
 })->with(['routing a branch', 'inside the transaction'])->with(['first attempt' => false, 'recovery' => true]);
+
+test('a recovered run whose durable lease ended before its error was recorded still ends failed (#756)', function (): void {
+    config()->set('swarm.durable.step_timeout', 60);
+    FanOuts::rebuild();
+    $runId = Scenarios::plan();
+    Scenarios::strand($runId);
+    Scenarios::recover($runId);
+    FakeRoutedHierarchicalSwarm::$onRoute = static function (): never {
+        Carbon::setTestNow(Carbon::now()->addSeconds(61)); // The queue lease lasts 300 seconds or more.
+
+        throw new DomainException('the application broke');
+    };
+
+    expect(fn () => FanOuts::resume($runId))->toThrow(DomainException::class, 'the application broke');
+
+    expect(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('failed')
+        ->and(FanOuts::row('swarm_durable_runs', $runId)->status)->toBe('failed')
+        ->and($this->failed)->toBe([$runId]);
+});
+
+test('a stored plan without a parallel group cannot be replayed (#756)', function (): void {
+    $runId = Scenarios::plan();
+    Scenarios::strand($runId);
+    Scenarios::recover($runId);
+    $state = DB::table('swarm_durable_run_state')->where('run_id', $runId);
+    $plan = json_decode((string) $state->value('route_plan'), true);
+    $plan['nodes'] = ['gather_node' => [...$plan['nodes']['gather_node'], 'next' => 'finish_node'], 'finish_node' => ['type' => 'finish', 'output_from' => 'gather_node']];
+    $state->update(['route_plan' => json_encode($plan)]);
+
+    expect(fn () => FanOuts::resume($runId))->toThrow(SwarmException::class, 'its stored route plan has none');
+
+    expect(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('failed');
+});
+
+test('a run cancelled while a replayed worker is given its native input is not prompted (#756)', function (): void {
+    [$runId] = firstFanOutNativeRun(['gather_node' => NativeInputRecipient::generatedNode('gather_node')]);
+    $armed = false;
+    $sink = Mockery::mock(SwarmAuditSink::class);
+    $sink->shouldReceive('emit')->andReturnUsing(static function (string $category) use ($runId, &$armed): void {
+        if ($armed && $category === 'native_input.released') {
+            $armed = false;
+            app(DurableSwarmManager::class)->cancel($runId);
+        }
+    });
+    app()->instance(SwarmAuditSink::class, $sink);
+    app()->forgetInstance(SwarmAuditDispatcher::class);
+    app()->forgetInstance(NativeInputManager::class);
+    FanOuts::rebuild();
+
+    Scenarios::recover($runId);
+    $armed = true;
+    (new ResumeNativeAgentSettingsQueuedHierarchicalSwarm($runId))->handle(app(QueuedHierarchicalCoordinator::class));
+
+    expect($armed)->toBeFalse('the run was cancelled from the audit sink')
+        ->and(firstFanOutCalls('researcher'))->toBe(1)
+        ->and(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('cancelled');
+});
 
 test('an error from a worker that runs again fails the run with that error (#756)', function (): void {
     $runId = Scenarios::plan();
@@ -352,30 +435,11 @@ test('the coordination row is never saved without its route plan (#756)', functi
 });
 
 test('one-shot messages are sent once per agent call that counts and are used up after recovery (#756)', function (): void {
-    config()->set('swarm.native_inputs.enabled', true);
-    config()->set('swarm.native_agent_settings.enabled', true);
-    config()->set('swarm.persistence.encrypt_at_rest', true);
-    config()->set('swarm.history.driver', 'database');
-    config()->set('swarm.native_inputs.disk', 'local');
-    app()->forgetInstance(NativeInputManager::class);
-    FanOuts::rebuild();
-
-    $runId = Scenarios::plan();
     $recipients = ['coordinator' => NativeInputRecipient::generatedCoordinator()];
     foreach (['gather_node', 'writer_node', 'editor_node'] as $node) {
         $recipients[$node] = NativeInputRecipient::generatedNode($node);
     }
-    $context = RunContext::from('first-fan-out-756', $runId)->withAgentConfiguration(array_values(array_map(
-        static fn (NativeInputRecipient $recipient, string $name): NativeInputRecipient => $recipient->withMessages([new UserMessage($name.'-history')]),
-        $recipients,
-        array_keys($recipients),
-    )));
-    app(NativeInputManager::class)->admit($context, Topology::Hierarchical, ExecutionMode::Queue);
-
-    $probe = FanOuts::insideFanOut($runId, static fn () => throw new LostSwarmLeaseException('the worker is gone'));
-    (new InvokeNativeAgentSettingsSwarm(FakeRoutedHierarchicalSwarm::class, $context->toQueuePayload()))->handle(app(SwarmRunner::class));
-    $probe->armed = false;
-    Scenarios::assertStranded($runId);
+    [$runId, $context] = firstFanOutNativeRun($recipients);
 
     $unused = static function (string $recipient) use ($context): bool {
         return RunContext::fromPayload($context->toQueuePayload())->nativeInvocation($recipient, 'probe', new NativeAgentSettingsAttempt)->messages !== [];

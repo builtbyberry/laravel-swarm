@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace BuiltByBerry\LaravelSwarm\Support;
 
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use Closure;
 use Illuminate\Container\Container;
 use Laravel\Ai\Contracts\Agent;
 use Laravel\Ai\Contracts\Conversational;
@@ -15,13 +16,20 @@ use ReflectionClass;
 /** @internal */
 final class NativeAgentInvoker
 {
-    public static function prompt(Agent $agent, NativeAgentInvocation $invocation, string $runId): AgentResponse
+    /**
+     * @param  (Closure(): void)|null  $beforePrompt  Called once the agent is configured, directly before it is prompted.
+     */
+    public static function prompt(Agent $agent, NativeAgentInvocation $invocation, string $runId, ?Closure $beforePrompt = null): AgentResponse
     {
         $agent = self::configured($agent, $invocation);
         ActiveRunContext::resetDeclinedToolCalls();
         ActiveRunContext::invoking($runId, $agent);
 
         try {
+            if ($beforePrompt !== null) {
+                $beforePrompt();
+            }
+
             if ($invocation->timeout !== null) {
                 $response = $agent->prompt($invocation->prompt, [], $invocation->provider, $invocation->model, $invocation->timeout);
             } elseif ($invocation->model !== null) {

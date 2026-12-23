@@ -185,6 +185,27 @@ final class QueuedFirstFanOutRecoveryScenarios
     }
 
     /**
+     * While the durable lease is live the first worker may still be saving its fan-out: the
+     * run is not selected, and a resume that is delivered anyway writes nothing.
+     */
+    public static function assertLeftAloneUnderLiveLease(): void
+    {
+        $runId = self::plan();
+        self::strand($runId);
+        DB::table('swarm_durable_runs')->where('run_id', $runId)->update(['leased_until' => Carbon::now('UTC')->addHours(3)]);
+        $calls = self::calls();
+
+        expect(self::recover($runId))->toBeFalse('not selected');
+
+        $rows = static fn (): string => (string) json_encode([FanOuts::row('swarm_run_histories', $runId), FanOuts::row('swarm_durable_runs', $runId)]);
+        $before = $rows();
+        FanOuts::resume($runId);
+
+        expect($rows())->toBe($before, 'nothing written')
+            ->and(self::calls())->toBe($calls);
+    }
+
+    /**
      * An application transaction on MySQL holds a snapshot older than the saved fan-out: the
      * claim reads the row as it is, the continuation reads it at index 0. No worker is
      * called. On Postgres every statement reads the current row, and the join goes on.

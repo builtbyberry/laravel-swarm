@@ -50,8 +50,9 @@ class SwarmExecutionState
          */
         public readonly ?Closure $persistContext = null,
         /**
-         * When set, called just before a hierarchical worker's agent is prompted, after the
-         * step's own events and snapshot. It throws to stop a worker that lost its run.
+         * When set, called before a hierarchical worker's memory snapshot is written and
+         * again directly before its agent is prompted, after everything of the step that can
+         * run application code. It throws to stop a worker that lost its run.
          *
          * @var (Closure(): mixed)|null
          */
