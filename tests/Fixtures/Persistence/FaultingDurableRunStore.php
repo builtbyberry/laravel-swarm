@@ -14,7 +14,7 @@ use Closure;
  */
 final class FaultingDurableRunStore extends DatabaseDurableRunStore
 {
-    /** One of: select, restore, find-restored, read, fail, mark, find-marked, release. */
+    /** One of: select, select-waiting, restore, find-restored, read, fail, mark, find-marked, release. */
     public ?string $faultAt = null;
 
     public ?string $faultFor = null;
@@ -40,6 +40,14 @@ final class FaultingDurableRunStore extends DatabaseDurableRunStore
         $this->reach('select', null);
 
         return parent::strandedQueuedHierarchicalJoins($runId, $swarmClass, $limit, $graceSeconds);
+    }
+
+    public function recoverableWaitingJoins(?string $runId = null, ?string $swarmClass = null, int $limit = 50, int $graceSeconds = 300): array
+    {
+        $joins = parent::recoverableWaitingJoins($runId, $swarmClass, $limit, $graceSeconds);
+        $this->reach('select-waiting', null);
+
+        return $joins;
     }
 
     public function restoreStrandedQueuedHierarchicalJoin(string $runId, int $graceSeconds, callable $restoreHistory): bool

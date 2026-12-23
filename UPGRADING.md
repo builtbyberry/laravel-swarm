@@ -645,14 +645,26 @@ hierarchical runs back at their boundary and releases or fails runs that wait at
 When one of those steps loses your transaction, as a MySQL deadlock does, `recover()` now
 stops and rethrows the failure instead of logging it and going on. One warning is logged,
 starting "laravel-swarm: the application transaction ended while recovery was running inside
-it", with `cause_exception` and `cause_message`; the "it is retried on the next sweep" warning
-for that step is not. A failure that leaves your transaction open is logged and skipped as
-before. Failing a run dispatches `SwarmFailed` at once, so when the transaction is lost after
-that, your retry fails the run again and dispatches the event again. The next sweep did the
-same before. Make your own `SwarmFailed` listeners idempotent. If a listener or logger on the
-same connection hid the failure, recovery throws the savepoint's own error, which Laravel does
-not retry automatically. Inside a transaction, `recover()` runs one extra `SAVEPOINT`, and on
-MySQL and MariaDB one `DO 1` after each join step. See
+it", with the rethrown failure as `exception` and `message`; the "it is retried on the next
+sweep" warning for that step is not.
+
+A failure that leaves your transaction open is logged and skipped as before. On Postgres an
+error in a step without its own savepoint, such as the first write that fails a run or
+recovery's own bookkeeping, leaves the transaction open but aborted: recovery logs the step,
+and its next query throws SQLSTATE 25P02, which Laravel does not retry. Roll back and run it
+again. This is also as before.
+
+Failing a run dispatches `SwarmFailed` at once, and `SwarmChildFailed` when the run is a child
+swarm. When the transaction is lost after that, your retry fails the run again and dispatches
+them again. The next sweep did the same before. Make your own listeners on both idempotent.
+
+If a listener or logger on the same connection hid the failure, recovery throws a
+`SwarmException` instead, which Laravel does not retry automatically. Inside a transaction on
+MySQL and MariaDB, `recover()` runs a few extra `DO 1` statements to read the transaction's
+state: a few on a sweep with nothing to recover, and one or two more for each join it handles.
+A subclass of the internal `DurableRecoveryCoordinator` that overrides
+`repairStrandedQueuedHierarchicalJoins()` or `settleWaitingJoin()` must add the new last
+parameter, `bool $inTransaction = false`. See
 [Timeouts](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#timeouts).
 
 There is no migration and no setting.

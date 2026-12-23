@@ -28,6 +28,9 @@ use Throwable;
  * Outside a transaction it only runs the work: the work's own transaction is then the
  * outermost one, and Laravel rolls that back whole.
  *
+ * isOpen() is for work that has no savepoint of its own: it only reads whether the
+ * application's transaction is still there.
+ *
  * @internal
  */
 final class ApplicationTransactionBoundary
@@ -76,51 +79,19 @@ final class ApplicationTransactionBoundary
     }
 
     /**
-     * Takes a savepoint that endedSince() later uses to tell whether the application's
-     * transaction is still the one that was open here. It is never released: it ends with
-     * the application's transaction.
+     * Whether the database says a transaction is open on this connection, or null when that
+     * cannot be read (and on SQL Server, which is not checked).
      *
-     * Returns null when there is nothing to watch or the savepoint cannot be taken:
-     * outside a transaction, on SQL Server, in a Postgres transaction that is already
-     * aborted, on SQLite while a write statement is still open, and when the driver
-     * already knows the transaction is gone. That last check must come before the
-     * savepoint: on SQLite a SAVEPOINT outside a transaction starts a new one, and the
-     * application's commit would then succeed without its earlier writes.
+     * It changes nothing in an open transaction. In particular it takes no savepoint: on
+     * SQLite a SAVEPOINT outside a transaction starts a new one, which would hide that the
+     * application's was lost, and Postgres refuses some commands, such as
+     * pg_export_snapshot(), while a savepoint is open.
      */
-    public static function mark(Connection $connection): ?string
+    public static function isOpen(Connection $connection): ?bool
     {
-        if ($connection->transactionLevel() === 0 || $connection->getDriverName() === 'sqlsrv') {
-            return null;
-        }
+        $driver = $connection->getDriverName();
 
-        $savepoint = 'swarm_mark_'.bin2hex(random_bytes(6));
-
-        try {
-            $pdo = $connection->getPdo();
-
-            if (! $pdo->inTransaction()) {
-                return null;
-            }
-
-            $pdo->exec($connection->getQueryGrammar()->compileSavepoint($savepoint));
-        } catch (Throwable) {
-            return null;
-        }
-
-        return $savepoint;
-    }
-
-    /**
-     * Whether the database has ended the transaction $mark was taken in: the failure of
-     * rolling back to that savepoint, which is the proof, or null.
-     *
-     * A transaction that is still open is never changed: nothing is rolled back or released
-     * in it, so work and savepoints made since the mark are kept. That is also why null is
-     * the answer whenever the state cannot be read.
-     */
-    public static function endedSince(Connection $connection, ?string $mark): ?Throwable
-    {
-        if ($mark === null) {
+        if ($driver === 'sqlsrv') {
             return null;
         }
 
@@ -130,23 +101,13 @@ final class ApplicationTransactionBoundary
             // The MySQL driver learns the server's transaction state only from the next
             // successful reply: straight after a deadlock it still reports the transaction
             // the server has already rolled back.
-            if (in_array($connection->getDriverName(), ['mysql', 'mariadb'], true)) {
+            if (in_array($driver, ['mysql', 'mariadb'], true)) {
                 $pdo->exec('DO 1');
             }
 
-            if ($pdo->inTransaction()) {
-                return null;
-            }
+            return $pdo->inTransaction();
         } catch (Throwable) {
             return null;
         }
-
-        try {
-            $pdo->exec($connection->getQueryGrammar()->compileSavepointRollBack($mark));
-        } catch (Throwable $rollbackFailure) {
-            return $rollbackFailure;
-        }
-
-        return null;
     }
 }

@@ -7,6 +7,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Events\SwarmFailed;
+use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeSwarm;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
@@ -263,8 +264,8 @@ test('a join step that loses the application transaction stops recovery, and the
         ->and($result['after_first'])->toBe(array_merge($before, ['failed_events' => $sentEarly]), $dump)
         ->and($stops)->toHaveCount(1, $dump)
         ->and($stops[0]['level'])->toBe('warning')
-        ->and($stops[0]['context']['cause_message'])->toBe(JOIN_TX_DEADLOCK)
-        ->and($stops[0]['context']['exception'])->toBe(PDOException::class)
+        ->and($stops[0]['context']['message'])->toContain(JOIN_TX_DEADLOCK)
+        ->and($stops[0]['context']['exception'])->toBe($escaped::class)
         ->and($scenario['logger']->containing('retried on the next sweep'))->toBe([], $dump)
         ->and($scenario['logger']->containing('could not record the recovery'))->toBe([], $dump)
         // The retry released each join once, with one dispatch each, or failed the parent.
@@ -369,8 +370,8 @@ function joinTxLoseWhileLogging(string $message): void
     app()->forgetInstance(DurableSwarmManager::class);
 }
 
-/** Recovery inside the application's transaction, and the savepoint failure that must stop it. */
-function joinTxExpectStoppedAtLostSavepoint(): void
+/** Recovery inside the application's transaction, and the package's own exception that must stop it. */
+function joinTxExpectStoppedByHiddenLoss(): void
 {
     $escaped = null;
     DB::beginTransaction();
@@ -381,8 +382,8 @@ function joinTxExpectStoppedAtLostSavepoint(): void
         $escaped = $e;
     }
 
-    expect($escaped)->toBeInstanceOf(PDOException::class)
-        ->and($escaped->getMessage())->toContain('no such savepoint');
+    expect($escaped)->toBeInstanceOf(SwarmException::class)
+        ->and($escaped->getMessage())->toContain('did not reach recovery');
 }
 
 test('a lost transaction that something hid from the settle phase stops recovery before the next join (#739)', function (string $hiddenBy): void {
@@ -402,7 +403,7 @@ test('a lost transaction that something hid from the settle phase stops recovery
         joinTxLoseWhileLogging('skipping a durable waiting join');
     }
 
-    joinTxExpectStoppedAtLostSavepoint();
+    joinTxExpectStoppedByHiddenLoss();
 
     expect(joinTxState($scenario)['later'])->toBe('waiting')
         ->and(joinTxState($scenario)['later_dispatches'])->toBe([]);
@@ -418,7 +419,7 @@ test('a lost transaction hidden while a stranded run is put back or skipped stop
         $scenario['store']->fault = static fn () => throw new RuntimeException('survivable failure');
     }
 
-    joinTxExpectStoppedAtLostSavepoint();
+    joinTxExpectStoppedByHiddenLoss();
 
     expect(DB::table('swarm_durable_runs')->where('run_id', $second)->value('status'))->toBe('pending')
         ->and(joinTxState($scenario)['later'])->toBe('waiting');
@@ -433,9 +434,45 @@ test('a lost transaction hidden while no stranded run is found stops recovery be
     $scenario['store']->faultAt = 'select';
     $scenario['store']->fault = static fn (): bool => DB::connection()->getPdo()->rollBack();
 
-    joinTxExpectStoppedAtLostSavepoint();
+    joinTxExpectStoppedByHiddenLoss();
 
     expect(joinTxState($scenario))->toBe($before);
+});
+
+test('a lost transaction hidden while no waiting join is found stops recovery before the next phase (#739)', function (): void {
+    $scenario = joinTxScenario('join');
+    DB::table('swarm_durable_runs')->whereIn('run_id', [$scenario['hit'], $scenario['later']])->update(['updated_at' => now('UTC')]);
+    $before = joinTxState($scenario);
+    $scenario['store']->faultAt = 'select-waiting';
+    $scenario['store']->fault = static fn (): bool => DB::connection()->getPdo()->rollBack();
+
+    joinTxExpectStoppedByHiddenLoss();
+
+    expect(joinTxState($scenario))->toBe($before);
+});
+
+test('a write cursor the application left open does not hide a lost transaction from recovery (#739)', function (): void {
+    $scenario = joinTxScenario('join');
+    $before = joinTxState($scenario);
+    $deadlock = new PDOException(JOIN_TX_DEADLOCK);
+    $scenario['store']->faultAt = 'read';
+    $scenario['store']->fault = joinTxEndWith($deadlock);
+    DB::statement('create table join_tx_app (id integer primary key)');
+    DB::beginTransaction();
+    // Unread, so SQLite refuses a savepoint while recovery runs.
+    $cursor = DB::connection()->getPdo()->query('insert into join_tx_app values (1), (2) returning id');
+    $cursor->fetch();
+    expect(fn () => DB::connection()->getPdo()->exec('savepoint join_tx_probe'))->toThrow(PDOException::class, 'SQL statements in progress');
+    $escaped = null;
+
+    try {
+        app(DurableSwarmManager::class)->recover();
+    } catch (Throwable $e) {
+        $escaped = $e;
+    }
+
+    expect($escaped)->toBe($deadlock)
+        ->and(joinTxState($scenario))->toBe($before);
 });
 
 test('a sweep with nothing to recover does not hide that the application transaction was already lost: its commit still fails (#739)', function (): void {

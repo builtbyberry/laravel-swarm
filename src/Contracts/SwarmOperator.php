@@ -88,8 +88,9 @@ interface SwarmOperator
      *
      * @return array<int, string> the run ids that were redispatched
      *
-     * @throws \Throwable when a join step or a wait-timeout close inside an application
-     *                    transaction loses that transaction or its savepoint
+     * @throws \Throwable when a join step loses the application's transaction, or a
+     *                    wait-timeout close inside it fails and its savepoint cannot be
+     *                    rolled back
      */
     public function recover(?string $runId = null, ?string $swarmClass = null, int $limit = 50): array;
 }

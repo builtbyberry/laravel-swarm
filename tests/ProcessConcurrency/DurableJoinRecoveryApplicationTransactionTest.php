@@ -225,3 +225,18 @@ test('real engine: a statement error the application transaction outlives does n
         ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('status'))->toBe($step === 'mark' && ! $aborted ? 'pending' : 'waiting')
         ->and(DB::table('swarm_durable_outbox')->where('run_id', $runId)->where('id', '>', $outboxFrom)->count())->toBe($step === 'mark' && ! $aborted ? 1 : 0);
 })->with(['releasing a join' => 'release', 'recording a release' => 'mark']);
+
+// Postgres only, and registered only there, for the reason given above.
+if (getenv('DB_CONNECTION') === 'pgsql') {
+    test('real engine: recovery leaves no savepoint open in the application transaction, so it can still export its snapshot (#739)', function (): void {
+        DB::beginTransaction();
+
+        try {
+            app(DurableSwarmManager::class)->recover(runId: 'join-recovery-no-such-run');
+
+            expect(DB::selectOne('select pg_export_snapshot() as snapshot')->snapshot)->toBeString();
+        } finally {
+            DB::rollBack();
+        }
+    });
+}
