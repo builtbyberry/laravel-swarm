@@ -53,16 +53,18 @@ class DurableRecoveryCoordinator
      * failure was never settled (its branch worker stopped before failing the parent):
      * such a run is failed, never released to its join.
      *
-     * A timed-out wait whose close fails is logged and left for the next sweep, except
-     * inside an application transaction when the close's own savepoint cannot be rolled
-     * back (after a MySQL deadlock the database has already ended that transaction): then
-     * the failure is rethrown and the sweep stops, so no later wait is closed outside a
-     * transaction (#670). The join phases that run before it do not stop this way yet (#739).
+     * A stranded run, waiting join or timed-out wait whose step fails is logged and left
+     * for the next sweep, except inside an application transaction. There the failure is
+     * rethrown and the sweep stops when the database reports, after a join step, that the
+     * transaction has ended, as a MySQL deadlock ends it (#739), or when a wait-timeout
+     * close cannot be rolled back to its own savepoint (#670): nothing after it is then
+     * written outside a transaction.
      *
      * @param  callable(array<string, mixed>, RunContext, int): void  $failParentFromBranches
      * @return array<int, string>
      *
-     * @throws Throwable when a wait-timeout close fails and its savepoint cannot be rolled back
+     * @throws Throwable when a join step has lost the application's transaction, or a wait-timeout
+     *                   close inside it fails and its savepoint cannot be rolled back
      */
     public function recover(?string $runId, ?string $swarmClass, int $limit, callable $dispatchStep, callable $dispatchBranch, callable $failParentFromBranches): array
     {
@@ -138,7 +140,14 @@ class DurableRecoveryCoordinator
         // updated_at, inside the waiting-join grace window. With no grace it can be, and
         // settling it twice is harmless — a second release finds nothing to release, and
         // run ids are de-duplicated on return.
-        $strandedJoins = $this->repairStrandedQueuedHierarchicalJoins($runId, $swarmClass, $limit, $graceSeconds);
+        //
+        // Inside an application transaction, every step of the two join phases is followed
+        // by a check that it is still open (#739). One that is already gone here was lost
+        // before these phases, and is left for the application to find, as before.
+        $inTransaction = $this->connection->transactionLevel() > 0
+            && ApplicationTransactionBoundary::isOpen($this->connection) === true;
+        $strandedJoins = $this->repairStrandedQueuedHierarchicalJoins($runId, $swarmClass, $limit, $graceSeconds, $inTransaction);
+        $this->stopIfTransactionEnded($inTransaction, 'selecting or repairing stranded joins');
 
         $waitingJoins = $this->durableRuns->recoverableWaitingJoins(
             runId: $runId,
@@ -146,15 +155,18 @@ class DurableRecoveryCoordinator
             limit: $limit,
             graceSeconds: (int) $this->config->get('swarm.durable.recovery.grace_seconds', 300),
         );
+        $this->stopIfTransactionEnded($inTransaction, 'selecting waiting joins');
 
         // Runs this pass failed, tried to fail, or skipped — never released to a join:
         // kept out of the redispatched set.
         $failedJoinRunIds = [];
 
         foreach ([...$strandedJoins, ...$waitingJoins] as $run) {
-            if (! $this->settleWaitingJoin($run, $failParentFromBranches)) {
+            if (! $this->settleWaitingJoin($run, $failParentFromBranches, $inTransaction)) {
                 $failedJoinRunIds[] = (string) $run['run_id'];
             }
+
+            $this->stopIfTransactionEnded($inTransaction, 'settling a waiting join', (string) $run['run_id']);
         }
 
         $queuedResumes = $this->durableRuns->recoverableQueuedResumes(
@@ -424,11 +436,14 @@ class DurableRecoveryCoordinator
      * Put back at their parallel boundary the queued-hierarchical runs a pre-upgrade
      * wait closer stranded `pending` there (#615), and return them as they now are.
      * Only the bundled persistence can: it alone can select and lock that shape. One
-     * run that cannot be repaired is reported and skipped; the sweep goes on.
+     * run that cannot be repaired is reported and skipped; the sweep goes on, unless the
+     * application's transaction has ended ($inTransaction: one was open when they began).
      *
      * @return array<int, array<string, mixed>>
+     *
+     * @throws Throwable when the application's transaction has ended
      */
-    protected function repairStrandedQueuedHierarchicalJoins(?string $runId, ?string $swarmClass, int $limit, int $graceSeconds): array
+    protected function repairStrandedQueuedHierarchicalJoins(?string $runId, ?string $swarmClass, int $limit, int $graceSeconds, bool $inTransaction = false): array
     {
         $store = $this->durableRuns;
 
@@ -441,6 +456,7 @@ class DurableRecoveryCoordinator
         try {
             $candidates = $store->strandedQueuedHierarchicalJoins($runId, $swarmClass, $limit, $graceSeconds);
         } catch (Throwable $exception) {
+            $this->stopIfTransactionEnded($inTransaction, 'selecting stranded joins', cause: $exception);
             $this->safeLog($this->logger, 'warning', 'laravel-swarm: could not select queued-hierarchical runs stranded at their parallel boundary during recovery; they are retried on the next sweep.', [
                 'exception' => $exception::class,
                 'message' => $exception->getMessage(),
@@ -454,6 +470,9 @@ class DurableRecoveryCoordinator
         foreach ($candidates as $candidate) {
             $candidateId = $candidate['run_id'];
 
+            // Checked before each run, so it covers however the one before it ended.
+            $this->stopIfTransactionEnded($inTransaction, 'repairing stranded joins');
+
             try {
                 $restored = $store->restoreStrandedQueuedHierarchicalJoin(
                     $candidateId,
@@ -462,6 +481,7 @@ class DurableRecoveryCoordinator
                 );
                 $run = $restored ? $store->find($candidateId) : null;
             } catch (Throwable $exception) {
+                $this->stopIfTransactionEnded($inTransaction, 'repairing a stranded join', $candidateId, $exception);
                 $this->safeLog($this->logger, 'warning', 'laravel-swarm: skipping a queued-hierarchical run stranded at its parallel boundary during recovery; it is retried on the next sweep.', [
                     'run_id' => $candidateId,
                     'swarm_class' => $candidate['swarm_class'],
@@ -495,8 +515,10 @@ class DurableRecoveryCoordinator
      *
      * @param  array<string, mixed>  $run
      * @param  callable(array<string, mixed>, RunContext, int): void  $failParentFromBranches
+     *
+     * @throws Throwable when $inTransaction and the failure has ended the application's transaction
      */
-    protected function settleWaitingJoin(array $run, callable $failParentFromBranches): bool
+    protected function settleWaitingJoin(array $run, callable $failParentFromBranches, bool $inTransaction = false): bool
     {
         $released = false;
 
@@ -535,6 +557,10 @@ class DurableRecoveryCoordinator
                 $this->durableRuns->markRecoveryDispatched($run['run_id']);
             }
         } catch (Throwable $exception) {
+            // A release made inside a transaction that has since ended is gone with it, so
+            // this comes before the released case below.
+            $this->stopIfTransactionEnded($inTransaction, 'settling a waiting join', (string) $run['run_id'], $exception);
+
             if ($released) {
                 // The release and its continuation's outbox row already committed, so
                 // the run was recovered: swarm:relay (or an eager push) delivers it.
@@ -567,6 +593,33 @@ class DurableRecoveryCoordinator
     }
 
     /**
+     * Stop the sweep when the application's transaction was open as the join phases began
+     * ($inTransaction) and the database now reports it ended: every later write would commit
+     * on its own. Rethrows $cause, the failure as the step raised it, so the application's own
+     * transaction handling sees it. Without a cause the loss was hidden from recovery (a
+     * listener or a logger on the same connection caught it), and a SwarmException says so.
+     *
+     * @throws Throwable
+     */
+    private function stopIfTransactionEnded(bool $inTransaction, string $step, ?string $runId = null, ?Throwable $cause = null): void
+    {
+        if (! $inTransaction || ApplicationTransactionBoundary::isOpen($this->connection) !== false) {
+            return;
+        }
+
+        $failure = $cause ?? new SwarmException('The application transaction ended while durable recovery was running inside it, and the failure that ended it did not reach recovery. Recovery stopped. Roll that transaction back and run it again.');
+
+        $this->safeLog($this->logger, 'warning', 'laravel-swarm: the application transaction ended while recovery was running inside it; recovery stops and rethrows the failure: do not commit that transaction.', [
+            'step' => $step,
+            'run_id' => $runId,
+            'exception' => $failure::class,
+            'message' => $failure->getMessage(),
+        ]);
+
+        throw $failure;
+    }
+
+    /**
      * Close a timed-out wait and publish its outcome to the context and history in one
      * transaction. Returns the updated run, or null if no due wait was closed or
      * this method logged and skipped a failure.
@@ -582,8 +635,8 @@ class DurableRecoveryCoordinator
      * The same log-and-skip behavior applies outside an application transaction.
      *
      * Overrides must preserve these return, logging and exception semantics.
-     * #739 tracks the earlier join paths. Share the rollback-failure check if
-     * those paths adopt the same rule.
+     * The join phases before it have no savepoint per step: stopIfTransactionEnded()
+     * asks the database whether the transaction is still open instead (#739).
      *
      * @param  array<string, mixed>  $wait
      * @return array<string, mixed>|null

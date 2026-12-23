@@ -976,7 +976,9 @@ double dispatch is safe.
 Inside an application transaction, `recover()` stops and rethrows the
 wait-timeout close failure if rollback to the closer's own savepoint fails.
 An InnoDB deadlock can remove the whole transaction. Application code can
-also remove the savepoint while the transaction stays open. A retry of the
+also remove the savepoint while the transaction stays open. The join steps that
+run earlier in the sweep stop and rethrow when the transaction itself has ended
+(#739). A retry of the
 outermost transaction can repeat effects that occurred before rollback. See
 [Timeouts](durable-waits-and-signals.md#timeouts).
 

@@ -593,8 +593,33 @@ savepoint, so recovery rethrows the close failure. Recovery also rethrows when
 the savepoint is gone for another reason, such as your own code rolling back to
 an older savepoint while the close fails.
 
-This covers the wait-timeout part of the sweep. The existing catches in the earlier join repair and settlement paths still log
-and continue. Their handling of a lost transaction is tracked in #739.
+The join steps, which run earlier in the same sweep (putting a stranded queued
+hierarchical run back at its boundary, then releasing or failing each run that
+waits at its join), stop too when the database has ended your transaction
+(#739). After each step `recover()` asks the database whether the transaction is
+still open; it takes no savepoint for this and changes nothing in a transaction
+that is. If it has ended, recovery logs one warning, starting "laravel-swarm: the
+application transaction ended while recovery was running inside it", and rethrows
+the failure the step raised. Four things differ from a wait-timeout close:
+
+- A step whose failure leaves your transaction open is logged and skipped. On
+  Postgres an error in a step without its own savepoint, such as the first write
+  that fails a run or recovery's own bookkeeping, leaves the transaction open but
+  aborted: recovery's next query then throws SQLSTATE 25P02, which Laravel does
+  not retry. Roll back and run it again.
+- An error from the query that selects the waiting runs is not caught, inside a
+  transaction or outside one. It reaches you directly, as the database raised it,
+  and recovery logs neither warning.
+- If something on the same connection hid the failure from recovery, such as a
+  listener that caught it, recovery still stops after that step, but throws a
+  `SwarmException` instead. Laravel does not retry that one automatically. What
+  the step wrote between the loss and the check has already been committed.
+- Failing a run dispatches `SwarmFailed` at once, and `SwarmChildFailed` when the
+  run is a child swarm. If the transaction is lost after that, the retry fails the
+  run again and dispatches them again, so make your listeners on both idempotent.
+
+SQL Server is not checked. On any database, a transaction that is replaced by a
+new one within the same step is not noticed.
 
 ## Edge Cases
 

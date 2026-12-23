@@ -53,13 +53,15 @@ class DurableSwarmOperator implements SwarmOperator
     }
 
     /**
-     * See SwarmOperator::recover(): inside an application transaction, a wait-timeout
-     * close whose savepoint cannot be rolled back is rethrown.
+     * See SwarmOperator::recover(): inside an application transaction, a join step that
+     * loses it is rethrown, and so is a wait-timeout close whose savepoint cannot be
+     * rolled back.
      *
      * @return array<int, string>
      *
-     * @throws \Throwable when a wait-timeout close fails inside an application transaction
-     *                    and its savepoint cannot be rolled back
+     * @throws \Throwable when a join step loses the application's transaction, or a
+     *                    wait-timeout close inside it fails and its savepoint cannot be
+     *                    rolled back
      */
     public function recover(?string $runId = null, ?string $swarmClass = null, int $limit = 50): array
     {

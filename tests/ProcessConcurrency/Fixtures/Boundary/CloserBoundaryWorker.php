@@ -316,7 +316,7 @@ final class CloserBoundaryWorker
         ];
     }
 
-    private static function boot(bool $legacy): RecordingLogger
+    public static function boot(bool $legacy): RecordingLogger
     {
         if ($legacy) {
             LegacyNestedRollbackMySqlConnection::install();
@@ -352,7 +352,7 @@ final class CloserBoundaryWorker
      *
      * @return list<array{class: string, sqlstate: ?string, driver_code: mixed, message: string}>
      */
-    private static function describe(Throwable $e): array
+    public static function describe(Throwable $e): array
     {
         $chain = [];
 
