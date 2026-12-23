@@ -36,5 +36,7 @@ final readonly class QueueHierarchicalParallelBoundary
         public array $parallelGroups,
         public array $nodeOutputs,
         public string $coordinatorClass,
+        /** The run's first fan-out, reached from the start of its plan: nothing of it is saved yet. */
+        public bool $firstFanOut = false,
     ) {}
 }

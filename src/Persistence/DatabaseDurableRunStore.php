@@ -1877,7 +1877,8 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             ->join($historyTable.' as histories', 'runs.run_id', '=', 'histories.run_id')
             ->where('runs.coordination_profile', CoordinationProfile::QueueHierarchicalParallel->value)
             ->whereNull('runs.finished_at')
-            // Only a run still released to its join: the continuation lease is taken only
+            // Only a run still released to its join, or at index 0 (below): the
+            // continuation lease is taken only
             // while the durable row is 'pending', so redispatching any other run would be a
             // resume that is refused, sweep after sweep. A run whose durable row moved on
             // (a wait opened, paused) is continued by its own release or resume().
@@ -1885,6 +1886,14 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             ->where('histories.status', 'running')
             ->whereNotNull('histories.leased_until')
             ->where('histories.leased_until', '<', $threshold)
+            // At index 0 the first fan-out was never saved (#756), and its worker may still
+            // hold the durable lease it took to save it: step_timeout can outlast the queue
+            // lease. The continuation is refused until that lease is past.
+            ->where(function ($query) use ($now): void {
+                $query->where('runs.next_step_index', '>', 0)
+                    ->orWhereNull('runs.leased_until')
+                    ->orWhere('runs.leased_until', '<', $now);
+            })
             ->orderBy('histories.leased_until')
             ->limit($limit)
             ->select([

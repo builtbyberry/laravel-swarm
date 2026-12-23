@@ -9,6 +9,11 @@ final class QueuedRunAcquisition
     private function __construct(
         public readonly string $outcome,
         public readonly ?string $executionToken = null,
+        /**
+         * The continuation may replay a first parallel group that was never saved (#756).
+         * Only the store can know: it decided this from the durable row it locked.
+         */
+        public readonly bool $replaysFirstFanOut = false,
     ) {}
 
     public static function fresh(string $executionToken): self
@@ -16,9 +21,9 @@ final class QueuedRunAcquisition
         return new self('fresh', $executionToken);
     }
 
-    public static function reclaimed(string $executionToken): self
+    public static function reclaimed(string $executionToken, bool $replaysFirstFanOut = false): self
     {
-        return new self('reclaimed', $executionToken);
+        return new self('reclaimed', $executionToken, $replaysFirstFanOut);
     }
 
     public static function duplicateRunning(): self
@@ -27,9 +32,9 @@ final class QueuedRunAcquisition
     }
 
     /**
-     * A queued-hierarchical continuation whose run is not released to its join: its
-     * durable row is still waiting at a boundary, paused or finished. Nothing was taken
-     * and the history row was left as it was.
+     * A queued-hierarchical continuation that may not start: its durable row is still
+     * waiting at a boundary, paused or finished, or is at step index 0 under a live
+     * durable lease. Nothing was taken and the history row was left as it was.
      */
     public static function notReleased(): self
     {

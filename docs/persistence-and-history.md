@@ -267,7 +267,8 @@ fields while the primary history row is `waiting` and sets metadata
 `queue_hierarchical_waiting_parallel` until branches join; continuation uses
 `acquireQueuedRunContinuationLease` before `ResumeQueuedHierarchicalSwarm` runs.
 That lease is taken only while the run's durable coordination row is `pending`,
-that is, released to its join; any other delivery is a stray or a duplicate and
+that is, released to its join, or not yet past its first parallel group (then only
+once that row's own lease has expired); any other delivery is a stray or a duplicate and
 does nothing. See the
 [troubleshooting checklist](hierarchical-routing.md#troubleshooting-stuck-coordinated-queue-runs).
 

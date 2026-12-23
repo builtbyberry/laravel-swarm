@@ -222,7 +222,9 @@ interface DurableRunStore
      * continuation lease. That lease lives on the run-history row (status flips to
      * 'running' with a stamped leased_until) while the durable run stays 'pending',
      * so this joins the unfinished QueueHierarchicalParallel durable run to its
-     * history row that is 'running' with a lease expired past the grace window.
+     * history row that is 'running' with a lease expired past the grace window. A run
+     * still at step index 0 is returned only once its own durable leased_until is null or
+     * past (#756): its worker may still be saving its first parallel group.
      *
      * @return array<int, array<string, mixed>>
      */

@@ -672,6 +672,37 @@ parameter, `bool $inTransaction = false`. See
 
 There is no migration and no setting.
 
+### A queued hierarchical run is recovered when its first fan-out was not saved (#756)
+
+This applies to `queue()` runs with hierarchical `multi_worker` coordination. When the
+worker died, or lost its lease, while the run's first parallel group was being saved,
+`swarm:recover` used to fail the run. It now continues it from the stored route plan.
+
+- **Which workers run again.** The workers before the first parallel group, once more for
+  each recovery at this point. A plan with one worker before the group calls it twice when
+  the first fan-out is lost once. The coordinator is not called again, and this recovery
+  does not repeat the branches. If a tool of a worker before the group has side effects, make it idempotent.
+- **What still fails.** An ordinary error that rolls the first fan-out back, such as a
+  lock-wait timeout or an exception from your branch routing, fails the run with that error,
+  as before. A recovery that hits one fails the run too, and so does an error from a worker
+  that runs again, such as a provider error or the swarm timeout.
+- **When it is recovered.** After the run's queue lease and
+  `swarm.durable.recovery.grace_seconds`, and not before the durable lease taken to save the
+  group (`swarm.durable.step_timeout`) has passed. There is no limit on these recoveries: if
+  the workers before the group need longer than the resume job's timeout
+  (`swarm.durable.step_timeout` plus `swarm.durable.job.timeout_margin_seconds`), raise the
+  first. `php artisan swarm:cancel <run-id>` stops a run that keeps being recovered.
+- **Runs stranded before you upgraded** are recovered as well. One whose durable record has
+  no route plan, because its worker died between writing the two, still fails; the two are
+  now written together.
+- **A custom run history store** that extends `DatabaseRunHistoryStore` and builds its own
+  `QueuedRunAcquisition` must pass `reclaimed($token, replaysFirstFanOut: true)` to allow
+  this, as `ClaimsQueuedRunExecution` describes. Without it no worker is called and the
+  resume job throws. The run stays `running` and is tried again on later sweeps until you
+  fix the store or cancel the run.
+- **During a rolling deploy** a resume handled by a worker still on the old code fails such a
+  run, as before. Replace all workers together.
+
 ### A wait opened too early on a queued hierarchical run is refused (#740)
 
 This concerns a hierarchical swarm run with `queue()` while

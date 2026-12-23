@@ -10,6 +10,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableCitationEvidence;
 use BuiltByBerry\LaravelSwarm\Enums\CoordinationProfile;
 use BuiltByBerry\LaravelSwarm\Enums\ExecutionMode;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
+use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
@@ -72,7 +73,9 @@ class QueuedHierarchicalDurableCoordinator
         $existing = $this->durableRuns->find($runId);
 
         if ($existing === null) {
-            $this->durableRuns->create([
+            // The row and its route plan are two writes. Recovery replays from that plan, so
+            // neither is ever seen without the other (#756).
+            $this->connection->transaction(fn () => $this->durableRuns->create([
                 'run_id' => $runId,
                 'swarm_class' => $swarm::class,
                 'topology' => Topology::Hierarchical->value,
@@ -102,13 +105,25 @@ class QueuedHierarchicalDurableCoordinator
                 'queue_connection' => $queueConnection,
                 'queue_name' => $queueName,
                 'finished_at' => null,
-            ]);
+            ]));
         } elseif (($existing['coordination_profile'] ?? CoordinationProfile::StepDurable->value) !== CoordinationProfile::QueueHierarchicalParallel->value) {
             throw new SwarmException("Swarm run [{$runId}] already has a durable record that is not queued hierarchical coordination.");
         }
 
         $runRow = $this->runs->requireRun($runId);
-        $token = $this->durableRuns->acquireLease($runId, (int) $runRow['next_step_index'], $this->runs->validateStepTimeoutSeconds((int) $runRow['step_timeout_seconds']));
+        // A first fan-out is saved at index 0 or not at all: a worker whose run was recovered
+        // and moved on must not take the lease of a later step.
+        $stepIndex = $boundary->firstFanOut ? 0 : (int) $runRow['next_step_index'];
+
+        try {
+            $token = $this->durableRuns->acquireLease($runId, $stepIndex, $this->runs->validateStepTimeoutSeconds((int) $runRow['step_timeout_seconds']));
+        } catch (LostDurableLeaseException $exception) {
+            throw $boundary->firstFanOut ? $this->lostFirstFanOut($runId, $exception) : $exception;
+        }
+
+        if ($token === null && $boundary->firstFanOut) {
+            throw $this->lostFirstFanOut($runId);
+        }
 
         if ($token === null) {
             throw new SwarmException("Unable to acquire coordination lease for queued hierarchical run [{$runId}].");
@@ -119,9 +134,14 @@ class QueuedHierarchicalDurableCoordinator
             $boundary->branchDefinitions,
         );
 
+        // A replayed first fan-out has no coordinator step in stepsSoFar, and still counts it.
+        $stepsSoFar = $boundary->firstFanOut
+            ? $boundary->nextStepIndexAfterJoin - count($boundary->branchDefinitions)
+            : count($boundary->stepsSoFar);
+
         $context
             ->mergeData([
-                'steps' => count($boundary->stepsSoFar),
+                'steps' => $stepsSoFar,
                 'hierarchical_node_outputs' => $boundary->nodeOutputs,
             ])
             ->mergeMetadata([
@@ -133,7 +153,7 @@ class QueuedHierarchicalDurableCoordinator
                 'executed_node_ids' => $boundary->executedNodeIds,
                 'executed_agent_classes' => $boundary->executedAgentClasses,
                 'parallel_groups' => $boundary->parallelGroups,
-                'executed_steps' => count($boundary->stepsSoFar),
+                'executed_steps' => $stepsSoFar,
                 'total_steps' => $boundary->totalSteps,
                 'usage' => $boundary->mergedUsage,
                 'execution_mode' => ExecutionMode::Queue->value,
@@ -209,8 +229,23 @@ class QueuedHierarchicalDurableCoordinator
         } catch (Throwable $exception) {
             $this->logFailedFanOut($runId, $swarm::class, $boundary->parentParallelNodeId, $exception, rolledBack: ! $written);
 
-            throw $exception;
+            throw $boundary->firstFanOut && $exception instanceof LostDurableLeaseException
+                ? $this->lostFirstFanOut($runId, $exception)
+                : $exception;
         }
+    }
+
+    /**
+     * Another worker has the durable lease of a first fan-out, or this one's expired. That is
+     * a lost run, not a failed one: swarm:recover replays it (#756), so the caller stops as it
+     * does when its queue lease is gone.
+     */
+    protected function lostFirstFanOut(string $runId, ?LostDurableLeaseException $exception = null): LostSwarmLeaseException
+    {
+        return new LostSwarmLeaseException(
+            "Queued swarm run [{$runId}] no longer owns the durable lease its first parallel group is saved under.",
+            previous: $exception,
+        );
     }
 
     /**
