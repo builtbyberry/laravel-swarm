@@ -10,6 +10,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\StoresDurableCitationEvidence;
 use BuiltByBerry\LaravelSwarm\Enums\CoordinationProfile;
 use BuiltByBerry\LaravelSwarm\Enums\ExecutionMode;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
+use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Runners\QueueHierarchicalParallelBoundary;
@@ -18,17 +19,22 @@ use BuiltByBerry\LaravelSwarm\Support\BranchWaitPayload;
 use BuiltByBerry\LaravelSwarm\Support\DurableCloserOutcomes;
 use BuiltByBerry\LaravelSwarm\Support\NativeInputManager;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use BuiltByBerry\LaravelSwarm\Support\SwarmExecutionState;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Database\Connection;
 use JsonException;
+use Psr\Log\LoggerInterface;
+use Throwable;
 
 /**
  * @internal
  */
 class QueuedHierarchicalDurableCoordinator
 {
+    use SafeReporting;
+
     public function __construct(
         protected ConfigRepository $config,
         protected DurableRunStore $durableRuns,
@@ -42,6 +48,8 @@ class QueuedHierarchicalDurableCoordinator
         protected Connection $connection,
         protected SwarmAttributeResolver $resolver,
         protected NativeInputManager $nativeInputs,
+        protected QueuedFanOutScope $fanOuts,
+        protected LoggerInterface $logger,
     ) {}
 
     public function enter(SwarmExecutionState $state, QueueHierarchicalParallelBoundary $boundary): void
@@ -132,7 +140,8 @@ class QueuedHierarchicalDurableCoordinator
                 'queue_hierarchical_waiting_parallel' => true,
             ]);
 
-        $this->connection->transaction(function () use ($runId, $token, $context, $boundary, $branches, $state): void {
+        $written = false;
+        $fanOut = function () use ($runId, $token, $context, $boundary, $branches, $state, &$written): void {
             $captured = $this->capture->activeContext($context);
             $this->durableRuns->waitForBranches($runId, new BranchWaitPayload(
                 executionToken: $token,
@@ -186,7 +195,38 @@ class QueuedHierarchicalDurableCoordinator
                 $queue = $branch['queue_name'] ?? $run['queue_name'];
                 $this->eager->enqueueBranch($runId, (string) $branch['branch_id'], $connection, $queue);
             }
-        });
+
+            $written = true;
+        };
+
+        try {
+            // The run is marked as fanning out while the callback runs, and no longer: the
+            // mark is gone before the commit and the after-commit callbacks.
+            $this->connection->transaction(fn () => $this->fanOuts->during($runId, $fanOut));
+        } catch (LostSwarmLeaseException $exception) {
+            // SwarmRunner stops on it, and logs it there.
+            throw $exception;
+        } catch (Throwable $exception) {
+            $this->logFailedFanOut($runId, $swarm::class, $boundary->parentParallelNodeId, $exception, rolledBack: ! $written);
+
+            throw $exception;
+        }
+    }
+
+    /**
+     * A signal sent from inside the fan-out can have been answered as accepted and then
+     * rolled back with it, and its sender has no other way to learn that (#740).
+     */
+    protected function logFailedFanOut(string $runId, string $swarmClass, string $nodeId, Throwable $exception, bool $rolledBack): void
+    {
+        $this->safeLog($this->logger, 'warning', $rolledBack
+            ? 'laravel-swarm: a queued hierarchical fan-out failed and was rolled back, with any wait opened or signal accepted inside it. Send again any signal that was sent from inside it.'
+            : 'laravel-swarm: a queued hierarchical fan-out reported an error after its writes were made, so it may have been saved. Check the run before sending again any signal that was sent from inside it.', [
+                'run_id' => $runId,
+                'swarm_class' => $swarmClass,
+                'node_id' => $nodeId,
+                'exception' => $exception::class,
+            ]);
     }
 
     /**

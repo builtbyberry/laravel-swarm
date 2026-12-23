@@ -641,6 +641,40 @@ the closer's savepoint, for example by rolling back to an older one. Outside a
 transaction nothing changes. The join phases of the sweep, which run before the wait
 timeouts, do not stop this way yet (#739). There is no migration and no setting.
 
+### A wait opened too early on a queued hierarchical run is refused (#740)
+
+This concerns a hierarchical swarm run with `queue()` while
+`swarm.queue.hierarchical_parallel.coordination` is `multi_worker`, on the bundled
+database store.
+
+**A new exception.** `DurableSwarmManager::wait()` and `dispatchChildSwarm()` now throw a
+`SwarmException` when they are called on such a run after its durable record is created and
+before its first parallel group is saved. The message says that the run's `first parallel
+group has not been saved yet, so nothing was written`. Before, the wait was created and the
+run then never moved again. Open the wait once the run is waiting on its branches. If your
+code makes the call from inside the run's own worker, such as in a query listener or a
+database hook, and does not catch the exception, the run fails.
+
+**A write inside the fan-out is kept.** A wait, signal, wait timeout or child swarm that your
+code makes in the same database transaction as the fan-out is now saved with it. Before, the
+fan-out was rolled back and the accepted signal was lost.
+
+**An accepted signal can still be lost in one case.** A signal accepted inside the fan-out's
+transaction goes with it if that transaction rolls back or its worker is killed before it
+commits. Send the signal again. A rollback is logged; a killed worker cannot log. A signal
+sent from anywhere else is not affected.
+
+**New warnings.** These were silent. If you alert on warnings, expect:
+
+- `a queued swarm worker lost the execution lease of its run and stopped`, from any swarm run
+  on a queue. `failure`, when present, names the error the worker could not record.
+- `a queued hierarchical fan-out failed and was rolled back`. The exception is still thrown.
+- `a queued hierarchical fan-out reported an error after its writes were made`. Check the run
+  before you send a signal again.
+
+Each carries `run_id`, `swarm_class` and the exception's class. There is no migration and no
+setting. A custom `DurableRunStore` should refuse the early wait in `createWait()` as well.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0

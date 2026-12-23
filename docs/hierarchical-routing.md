@@ -511,6 +511,8 @@ jobs with independent leases and a durable parent join. See
 [Durable Hierarchical Approval](../examples/durable-hierarchical-approval/README.md)
 for a durable branch fan-out example.
 
+**Before the first parallel group:** a coordinated `queue()` run gets its durable record just before its first parallel group is saved. If its worker dies between the two, the run is not resumed: it fails when it is picked up again, so dispatch it again. A wait or child swarm opened on the run in that window is refused; see [Durable waits and signals](durable-waits-and-signals.md#creating-a-wait-from-application-code).
+
 **Pause:** while a coordinated `queue()` run is `waiting` on parallel branches, `swarm:pause` / `DurableSwarmManager::pause()` may pause the coordination row (same durable runtime surface as hierarchical durable waits). Resume dispatches `ResumeQueuedHierarchicalSwarm` when the join is ready, matching durable waiting semantics.
 
 ### Troubleshooting stuck coordinated `queue()` runs

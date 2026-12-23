@@ -53,6 +53,7 @@ use BuiltByBerry\LaravelSwarm\Support\NativeInputManifest;
 use BuiltByBerry\LaravelSwarm\Support\PendingAgentRun;
 use BuiltByBerry\LaravelSwarm\Support\PendingSwarmRun;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use BuiltByBerry\LaravelSwarm\Support\SwarmExecutionState;
 use BuiltByBerry\LaravelSwarm\Support\SwarmPayloadLimits;
@@ -65,6 +66,7 @@ use Laravel\Ai\Attributes\WithoutBroadcasting;
 use Laravel\Ai\Contracts\Agent;
 use Laravel\Ai\Contracts\AgentInput;
 use Laravel\Ai\Messages\UserMessage;
+use Psr\Log\LoggerInterface;
 use Throwable;
 
 /**
@@ -82,6 +84,8 @@ use Throwable;
  */
 class SwarmRunner
 {
+    use SafeReporting;
+
     public function __construct(
         protected ConfigRepository $config,
         protected ContextStore $contextStore,
@@ -109,6 +113,7 @@ class SwarmRunner
         protected DispatchValidator $validator,
         protected LeaseManager $leases,
         protected NativeInputManager $nativeInputs,
+        protected LoggerInterface $logger,
     ) {}
 
     /**
@@ -320,7 +325,9 @@ class SwarmRunner
                 $this->nativeInputs->abandon($context);
             }
             throw $e;
-        } catch (LostSwarmLeaseException) {
+        } catch (LostSwarmLeaseException $lost) {
+            $this->logLostLease($context->runId, $swarm::class, $lost);
+
             return null;
         } catch (Throwable $exception) {
             if (! $historyStarted) {
@@ -345,7 +352,9 @@ class SwarmRunner
                             $contextTtl,
                         );
                     }
-                } catch (LostSwarmLeaseException) {
+                } catch (LostSwarmLeaseException $lost) {
+                    $this->logLostLease($context->runId, $swarm::class, $lost, $exception);
+
                     return null;
                 }
 
@@ -807,7 +816,9 @@ class SwarmRunner
             if ($this->durable->failQueueHierarchicalJoinIfPolicyFails($runId, $context)) {
                 return null;
             }
-        } catch (LostSwarmLeaseException|LostDurableLeaseException) {
+        } catch (LostSwarmLeaseException|LostDurableLeaseException $lost) {
+            $this->logLostLease($runId, $swarm::class, $lost);
+
             return null;
         }
 
@@ -831,7 +842,9 @@ class SwarmRunner
 
         try {
             $outcome = $this->hierarchical->continueQueuedAfterParallelJoin($state, $durableRun);
-        } catch (LostSwarmLeaseException) {
+        } catch (LostSwarmLeaseException $lost) {
+            $this->logLostLease($runId, $swarm::class, $lost);
+
             return null;
         } catch (Throwable $exception) {
             try {
@@ -851,8 +864,8 @@ class SwarmRunner
             // F-D1 guarantee for the deferral path: a reclaim never double-dispatches.
             try {
                 $this->durable->enterQueueHierarchicalParallelCoordination($state, $outcome);
-            } catch (LostSwarmLeaseException) {
-                return null;
+            } catch (LostSwarmLeaseException $lost) {
+                $this->logLostLease($runId, $swarm::class, $lost);
             }
 
             return null;
@@ -945,6 +958,21 @@ class SwarmRunner
     }
 
     /**
+     * A worker that no longer owns its run stops, and its job ends normally: this is the
+     * only trace of it (#740). $failure is the error the worker was recording as the run's
+     * failure when it found the lease gone.
+     */
+    protected function logLostLease(string $runId, string $swarmClass, Throwable $lost, ?Throwable $failure = null): void
+    {
+        $this->safeLog($this->logger, 'warning', 'laravel-swarm: a queued swarm worker lost the execution lease of its run and stopped; what it had not saved yet is not saved. If a signal was sent from inside this worker and the run does not show its outcome, send it again.', array_filter([
+            'run_id' => $runId,
+            'swarm_class' => $swarmClass,
+            'exception' => $lost::class,
+            'failure' => $failure !== null ? $failure::class : null,
+        ]));
+    }
+
+    /**
      * Normalize capture limits, persist terminal history, terminal context, and emit SwarmCompleted.
      *
      * @return SwarmResponse|null null when the queued execution lease was lost during completion.
@@ -971,7 +999,9 @@ class SwarmRunner
                     $this->historyStore->complete($context->runId, $capturedResponse, $contextTtl, $state->executionToken, $state->leaseSeconds);
                 },
             );
-        } catch (LostSwarmLeaseException) {
+        } catch (LostSwarmLeaseException $lost) {
+            $this->logLostLease($context->runId, $swarm::class, $lost);
+
             return null;
         }
 

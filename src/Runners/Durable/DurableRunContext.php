@@ -25,8 +25,8 @@ use Illuminate\Support\Carbon;
  *
  * This class is intentionally stateless — it delegates entirely to immutable
  * constructor dependencies (ConfigRepository, DurableRunStore, ContextStore,
- * DatabaseRunHistoryStore). It is safe to construct multiple times with the
- * same underlying services; all instances will behave identically.
+ * DatabaseRunHistoryStore, QueuedFanOutScope). It is safe to construct multiple
+ * times with the same underlying services; all instances will behave identically.
  *
  * Do NOT add mutable, run-scoped, or request-scoped fields here. Any such
  * addition would break the single-construction-path contract enforced by
@@ -42,6 +42,7 @@ class DurableRunContext
         protected DurableRunStore $durableRuns,
         protected ContextStore $contextStore,
         protected DatabaseRunHistoryStore $historyStore,
+        protected QueuedFanOutScope $fanOuts,
     ) {}
 
     /**
@@ -270,17 +271,25 @@ class DurableRunContext
      * What a wait opener or closer passes syncDurableState() as its lease. A step of the run
      * may be running, and its own history writes need the lease it holds (#638).
      *
-     * Null releases the history lease, as before, where keeping it would do harm. A
-     * queued-hierarchical run's lease is its coordination lease. Another store cannot hold
-     * the run at its checkpoint, so the run would go past the open wait once that commits;
-     * it repeats the step after the wait instead.
+     * Null releases the history lease, as before, where keeping it would do harm. Another
+     * store cannot hold the run at its checkpoint, so the run would go past the open wait
+     * once that commits; it repeats the step after the wait instead.
+     *
+     * A queued-hierarchical run's lease is its coordination lease. It is kept only for a
+     * publish nested in the run's own fan-out, whose last history write needs it and then
+     * clears it: released there, that write failed and the fan-out rolled back, taking the
+     * published wait or signal with it (#740). Everywhere else the release is what stops a
+     * worker that read the context before the publish from writing its older copy over it.
+     * The status alone does not tell the two apart: a run released to fail with waits still
+     * open is `waiting` again when one of them closes.
      *
      * @param  array<string, mixed>  $run
      */
     public function waitPublishLease(array $run): ?int
     {
-        $keeps = ! $this->isQueueHierarchicalParallel($run)
-            && $this->durableRuns instanceof DatabaseDurableRunStore;
+        $keeps = $this->durableRuns instanceof DatabaseDurableRunStore
+            && (! $this->isQueueHierarchicalParallel($run)
+                || ($run['status'] === 'waiting' && $this->fanOuts->contains((string) $run['run_id'])));
 
         return $keeps ? DatabaseRunHistoryStore::KEEP_STEP_LEASE : null;
     }
