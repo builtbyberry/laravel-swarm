@@ -2,9 +2,13 @@
 
 declare(strict_types=1);
 
+use BuiltByBerry\LaravelSwarm\Audit\Actor;
+use BuiltByBerry\LaravelSwarm\Audit\CaptureDecision;
 use BuiltByBerry\LaravelSwarm\Audit\SwarmAuditDispatcher;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
+use BuiltByBerry\LaravelSwarm\Contracts\MemoryCapturePolicy;
+use BuiltByBerry\LaravelSwarm\Contracts\MemoryStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmMemory;
@@ -301,6 +305,30 @@ test('a worker that runs again is not shown the output of the lost attempt (#756
         ->and(app(SwarmMemory::class)->get(MemoryScope::Run, $runId, 'brief'))->toBe('written by the application')
         ->and(FanOuts::row('swarm_run_histories', $runId)->status)->toBe('waiting');
 })->with(['default view' => false, 'transcript of step outputs' => true]);
+
+test('a capture policy that skips the reset does not leave the lost output in memory (#756)', function (): void {
+    $runId = Scenarios::plan();
+    Scenarios::strand($runId);
+    expect(app(SwarmMemory::class)->get(MemoryScope::Run, $runId, 'last_output'))->toBe('gathered 1');
+    Scenarios::recover($runId);
+    // The policy's answer changed after the lost attempt.
+    app()->instance(MemoryCapturePolicy::class, new class implements MemoryCapturePolicy
+    {
+        public function memory(MemoryScope $scope, string $key, ?RunContext $context = null, ?Actor $actor = null): CaptureDecision
+        {
+            return in_array($key, ['last_output', 'steps'], true) ? CaptureDecision::Skip : CaptureDecision::Full;
+        }
+    });
+    app()->forgetInstance(MemoryStore::class);
+    app()->forgetInstance(SwarmMemory::class);
+    FanOuts::rebuild();
+
+    FanOuts::resume($runId);
+
+    expect(firstFanOutCalls('researcher'))->toBe(2)
+        ->and(app(SwarmMemory::class)->get(MemoryScope::Run, $runId, 'last_output'))->toBeNull()
+        ->and(app(SwarmMemory::class)->get(MemoryScope::Run, $runId, 'steps'))->toBeNull();
+});
 
 test('a run cancelled after its recovery was claimed keeps its memory (#756)', function (): void {
     $runId = Scenarios::plan();

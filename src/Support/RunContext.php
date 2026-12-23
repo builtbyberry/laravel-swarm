@@ -740,7 +740,9 @@ class RunContext implements ArrayAccess
         }
 
         foreach (array_unique($keys) as $key) {
-            if ($key === 'hierarchical_node_outputs' || SwarmMemoryKeys::stepIndexOf($key) > 0) {
+            // last_output and steps are written again below, but a capture policy may skip that
+            // write, and a skipped write leaves the old entry in place.
+            if (in_array($key, ['last_output', 'steps', 'hierarchical_node_outputs'], true) || SwarmMemoryKeys::stepIndexOf($key) > 0) {
                 $this->offsetUnset($key);
             }
         }
