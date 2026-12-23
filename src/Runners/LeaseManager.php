@@ -57,7 +57,6 @@ class LeaseManager
             return;
         }
 
-        $failure = $this->capture->failureArray($exception);
         $held = $fresh['execution_token'] ?? null;
 
         // A replayed first fan-out that failed still has the durable lease taken to save it
@@ -66,7 +65,7 @@ class LeaseManager
         // has ended by now can be taken again below.
         if ((int) $fresh['next_step_index'] === 0 && is_string($held)) {
             try {
-                $this->durableRuns->markFailed($runId, $held, $failure);
+                $this->durableRuns->markFailed($runId, $held, $this->capture->failureArray($exception));
 
                 return;
             } catch (LostDurableLeaseException) {
@@ -79,7 +78,7 @@ class LeaseManager
             return;
         }
 
-        $this->durableRuns->markFailed($runId, $lease['token'], $failure);
+        $this->durableRuns->markFailed($runId, $lease['token'], $this->capture->failureArray($exception));
     }
 
     /**

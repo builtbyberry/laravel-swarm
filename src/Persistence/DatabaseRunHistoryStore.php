@@ -159,7 +159,8 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
         $executionToken = RunContext::newRunId();
 
         return $this->connection->transaction(function () use ($runId, $ttlSeconds, $leaseSeconds, $timestamp, $executionToken): QueuedRunAcquisition {
-            // The continuation runs only for a run its join has released: the durable
+            // The continuation runs only for a run its join has released (index 0 is
+            // decided below): the durable
             // coordination row is 'pending' from the release until the continuation's next
             // fan-out or its completion. Any other state — still 'waiting' at a boundary,
             // paused, terminal — means this delivery is a stray or a duplicate, and taking

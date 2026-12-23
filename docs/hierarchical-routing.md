@@ -519,6 +519,7 @@ for a durable branch fan-out example.
 - Usage, the step count and one-shot messages end as they do for a run that was not interrupted: the lost calls are not added to the run's usage.
 - A worker that runs again replaces its history step. Its step events and audit records are sent again, and with artifact capture on its artifact is stored again.
 - **There is no limit on these recoveries.** The resume job must finish the workers before the group within `swarm.durable.step_timeout` plus `swarm.durable.job.timeout_margin_seconds`; raise the first if they need longer. A `recovery_count` that keeps rising on the run's `swarm_durable_runs` row shows a repeat, and `php artisan swarm:cancel <run-id>` stops it.
+- **A cancel stops the next worker call.** A call that is already going out when the cancel lands may still be made, as in a run that was not interrupted.
 
 An ordinary error that rolls the group back, such as a lock-wait timeout or an exception from your branch routing, fails the run with that error, on the first attempt and on recovery alike. So does an error from a worker that runs again, such as a provider error or the swarm timeout. A worker that dies earlier, before the durable record exists, leaves nothing for `swarm:recover` to continue. If you raised `swarm.queue.tries`, a redelivered job may start the run over from the coordinator instead.
 
