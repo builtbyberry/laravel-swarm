@@ -37,6 +37,7 @@ use BuiltByBerry\LaravelSwarm\Jobs\InvokeNativeAgentSettingsSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeNativeInputSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeSwarm;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableSwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\QueuedSwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\StreamableSwarmResponse;
@@ -808,6 +809,31 @@ class SwarmRunner
 
         [$durableRun, $context] = $this->readQueuedHierarchicalContinuation($runId);
 
+        // At index 0 the first fan-out was never saved, and the workers before it are run
+        // again (#756). The claim decided that from the row it locked. This read is an
+        // ordinary one, and inside an application's older MySQL snapshot it can still show
+        // index 0 after the group was saved and joined: then no worker is called.
+        $replaysFirstFanOut = (int) $durableRun['next_step_index'] === 0;
+
+        if ($replaysFirstFanOut !== $acquisition->replaysFirstFanOut) {
+            throw new SwarmException("Swarm run [{$runId}] was read at step index [{$durableRun['next_step_index']}], which is not the state its continuation lease was taken in.");
+        }
+
+        // The replay writes under the lease only: its context is published by the fan-out, and
+        // ownership is checked again before each worker call, since a cancel can land there.
+        $assertOwned = null;
+
+        if ($replaysFirstFanOut) {
+            $history = $this->historyStore;
+
+            if (! $history instanceof DatabaseRunHistoryStore) {
+                throw new SwarmException("Swarm run [{$runId}] can only replay its first parallel group on the bundled database run history store.");
+            }
+
+            $token = (string) $acquisition->executionToken;
+            $assertOwned = static fn () => $history->assertQueuedLeaseHeld($runId, $token, $queueLeaseSeconds);
+        }
+
         // The join applies the durable parallel failure policy before anything runs past
         // it, as the step-durable join does. A join that must fail is failed through the
         // durable terminal path, and the job returns normally: a policy failure is final,
@@ -831,13 +857,15 @@ class SwarmRunner
             ttlSeconds: $contextTtl,
             leaseSeconds: $queueLeaseSeconds,
             executionToken: $acquisition->executionToken,
-            verifyOwnership: null,
+            verifyOwnership: $assertOwned,
             context: $context,
             contextStore: $this->contextStore,
             artifactRepository: $this->artifactRepository,
             historyStore: $this->historyStore,
             events: $this->events,
             queueHierarchicalParallelCoordination: 'multi_worker',
+            persistContext: $replaysFirstFanOut ? static fn (RunContext $context): null => null : null,
+            beforeInvocation: $assertOwned,
         );
 
         try {
@@ -866,6 +894,16 @@ class SwarmRunner
                 $this->durable->enterQueueHierarchicalParallelCoordination($state, $outcome);
             } catch (LostSwarmLeaseException $lost) {
                 $this->logLostLease($runId, $swarm::class, $lost);
+            } catch (Throwable $exception) {
+                // An ordinary error in a first fan-out fails the run, as on its first attempt.
+                // Left to recovery, one that always happens would call the workers before the
+                // group again on every sweep. A fan-out that was saved let the lease go, so an
+                // error after that records nothing here.
+                if ($replaysFirstFanOut) {
+                    $this->handleResumeFailure($state, $swarm, $topology, $context, $exception, $startedAt, $contextTtl, $runId);
+                }
+
+                throw $exception;
             }
 
             return null;

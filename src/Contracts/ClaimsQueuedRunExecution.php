@@ -22,6 +22,12 @@ interface ClaimsQueuedRunExecution
      * its join. Any other durable state (still `waiting` at a boundary, paused, terminal) means a stray or
      * duplicate resume: return a non-acquired outcome and leave the history row untouched, so the resume for
      * the actual release can still take it. Read the durable row with a lock, before the history row.
+     *
+     * A `pending` durable row still at step index 0 has no saved parallel group: its first fan-out rolled back
+     * or its worker died in it. Refuse it, writing nothing, while its durable lease is live. When an expired
+     * `running` history is reclaimed there, return `reclaimed($token, replaysFirstFanOut: true)`: the workers
+     * before the first group then run again from the stored route plan. Without that flag such a run is not
+     * replayed, and is selected for recovery again once the lease taken here has expired.
      */
     public function acquireQueuedRunContinuationLease(string $runId, int $ttlSeconds, int $leaseSeconds): QueuedRunAcquisition;
 }

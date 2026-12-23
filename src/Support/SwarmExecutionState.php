@@ -49,6 +49,13 @@ class SwarmExecutionState
          * @var (Closure(RunContext): mixed)|null
          */
         public readonly ?Closure $persistContext = null,
+        /**
+         * When set, called just before a hierarchical worker's agent is prompted, after the
+         * step's own events and snapshot. It throws to stop a worker that lost its run.
+         *
+         * @var (Closure(): mixed)|null
+         */
+        public readonly ?Closure $beforeInvocation = null,
     ) {
         $this->nativeSettingsAttempt = $nativeSettingsAttempt ?? new NativeAgentSettingsAttempt;
     }

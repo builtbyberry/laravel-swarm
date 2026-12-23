@@ -178,6 +178,15 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
                 return QueuedRunAcquisition::notReleased();
             }
 
+            // At index 0 no fan-out was ever saved: it rolled back, or its worker died in it
+            // (#756). While the durable lease taken for it is live, that worker may still be
+            // saving it, so nothing is taken.
+            $firstFanOut = $this->unsavedFirstFanOut($runId, $timestamp);
+
+            if ($firstFanOut === 'leased') {
+                return QueuedRunAcquisition::notReleased();
+            }
+
             /** @var object|null $record */
             $record = $this->table()->where('run_id', $runId)->lockForUpdate()->first();
 
@@ -218,7 +227,7 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
                     ]);
 
                 return $reclaimed === 1
-                    ? QueuedRunAcquisition::reclaimed($executionToken)
+                    ? QueuedRunAcquisition::reclaimed($executionToken, replaysFirstFanOut: $firstFanOut === 'free')
                     : QueuedRunAcquisition::duplicateRunning();
             }
 
@@ -1164,6 +1173,48 @@ class DatabaseRunHistoryStore implements ChecksCitationStorage, ChecksNativeStep
         return $run !== null
             && ($run->coordination_profile ?? null) === CoordinationProfile::QueueHierarchicalParallel->value
             && ($run->status ?? null) === 'pending';
+    }
+
+    /**
+     * Whether the run's first fan-out was never saved (its durable row is still at step
+     * index 0): 'leased' while the durable lease taken to save it is live, 'free' once it is
+     * not, null when a fan-out was saved. Call it only after
+     * {@see lockQueueHierarchicalRunReleasedToJoin()} has locked the row; it locks again so
+     * that the read is current and not an older MySQL snapshot. Expiry is compared in SQL, as
+     * DurableRunStore::acquireLease() compares it.
+     *
+     * @return 'leased'|'free'|null
+     */
+    private function unsavedFirstFanOut(string $runId, Carbon $now): ?string
+    {
+        $row = fn (): Builder => $this->connection
+            ->table((string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs'))
+            ->where('run_id', $runId)
+            ->where('next_step_index', 0)
+            ->whereNull('finished_at')
+            ->lockForUpdate();
+
+        if ($row()->first(['run_id']) === null) {
+            return null;
+        }
+
+        return $row()->where('leased_until', '>=', $now)->first(['run_id']) !== null ? 'leased' : 'free';
+    }
+
+    /**
+     * Throw unless $executionToken still holds the run's queue lease, and renew the lease.
+     * The replay of a first fan-out calls it before each worker call and each write that the
+     * token does not guard itself (#756).
+     *
+     * @internal
+     *
+     * @throws LostSwarmLeaseException
+     */
+    public function assertQueuedLeaseHeld(string $runId, string $executionToken, int $leaseSeconds): void
+    {
+        if ($this->update($runId, [], $executionToken, $leaseSeconds) === 0) {
+            throw new LostSwarmLeaseException("Queued swarm run [{$runId}] no longer owns the execution lease.");
+        }
     }
 
     protected function stepTable(): Builder
