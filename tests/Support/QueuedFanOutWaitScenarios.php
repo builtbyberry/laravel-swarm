@@ -64,7 +64,9 @@ final class QueuedFanOutWaitScenarios
             'signal, first fan-out' => ['signal', 1],
             'signal, second fan-out' => ['signal', 2],
             'timeout, first fan-out' => ['timeout', 1],
+            'timeout, second fan-out' => ['timeout', 2],
             'child, first fan-out' => ['child', 1],
+            'child, second fan-out' => ['child', 2],
         ];
     }
 
@@ -258,7 +260,7 @@ final class QueuedFanOutWaitScenarios
 
         $failure = self::thrownBy(static fn () => self::resume($runId));
 
-        expect($failure)->toBeInstanceOf(Throwable::class, 'the stray resume found unfinished branches')
+        expect($failure)->toBeInstanceOf(SwarmException::class, 'the stray resume found unfinished branches')
             ->and($closed)->toBeTrue('the signal landed under the stray worker')
             ->and($sender->getReturn())->toBeTrue('the signal was accepted');
 

@@ -130,14 +130,15 @@ in the released `pending` state. A running step-durable step can create its own
 wait, and ordinary pending step boundaries remain supported.
 
 A queued `multi_worker` hierarchical run can take a wait or a child swarm only once its
-first parallel group is saved. Between the creation of its durable record and that point,
-`wait()` and `dispatchChildSwarm()` throw `SwarmException` and write nothing (#740). Open the
-wait once the run is waiting on its branches.
+first parallel group is being saved. Between the creation of its durable record and the moment
+the run becomes `waiting`, `wait()` and `dispatchChildSwarm()` throw `SwarmException` and
+write nothing (#740). Open the wait once the run is waiting on its branches.
 
 A signal accepted inside the database transaction that saves a parallel group, for example
 from a query listener, is saved with the group. If that transaction rolls back, or its worker
-dies before it commits, the signal is lost although `signal()` answered that it was accepted.
-Send it again. A rollback logs a warning; a worker that was killed cannot.
+dies before it commits, the signal is lost although `signal()` answered that it was accepted,
+and so is the wait it closed. Open the wait again before you send the signal again; if the
+run failed, dispatch it again. A rollback logs a warning; a worker that was killed cannot.
 
 The database coordination uses committed reads. Internally, a creation epoch on
 the run detects a wait committed across the join's wait scan; no wait-row lock

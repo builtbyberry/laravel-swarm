@@ -656,24 +656,31 @@ code makes the call from inside the run's own worker, such as in a query listene
 database hook, and does not catch the exception, the run fails.
 
 **A write inside the fan-out is kept.** A wait, signal, wait timeout or child swarm that your
-code makes in the same database transaction as the fan-out is now saved with it. Before, the
-fan-out was rolled back and the accepted signal was lost.
+code makes in the same database transaction as the fan-out, once that transaction has put the
+run in `waiting`, is now saved with it. Before, the fan-out was rolled back and the accepted
+signal was lost. A wait opened earlier in that transaction is refused.
 
 **An accepted signal can still be lost in one case.** A signal accepted inside the fan-out's
 transaction goes with it if that transaction rolls back or its worker is killed before it
-commits. Send the signal again. A rollback is logged; a killed worker cannot log. A signal
-sent from anywhere else is not affected.
+commits, and so does the wait it closed. Sending the signal again is not enough: it is not
+accepted until the wait is open again. If the run failed, dispatch it again. If it is still
+active, open the wait again once the run is waiting on its branches, then send the signal. A
+rollback is logged; a killed worker cannot log. A signal sent from anywhere else is not
+affected.
 
 **New warnings.** These were silent. If you alert on warnings, expect:
 
-- `a queued swarm worker lost the execution lease of its run and stopped`, from any swarm run
-  on a queue. `failure`, when present, names the error the worker could not record.
+- `a queued swarm worker lost the execution lease of its run and stopped`, from a run
+  started with `queue()`. `failure`, when present, names the error the worker could not record.
+  Expect it too when you cancel a run while its worker is running.
 - `a queued hierarchical fan-out failed and was rolled back`. The exception is still thrown.
 - `a queued hierarchical fan-out reported an error after its writes were made`. Check the run
-  before you send a signal again.
+  before you repeat a wait or a signal.
 
 Each carries `run_id`, `swarm_class` and the exception's class. There is no migration and no
-setting. A custom `DurableRunStore` should refuse the early wait in `createWait()` as well.
+setting. A custom `DurableRunStore` should refuse the early wait in `createWait()` as well. A
+subclass of the bundled store that overrides `lockRunRow()` must also return
+`coordination_profile` from it.
 
 ## Upgrading to v0.29.0
 

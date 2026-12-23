@@ -916,7 +916,7 @@ class SwarmRunner
      * write terminal context, fail the coordination row, and emit SwarmFailed + audit.
      *
      * Re-raise is the caller's responsibility so the original exception still surfaces.
-     * Returns silently on LostSwarmLeaseException so the caller can decide to swallow.
+     * A lost lease is logged here, and nothing else is written.
      */
     protected function handleResumeFailure(
         SwarmExecutionState $state,
@@ -930,7 +930,9 @@ class SwarmRunner
     ): void {
         try {
             $this->historyStore->fail($context->runId, $exception, $contextTtl, $state->executionToken, $state->leaseSeconds);
-        } catch (LostSwarmLeaseException) {
+        } catch (LostSwarmLeaseException $lost) {
+            $this->logLostLease($runId, $swarm::class, $lost, $exception);
+
             return;
         }
 
@@ -958,13 +960,13 @@ class SwarmRunner
     }
 
     /**
-     * A worker that no longer owns its run stops, and its job ends normally: this is the
-     * only trace of it (#740). $failure is the error the worker was recording as the run's
+     * A worker that no longer owns its run stops, and its job usually ends normally: this
+     * is the only trace of it (#740). $failure is the error the worker was recording as the run's
      * failure when it found the lease gone.
      */
     protected function logLostLease(string $runId, string $swarmClass, Throwable $lost, ?Throwable $failure = null): void
     {
-        $this->safeLog($this->logger, 'warning', 'laravel-swarm: a queued swarm worker lost the execution lease of its run and stopped; what it had not saved yet is not saved. If a signal was sent from inside this worker and the run does not show its outcome, send it again.', array_filter([
+        $this->safeLog($this->logger, 'warning', 'laravel-swarm: a queued swarm worker lost the execution lease of its run and stopped; what it had not saved yet is not saved. If a wait was opened or a signal sent from inside this worker and the run does not show it, it was lost: open the wait again before sending the signal again.', array_filter([
             'run_id' => $runId,
             'swarm_class' => $swarmClass,
             'exception' => $lost::class,

@@ -133,14 +133,18 @@ test('a worker that lost its lease stops and says so once (#740)', function (str
             throw new DomainException('agent broke');
         }
 
-        if ($where === 'continuing after the join' && $calls === 2) {
+        if (in_array($where, ['continuing after the join', 'recording a failure after the join'], true) && $calls === 2) {
             Scenarios::takeLease((string) $runId);
+
+            if ($where === 'recording a failure after the join') {
+                throw new DomainException('agent broke');
+            }
         }
 
         return 'researcher-out';
     };
     $branch = static fn (): string => $where === 'the join policy' ? throw new DomainException('branch broke') : 'writer-out';
-    $runId = Scenarios::plan(loops: in_array($where, ['continuing after the join', 'a later fan-out'], true), worker: $worker, branch: $branch);
+    $runId = Scenarios::plan(loops: in_array($where, ['continuing after the join', 'recording a failure after the join', 'a later fan-out'], true), worker: $worker, branch: $branch);
     $take = static fn () => Scenarios::takeLease($runId);
 
     if ($where === 'the first fan-out') {
@@ -171,18 +175,25 @@ test('a worker that lost its lease stops and says so once (#740)', function (str
         };
 
         expect($this->logger->swarm)->toBe([]);
-        Scenarios::resume($runId);
+
+        if ($where === 'recording a failure after the join') {
+            expect(fn () => Scenarios::resume($runId))->toThrow(DomainException::class, 'agent broke');
+        } else {
+            Scenarios::resume($runId);
+        }
     }
 
     expect($this->logger->swarm)->toHaveCount(1)
         ->and($this->logger->swarm[0]['level'])->toBe('warning')
         ->and($this->logger->swarm[0]['message'])->toContain('lost the execution lease of its run and stopped')
         ->and($this->logger->swarm[0]['context']['run_id'])->toBe($runId)
+        ->and($this->logger->swarm[0]['context']['swarm_class'])->toBe(DB::table('swarm_run_histories')->where('run_id', $runId)->value('swarm_class'))
         ->and($this->logger->swarm[0]['context']['exception'])->toBe($lost)
         ->and($this->logger->swarm[0]['context']['failure'] ?? null)->toBe($failure);
 })->with([
     'the first fan-out' => ['the first fan-out', LostSwarmLeaseException::class],
     'recording a failure' => ['recording a failure', LostSwarmLeaseException::class, DomainException::class],
+    'recording a failure after the join' => ['recording a failure after the join', LostSwarmLeaseException::class, DomainException::class],
     'the join policy' => ['the join policy', LostDurableLeaseException::class],
     'continuing after the join' => ['continuing after the join', LostSwarmLeaseException::class],
     'a later fan-out' => ['a later fan-out', LostSwarmLeaseException::class],

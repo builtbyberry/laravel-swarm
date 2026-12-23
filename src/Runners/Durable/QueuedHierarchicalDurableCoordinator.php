@@ -220,8 +220,8 @@ class QueuedHierarchicalDurableCoordinator
     protected function logFailedFanOut(string $runId, string $swarmClass, string $nodeId, Throwable $exception, bool $rolledBack): void
     {
         $this->safeLog($this->logger, 'warning', $rolledBack
-            ? 'laravel-swarm: a queued hierarchical fan-out failed and was rolled back, with any wait opened or signal accepted inside it. Send again any signal that was sent from inside it.'
-            : 'laravel-swarm: a queued hierarchical fan-out reported an error after its writes were made, so it may have been saved. Check the run before sending again any signal that was sent from inside it.', [
+            ? 'laravel-swarm: a queued hierarchical fan-out failed and was rolled back, with any wait opened or signal accepted inside it. A signal sent again is accepted only once its wait is opened again.'
+            : 'laravel-swarm: a queued hierarchical fan-out reported an error after its writes were made, so it may have been saved. Check the run before repeating any wait or signal made inside it.', [
                 'run_id' => $runId,
                 'swarm_class' => $swarmClass,
                 'node_id' => $nodeId,

@@ -23,10 +23,11 @@ use Illuminate\Support\Carbon;
 /**
  * Shared context helper for the durable manager graph.
  *
- * This class is intentionally stateless — it delegates entirely to immutable
- * constructor dependencies (ConfigRepository, DurableRunStore, ContextStore,
- * DatabaseRunHistoryStore, QueuedFanOutScope). It is safe to construct multiple
- * times with the same underlying services; all instances will behave identically.
+ * This class holds no state of its own — it delegates entirely to its constructor
+ * dependencies (ConfigRepository, DurableRunStore, ContextStore,
+ * DatabaseRunHistoryStore, QueuedFanOutScope). QueuedFanOutScope is the one that
+ * changes: instances behave identically only when they share it, so take this class
+ * from the manager graph, never from the container.
  *
  * Do NOT add mutable, run-scoped, or request-scoped fields here. Any such
  * addition would break the single-construction-path contract enforced by
