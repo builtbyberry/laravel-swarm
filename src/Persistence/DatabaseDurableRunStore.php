@@ -2508,6 +2508,15 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         $this->connection->transaction(function () use ($runId, $name, $reason, $timeoutAt, $metadata, $timestamp): void {
             $run = $this->lockRunRow($runId);
 
+            // A queued-hierarchical run whose first fan-out has not been saved has no
+            // boundary a wait can hold it at: the wait would strand it, or be lost with
+            // the fan-out (#740). waitForBranches() moves the next index past zero.
+            if ($run !== null
+                && $run->coordination_profile === CoordinationProfile::QueueHierarchicalParallel->value
+                && (int) $run->next_step_index === 0) {
+                throw new SwarmException("Cannot create wait [{$name}] for durable run [{$runId}]: its first parallel group has not been saved yet, so nothing was written. Open the wait once the run is waiting on its branches.");
+            }
+
             // waitForBranches clears the step index and pins its parent node. A
             // release leaves those fields in place until markRunning starts the
             // next durable step. Decide from the locked row, never a branch read
@@ -3794,7 +3803,7 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
         /** @var object|null $run */
         $run = ($this->connection->getDriverName() === 'pgsql'
             ? $runQuery->lock('for no key update')
-            : $runQuery->lockForUpdate())->first(['status', 'current_node_id', 'current_step_index', 'next_step_index', 'route_cursor', 'wait_generation', 'open_wait_count', 'next_retry_at']);
+            : $runQuery->lockForUpdate())->first(['status', 'current_node_id', 'current_step_index', 'next_step_index', 'route_cursor', 'wait_generation', 'open_wait_count', 'next_retry_at', 'coordination_profile']);
 
         return $run;
     }

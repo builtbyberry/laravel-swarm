@@ -511,6 +511,8 @@ jobs with independent leases and a durable parent join. See
 [Durable Hierarchical Approval](../examples/durable-hierarchical-approval/README.md)
 for a durable branch fan-out example.
 
+**Before the first parallel group:** a coordinated `queue()` run gets its durable record just before its first parallel group is saved. If its worker dies between the two, `php artisan swarm:recover` cannot continue the run and fails it; dispatch it again after that. If you raised `swarm.queue.tries`, a redelivered job may start it over instead, so check its status first. A wait or child swarm opened on the run in that window is refused; see [Durable waits and signals](durable-waits-and-signals.md#creating-a-wait-from-application-code).
+
 **Pause:** while a coordinated `queue()` run is `waiting` on parallel branches, `swarm:pause` / `DurableSwarmManager::pause()` may pause the coordination row (same durable runtime surface as hierarchical durable waits). Resume dispatches `ResumeQueuedHierarchicalSwarm` when the join is ready, matching durable waiting semantics.
 
 ### Troubleshooting stuck coordinated `queue()` runs
@@ -521,6 +523,10 @@ Use this checklist when a run stays `waiting` longer than expected:
 2. **Durable coordination row:** Inspect `swarm_durable_runs` for the run ID—check `coordination_profile` (queue hierarchical parallel), `status`, `current_node_id`, and `next_step_index`.
 3. **Branches:** Inspect `swarm_durable_branches` for the same run ID—each branch should move to a terminal state (`completed`, `failed`, or `cancelled`) before the primary run can join and dispatch `ResumeQueuedHierarchicalSwarm`.
 4. **Expected flow:** `running` → `waiting` at the parallel node while branches execute → resume job → `completed` or terminal failure. If branches finished but the parent never resumed, run `php artisan swarm:recover` on a schedule (same guidance as durable hierarchical joins); recovery releases stale waiting joins when branch rows are already terminal.
+5. **Warnings:** Search the log for the run ID (`run_id`). These warnings were added in v0.30.0 (#740):
+   - `a queued hierarchical fan-out failed and was rolled back`: nothing from that fan-out was saved. If the run failed, dispatch it again.
+   - `a queued hierarchical fan-out reported an error after its writes were made`: it may have been saved. Check the run and its branches before you repeat anything.
+   - `a queued swarm worker lost the execution lease of its run and stopped`: another worker took the run over, or it was cancelled or changed from outside. Check the run's status; a run you cancelled needs nothing.
 
 `php artisan swarm:status` and `php artisan swarm:history` include a **Phase** column: coordinated parallel waits show `parallel_join` while other rows show `—`.
 
