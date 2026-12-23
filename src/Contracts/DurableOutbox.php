@@ -52,8 +52,9 @@ interface DurableOutbox
      *   - skipped:    entries permanently invalid (unknown dispatch_type, unknown
      *                 queue_connection, or malformed payload). Delete without dispatch while the claim is still owned.
      *                 Each is reported via report() so it surfaces in the error tracker.
-     *   - failed:     entries that could not be dispatched due to a transient error
-     *                 (queue driver unavailable, network blip, etc.). These are NOT deleted;
+     *   - failed:     valid entries whose dispatch threw: a transient error (queue driver
+     *                 unavailable, network blip, etc.), or a job, queue listener or payload
+     *                 hook that threw while the push ran the job inline. These are NOT deleted;
      *                 they retain reserved_at and are re-claimable after the reservation
      *                 timeout. Each is reported via report() so the outage is visible.
      *   - claimed:    total rows atomically reserved in phase 1 of this drain call.

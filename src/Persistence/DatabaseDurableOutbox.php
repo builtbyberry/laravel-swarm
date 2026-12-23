@@ -8,6 +8,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
 use BuiltByBerry\LaravelSwarm\Enums\DurableDispatchType;
 use BuiltByBerry\LaravelSwarm\Enums\RelayLane;
 use BuiltByBerry\LaravelSwarm\Exceptions\DeferredIsolationUnsupportedException;
+use BuiltByBerry\LaravelSwarm\Persistence\Exceptions\InvalidOutboxEntryException;
 use BuiltByBerry\LaravelSwarm\Responses\DrainResult;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableJobDispatcher;
 use BuiltByBerry\LaravelSwarm\Support\DeferredIsolationProbe;
@@ -28,7 +29,6 @@ use Illuminate\Support\Defer\DeferredCallbackCollection;
 use ReflectionFunction;
 use RuntimeException;
 use Throwable;
-use UnexpectedValueException;
 
 /**
  * @internal
@@ -172,10 +172,13 @@ class DatabaseDurableOutbox implements DurableOutbox
         //   a) Success       — dispatched to queue (a deferred push run in this cycle),
         //                      ID collected for batched delete, $dispatched++
         //   b) Invalid entry — permanently corrupt (unknown type, unknown queue_connection,
-        //                      or malformed/missing payload fields); deleted immediately,
-        //                      reported to the error handler, $skipped++
-        //   c) Transient err — queue driver unavailable etc.; entry retains reserved_at and
-        //                      becomes re-claimable after the reservation timeout expires, $failed++
+        //                      or malformed/missing payload fields), named by the
+        //                      InvalidOutboxEntryException only the row validation throws;
+        //                      deleted immediately, reported to the error handler, $skipped++
+        //   c) Transient err — any other throw: queue driver unavailable, or a job, queue
+        //                      listener or payload hook that throws during an inline push;
+        //                      entry retains reserved_at and becomes re-claimable after the
+        //                      reservation timeout expires, $failed++
         //   d) Unsafe deferred delivery — the relay cannot identify or isolate the callback
         //                      a deferred push returned: earlier successes are deleted under
         //                      their fence, this and later rows keep their reservations, and
@@ -207,7 +210,7 @@ class DatabaseDurableOutbox implements DurableOutbox
 
             try {
                 $result = $this->dispatchEntry($entry, $jobs, $queues);
-            } catch (UnexpectedValueException $e) {
+            } catch (InvalidOutboxEntryException $e) {
                 // Permanently invalid entry — cannot succeed on retry. Delete it to
                 // prevent it from clogging the outbox indefinitely, and route it through
                 // the application error handler so it appears in Sentry / logs.
@@ -387,8 +390,8 @@ class DatabaseDurableOutbox implements DurableOutbox
      * @param  DurableJobDispatcher  $jobs  The dispatcher this drain builds its jobs with; see DurableJobDispatcher::forDrain().
      * @param  QueueManager|null  $queues  The current application's queue manager, read once per drain.
      *
-     * @throws UnexpectedValueException For permanently invalid entries: unknown dispatch_type,
-     *                                  unknown queue_connection, or malformed/missing payload fields.
+     * @throws InvalidOutboxEntryException For permanently invalid entries: unknown dispatch_type,
+     *                                     unknown queue_connection, or malformed/missing payload fields.
      */
     protected function dispatchEntry(object $entry, DurableJobDispatcher $jobs, ?QueueManager $queues): mixed
     {
@@ -397,7 +400,7 @@ class DatabaseDurableOutbox implements DurableOutbox
         // Name it explicitly rather than letting it fall through to the generic
         // "unknown dispatch_type" message below.
         if ($entry->dispatch_type === RelayLane::Audit->value) {
-            throw new UnexpectedValueException(
+            throw new InvalidOutboxEntryException(
                 "Audit dispatch type [{$entry->dispatch_type}] for entry [{$entry->id}] was routed to the durable outbox; "
                 .'audit records belong in the swarm_audit_outbox table and are drained by AuditOutbox.'
             );
@@ -406,7 +409,7 @@ class DatabaseDurableOutbox implements DurableOutbox
         $type = DurableDispatchType::tryFrom($entry->dispatch_type);
 
         if ($type === null) {
-            throw new UnexpectedValueException(
+            throw new InvalidOutboxEntryException(
                 "Unknown outbox dispatch_type [{$entry->dispatch_type}] for entry [{$entry->id}]."
             );
         }
@@ -416,7 +419,7 @@ class DatabaseDurableOutbox implements DurableOutbox
                 ? json_decode($entry->payload, true, 512, JSON_THROW_ON_ERROR)
                 : (array) $entry->payload;
         } catch (\JsonException) {
-            throw new UnexpectedValueException(
+            throw new InvalidOutboxEntryException(
                 "Invalid JSON payload for outbox entry [{$entry->id}] (type: {$entry->dispatch_type})."
             );
         }
@@ -424,7 +427,7 @@ class DatabaseDurableOutbox implements DurableOutbox
         if (! is_array($payload)) {
             // is_array() catches valid-but-non-object JSON (e.g. the literal "null") that
             // json_decode succeeds on but cannot be used as an associative payload array.
-            throw new UnexpectedValueException(
+            throw new InvalidOutboxEntryException(
                 "Invalid JSON payload for outbox entry [{$entry->id}] (type: {$entry->dispatch_type})."
             );
         }
@@ -437,7 +440,7 @@ class DatabaseDurableOutbox implements DurableOutbox
         $storedConnection = $entry->queue_connection === null ? null : (string) $entry->queue_connection;
 
         if (QueueConnectionName::unresolvable($storedConnection, Container::getInstance()->make('config'), $queues)) {
-            throw new UnexpectedValueException(
+            throw new InvalidOutboxEntryException(
                 "Unknown queue_connection [{$entry->queue_connection}] for outbox entry [{$entry->id}]. "
                 .'Verify your queue.connections config matches what was stored when the run was dispatched.'
             );
@@ -473,12 +476,12 @@ class DatabaseDurableOutbox implements DurableOutbox
     /**
      * @param  array<string, mixed>  $payload
      *
-     * @throws UnexpectedValueException
+     * @throws InvalidOutboxEntryException
      */
     protected function extractStepIndex(int|string $entryId, array $payload): int
     {
         if (! array_key_exists('step_index', $payload)) {
-            throw new UnexpectedValueException(
+            throw new InvalidOutboxEntryException(
                 "Missing required payload field [step_index] for step outbox entry [{$entryId}]."
             );
         }
@@ -486,7 +489,7 @@ class DatabaseDurableOutbox implements DurableOutbox
         $value = $payload['step_index'];
 
         if (! is_int($value)) {
-            throw new UnexpectedValueException(
+            throw new InvalidOutboxEntryException(
                 "Invalid payload field [step_index] for step outbox entry [{$entryId}]: expected int, got "
                 .get_debug_type($value).'.'
             );
@@ -498,12 +501,12 @@ class DatabaseDurableOutbox implements DurableOutbox
     /**
      * @param  array<string, mixed>  $payload
      *
-     * @throws UnexpectedValueException
+     * @throws InvalidOutboxEntryException
      */
     protected function extractBranchId(int|string $entryId, array $payload): string
     {
         if (! array_key_exists('branch_id', $payload)) {
-            throw new UnexpectedValueException(
+            throw new InvalidOutboxEntryException(
                 "Missing required payload field [branch_id] for branch outbox entry [{$entryId}]."
             );
         }
@@ -511,7 +514,7 @@ class DatabaseDurableOutbox implements DurableOutbox
         $value = $payload['branch_id'];
 
         if (! is_string($value) || $value === '') {
-            throw new UnexpectedValueException(
+            throw new InvalidOutboxEntryException(
                 "Invalid payload field [branch_id] for branch outbox entry [{$entryId}]: expected non-empty string, got "
                 .(is_string($value) ? 'empty string' : get_debug_type($value)).'.'
             );

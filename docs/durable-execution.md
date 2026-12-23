@@ -1112,11 +1112,31 @@ Schedule::command('swarm:relay')->everyMinute()->withoutOverlapping(max(1, (int)
 
 **Exit codes:** `swarm:relay` exits 0 only when the outbox is genuinely clean —
 every claimed entry was dispatched or permanently removed. It exits 1 when entries
-could not be dispatched due to a transient error (queue driver unavailable). Those
-entries remain in the outbox and are re-claimed on the next relay run. Alert on
+could not be dispatched because the queue driver was unavailable, or because a job,
+queue listener or payload hook threw while the relay delivered them. Those entries
+remain in the outbox and can be re-claimed once their reservation is stale
+(`swarm.durable.relay.reservation_timeout_seconds`, default `60`). Alert on
 non-zero exit codes and cross-reference the `command.relay` audit event
-(`status: "transient_failure"`) to distinguish a queue outage from a hard error
+(`status: "transient_failure"`) to distinguish a failed dispatch from a hard error
 (`status: "error"`).
+
+**Which entries the relay deletes without delivering:** only those whose own row is
+invalid: an unknown `dispatch_type` or `queue_connection`, or a malformed or missing
+payload field. Each is reported and counted as skipped. An exception from anything
+else, whatever its type, keeps the row:
+
+- If the run has ended or its step has already advanced, the next delivery finds
+  nothing to do and the row is deleted.
+- If a listener, a payload hook or the queue driver always throws, or a queued
+  hierarchical resume always throws before it takes its lease, the row is delivered
+  again after each reservation timeout for as long as it keeps throwing. Fix the
+  reported error to clear it.
+- If an inline step's checkpoint rolls back, the step keeps its lease
+  (`swarm.durable.step_timeout`, default `300`). A delivery while the lease is held
+  finds nothing to do and the row is deleted, so the run then needs `swarm:recover`;
+  with the default timeouts this is the usual case. A delivery after the lease
+  expires can repeat the agent call, even when `swarm:recover` is off, until the run
+  reaches its deadline.
 
 **Clearing a backlog after a queue outage:** use `--drain-until-empty` to process
 all pending rows in a single invocation. Add `--max-attempts N` to retry through
