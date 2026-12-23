@@ -599,7 +599,7 @@ Observe eager on-commit pushes with `Queue::fake()`.
 
 No migration and no new setting.
 
-### `recover()` inside your own transaction can throw after a deadlock (#670)
+### `recover()` inside your own transaction can throw after a deadlock (#670, #739)
 
 This affects recovery inside an application transaction on the database connection Swarm
 uses. That includes calling `recover()` directly or calling `Artisan::call('swarm:recover')`
@@ -638,8 +638,24 @@ Typical examples are an InnoDB row-lock timeout with `innodb_rollback_on_timeout
 With `innodb_rollback_on_timeout=ON`, an InnoDB row-lock timeout rolls back the whole
 transaction and removes the savepoint. Recovery also rethrows if application code removed
 the closer's savepoint, for example by rolling back to an older one. Outside a
-transaction nothing changes. The join phases of the sweep, which run before the wait
-timeouts, do not stop this way yet (#739). There is no migration and no setting.
+transaction nothing changes.
+
+**The join steps stop too (#739).** Earlier in the same sweep, recovery puts stranded queued
+hierarchical runs back at their boundary and releases or fails runs that wait at their join.
+When one of those steps loses your transaction, as a MySQL deadlock does, `recover()` now
+stops and rethrows the failure instead of logging it and going on. One warning is logged,
+starting "laravel-swarm: the application transaction ended while recovery was running inside
+it", with `cause_exception` and `cause_message`; the "it is retried on the next sweep" warning
+for that step is not. A failure that leaves your transaction open is logged and skipped as
+before. Failing a run dispatches `SwarmFailed` at once, so when the transaction is lost after
+that, your retry fails the run again and dispatches the event again. The next sweep did the
+same before. Make your own `SwarmFailed` listeners idempotent. If a listener or logger on the
+same connection hid the failure, recovery throws the savepoint's own error, which Laravel does
+not retry automatically. Inside a transaction, `recover()` runs one extra `SAVEPOINT`, and on
+MySQL and MariaDB one `DO 1` after each join step. See
+[Timeouts](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#timeouts).
+
+There is no migration and no setting.
 
 ## Upgrading to v0.29.0
 
