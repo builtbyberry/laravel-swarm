@@ -70,7 +70,7 @@ final class QueuedFanOutWaitScenarios
         ];
     }
 
-    public static function setUp(): QueuedFanOutScope
+    public static function setUp(): void
     {
         config()->set('swarm.persistence.driver', 'database');
         // Branch and resume jobs are run by the cases, never by a queue.
@@ -79,6 +79,15 @@ final class QueuedFanOutWaitScenarios
         config()->set('swarm.durable.queue.connection', 'durable-test');
         config()->set('swarm.queue.hierarchical_parallel.coordination', 'multi_worker');
 
+        self::rebuild();
+    }
+
+    /**
+     * A scope a case can look into. Every other case resolves it as an application does, so
+     * that it fails if the manager graph stops sharing one.
+     */
+    public static function observeScope(): QueuedFanOutScope
+    {
         $scope = new QueuedFanOutScope;
         app()->instance(QueuedFanOutScope::class, $scope);
         self::rebuild();

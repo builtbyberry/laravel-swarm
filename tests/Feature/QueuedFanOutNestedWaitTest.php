@@ -37,7 +37,7 @@ beforeEach(function (): void {
         }
     };
     app()->instance(LoggerInterface::class, $this->logger);
-    $this->scope = Scenarios::setUp();
+    Scenarios::setUp();
 });
 
 afterEach(function (): void {
@@ -79,10 +79,11 @@ test('a queued hierarchical run keeps its lease only while its own fan-out runs 
 ]);
 
 test('a fan-out that fails is logged once, rethrown, and leaves no mark behind (#740)', function (): void {
+    $scope = Scenarios::observeScope();
     $runId = Scenarios::plan();
     $marked = null;
-    Scenarios::insideFanOut($runId, function () use ($runId, &$marked): void {
-        $marked = $this->scope->contains($runId);
+    Scenarios::insideFanOut($runId, function () use ($runId, $scope, &$marked): void {
+        $marked = $scope->contains($runId);
 
         throw new DomainException('fan-out broke');
     });
@@ -90,7 +91,7 @@ test('a fan-out that fails is logged once, rethrown, and leaves no mark behind (
     expect(fn () => Scenarios::invoke($runId))->toThrow(DomainException::class, 'fan-out broke');
 
     expect($marked)->toBeTrue()
-        ->and($this->scope->contains($runId))->toBeFalse()
+        ->and($scope->contains($runId))->toBeFalse()
         ->and(DB::table('swarm_durable_branches')->where('run_id', $runId)->exists())->toBeFalse()
         ->and($this->logger->swarm)->toHaveCount(1)
         ->and($this->logger->swarm[0]['level'])->toBe('warning')
@@ -99,11 +100,12 @@ test('a fan-out that fails is logged once, rethrown, and leaves no mark behind (
 });
 
 test('an error after the fan-out was saved is not logged as a rollback, and its callback runs unmarked (#740)', function (): void {
+    $scope = Scenarios::observeScope();
     $runId = Scenarios::plan();
     $marked = null;
-    Scenarios::insideFanOut($runId, function () use ($runId, &$marked): void {
-        DB::afterCommit(function () use ($runId, &$marked): void {
-            $marked = $this->scope->contains($runId);
+    Scenarios::insideFanOut($runId, function () use ($runId, $scope, &$marked): void {
+        DB::afterCommit(function () use ($runId, $scope, &$marked): void {
+            $marked = $scope->contains($runId);
 
             throw new DomainException('callback broke');
         });

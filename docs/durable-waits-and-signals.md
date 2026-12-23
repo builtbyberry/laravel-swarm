@@ -138,7 +138,9 @@ A signal accepted inside the database transaction that saves a parallel group, f
 from a query listener, is saved with the group. If that transaction rolls back, or its worker
 dies before it commits, the signal is lost although `signal()` answered that it was accepted,
 and so is the wait it closed. Open the wait again before you send the signal again; if the
-run failed, dispatch it again. A rollback logs a warning; a worker that was killed cannot.
+run failed, dispatch it again. The worker warns when the fan-out's own transaction fails.
+It cannot warn when it is killed, or when a transaction of yours around the whole job rolls
+back later.
 
 The database coordination uses committed reads. Internally, a creation epoch on
 the run detects a wait committed across the join's wait scan; no wait-row lock

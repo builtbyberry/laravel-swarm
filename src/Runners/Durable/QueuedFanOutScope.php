@@ -9,13 +9,11 @@ use Closure;
 /**
  * Which queued-hierarchical runs are being fanned out right now, by this process.
  *
- * QueuedHierarchicalDurableCoordinator::enter() runs its transaction's callback inside
- * during(). A wait published while it runs is part of that fan-out, and
- * DurableRunContext::waitPublishLease() then leaves the history lease alone.
+ * A run is marked for the duration of its fan-out callback, and during() removes the mark
+ * in finally. See DurableRunContext::waitPublishLease() for the lease decision.
  *
  * DurableManagerCollaboratorFactory builds one per manager graph. A graph has one
- * database connection, so a scope never speaks for a run on another connection. The mark
- * ends with the callback, however it ends: a queue worker reuses the process.
+ * database connection, so a scope never speaks for a run on another connection.
  *
  * @internal
  */

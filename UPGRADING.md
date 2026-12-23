@@ -664,8 +664,9 @@ signal was lost. A wait opened earlier in that transaction is refused.
 transaction goes with it if that transaction rolls back or its worker is killed before it
 commits, and so does the wait it closed. Sending the signal again is not enough: it is not
 accepted until the wait is open again. If the run failed, dispatch it again. If it is still
-active, open the wait again once the run is waiting on its branches, then send the signal. A
-rollback is logged; a killed worker cannot log. A signal sent from anywhere else is not
+active, open the wait again once the run is waiting on its branches, then send the signal. The
+worker warns when the fan-out's own transaction fails. It cannot warn when it is killed, or
+when a transaction of yours around the whole job rolls back later. A signal sent from anywhere else is not
 affected.
 
 **New warnings.** These were silent. If you alert on warnings, expect:
