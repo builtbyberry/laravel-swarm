@@ -654,6 +654,9 @@ recovery's own bookkeeping, leaves the transaction open but aborted: recovery lo
 and its next query throws SQLSTATE 25P02, which Laravel does not retry. Roll back and run it
 again. This is also as before.
 
+An error from the query that selects the waiting runs still reaches you directly, as the
+database raised it, with neither warning logged.
+
 Failing a run dispatches `SwarmFailed` at once, and `SwarmChildFailed` when the run is a child
 swarm. When the transaction is lost after that, your retry fails the run again and dispatches
 them again. The next sweep did the same before. Make your own listeners on both idempotent.

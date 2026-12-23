@@ -32,12 +32,12 @@ use Psr\Log\LoggerInterface;
 
 /**
  * #739: the join phases of swarm:recover — putting a stranded queued-hierarchical run back
- * at its boundary, then releasing or failing each waiting join — follow the rule #670 set
- * for a wait timeout. When a failure inside an application transaction has ended that
- * transaction, proven by a savepoint that can no longer be rolled back, recovery stops and
- * rethrows the failure: every later write would commit on its own, and the application's
- * DB::transaction() retry has to see it. A failure the transaction survives is logged and
- * skipped as before.
+ * at its boundary, then releasing or failing each waiting join — stop when a failure has
+ * ended the application's transaction. Unlike a wait timeout (#670) they take no savepoint:
+ * after each step recovery asks the database whether the transaction is still open. If it
+ * is not, recovery stops and rethrows the failure: every later write would commit on its
+ * own, and the application's DB::transaction() retry has to see it. A failure the
+ * transaction survives is logged and skipped as before.
  *
  * The injected failure does what a MySQL deadlock does: the whole transaction is rolled
  * back underneath, and the driver error is a deadlock. Real deadlocks are covered on MySQL
@@ -449,6 +449,18 @@ test('a lost transaction hidden while no waiting join is found stops recovery be
     joinTxExpectStoppedByHiddenLoss();
 
     expect(joinTxState($scenario))->toBe($before);
+});
+
+test('a lost transaction hidden while the last stranded run is put back stops recovery before the waiting joins are selected (#739)', function (): void {
+    $scenario = joinTxScenario('stranded');
+    joinTxLoseWhileLogging('back at its parallel boundary');
+    $scenario['store']->faultAt = 'select-waiting';
+    $scenario['store']->fault = static fn (): null => null;
+
+    joinTxExpectStoppedByHiddenLoss();
+
+    // Still set, so that select was never reached.
+    expect($scenario['store']->fault)->not->toBeNull();
 });
 
 test('a write cursor the application left open does not hide a lost transaction from recovery (#739)', function (): void {

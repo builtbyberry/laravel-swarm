@@ -147,6 +147,7 @@ class DurableRecoveryCoordinator
         $inTransaction = $this->connection->transactionLevel() > 0
             && ApplicationTransactionBoundary::isOpen($this->connection) === true;
         $strandedJoins = $this->repairStrandedQueuedHierarchicalJoins($runId, $swarmClass, $limit, $graceSeconds, $inTransaction);
+        $this->stopIfTransactionEnded($inTransaction, 'selecting or repairing stranded joins');
 
         $waitingJoins = $this->durableRuns->recoverableWaitingJoins(
             runId: $runId,
@@ -154,9 +155,7 @@ class DurableRecoveryCoordinator
             limit: $limit,
             graceSeconds: (int) $this->config->get('swarm.durable.recovery.grace_seconds', 300),
         );
-
-        // Covers the repair phase as well: nothing was written in between.
-        $this->stopIfTransactionEnded($inTransaction, 'repairing stranded joins or selecting waiting joins');
+        $this->stopIfTransactionEnded($inTransaction, 'selecting waiting joins');
 
         // Runs this pass failed, tried to fail, or skipped — never released to a join:
         // kept out of the redispatched set.
