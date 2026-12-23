@@ -8,9 +8,12 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\BoundaryStaticHierarchicalChainSwarm;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\DurableWaitAttributeSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeHierarchicalFullSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeStaticHierarchicalChainSwarm;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\OrdinaryBoundaryHierarchicalSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\CheckpointCloser\CheckpointCloserWorker;
 use BuiltByBerry\LaravelSwarm\Tests\Support\InStepWaitRetryScenarios;
 use BuiltByBerry\LaravelSwarm\Tests\Support\StepCloserOutcomes;
@@ -106,12 +109,13 @@ function openDuringCheckpoint(string $runId, string $dir): Closure
 /**
  * The checkpoint committed on its first and only attempt, after the closer was observed
  * blocked on the run row it took first; the closer then finished; and neither side's
- * transaction was rolled back or logged a failure.
+ * transaction was rolled back or logged a failure. With $closerMayRetry the closer may
+ * have been rolled back once, and then committed on its next attempt (#662).
  *
  * @param  array<string, mixed>  $checkpoint
  * @param  array<string, mixed>  $closer
  */
-function checkpointCloserAssertNoVictim(string $runId, string $closerKind, array $checkpoint, array $closer): void
+function checkpointCloserAssertNoVictim(string $runId, string $closerKind, array $checkpoint, array $closer, bool $closerMayRetry = false): void
 {
     $report = json_encode(['checkpoint' => $checkpoint, 'closer' => $closer]);
 
@@ -125,7 +129,9 @@ function checkpointCloserAssertNoVictim(string $runId, string $closerKind, array
         ->and(str_contains((string) $checkpoint['waiting_on'], 'swarm_durable_runs'))->toBeTrue($report)
         ->and($closer['outcome'])->toBe('returned', $report)
         ->and($closer['result'])->toBe(checkpointCloserClosedAs($closerKind, signal: true), $report)
-        ->and($closer['transactions']['rolled_back'])->toBe(0, $report)
+        ->and($closer['transactions']['rolled_back'])->toBeLessThanOrEqual($closerMayRetry ? 1 : 0, $report)
+        ->and($closer['transactions']['committed'])->toBeGreaterThanOrEqual(1, $report)
+        ->and($closer['transactions']['began'])->toBe($closer['transactions']['rolled_back'] + $closer['transactions']['committed'], $report)
         ->and($closer['transactions']['warnings'])->toBe([], $report)
         ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('next_step_index'))->toBe(1, $report);
 }
@@ -235,3 +241,29 @@ test('a step checkpointing while another process opens a wait does not go past i
         ->and($checkpointBlocked)->toBeTrue('the checkpoint waits for the opener to publish')
         ->and(InStepWaitRetryScenarios::stepEntries($runId, 1))->toBe(0);
 })->with('checkpoint-closer-topologies')->with(['waits counted' => true, 'waits not counted' => false]);
+
+dataset('boundary-checkpoint-topologies', [
+    'sequential' => [static fn (): string => DurableWaitAttributeSwarm::make()->dispatchDurable('sequential-boundary-task')->runId],
+    'generated hierarchical (coordinator step)' => [static fn (): string => OrdinaryBoundaryHierarchicalSwarm::make()->dispatchDurable('hierarchical-boundary-task')->runId],
+    'static hierarchical (first node)' => [static fn (): string => BoundaryStaticHierarchicalChainSwarm::make()->dispatchDurable('static-hierarchical-boundary-task')->runId],
+]);
+
+// The checkpoint inserts the boundary's wait while it holds the run row and the closer is
+// blocked on that row. On MySQL the insert needs the index gap the closer's wait update
+// locked, so the engine rolls the closer back; its own retry must then close the wait.
+// Postgres has no such lock, so there neither side is ever rolled back.
+test('a checkpoint entering a declared wait boundary while a closer of another wait is blocked on the run row: both finish (#662)', function (Closure $dispatch, string $closer): void {
+    $runId = $dispatch();
+    $childRunId = $closer === 'child' ? (string) Str::ulid() : null;
+
+    [$checkpoint, $closerReport] = checkpointCloserRace($runId, $closer, $childRunId);
+
+    checkpointCloserAssertNoVictim($runId, $closer, $checkpoint, $closerReport, closerMayRetry: DB::connection()->getDriverName() !== 'pgsql');
+    checkpointCloserAssertPublished($runId, $closer, $childRunId);
+
+    // The boundary's own wait is open, so the run stays waiting and no step entry is written.
+    expect(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('name', 'approval_received')->pluck('status')->all())->toBe(['waiting'])
+        ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('status'))->toBe('waiting')
+        ->and((int) DB::table('swarm_durable_runs')->where('run_id', $runId)->value('open_wait_count'))->toBe(1)
+        ->and(InStepWaitRetryScenarios::stepEntries($runId, 1))->toBe(0);
+})->with('boundary-checkpoint-topologies')->with(StepCloserOutcomes::closers());

@@ -12,6 +12,7 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\FanoutCloser\FanoutCloserWorker;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\LockBarrier;
 use Illuminate\Concurrency\ConcurrencyManager;
+use Illuminate\Database\Events\TransactionRolledBack;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Facades\DB;
 
@@ -197,6 +198,16 @@ function signalAbortPairedSender(string $runId, string $wait, string $me, string
         $store = FanoutCloserWorker::bootHooked();
         $connection = LockBarrier::connectionId();
         $paired = null;
+        $lastSql = '';
+        $rolledBackAt = [];
+        DB::connection()->beforeExecuting(static function (string $sql) use (&$lastSql): void {
+            $lastSql = $sql;
+        });
+        app('events')->listen(TransactionRolledBack::class, static function (TransactionRolledBack $event) use (&$lastSql, &$rolledBackAt): void {
+            if ($event->connection->transactionLevel() === 0) {
+                $rolledBackAt[] = $lastSql;
+            }
+        });
         $store->beforeRunLock = static function () use ($dir, $me, $other, $connection, &$paired, $store): void {
             $store->beforeRunLock = null;
             LockBarrier::signal($dir, $me.'-at-run-lock', (string) $connection);
@@ -229,7 +240,7 @@ function signalAbortPairedSender(string $runId, string $wait, string $me, string
             LockBarrier::signal($dir, $me.'-done');
         }
 
-        return ['outcome' => $result->accepted ? 'accepted' : 'refused', 'paired' => $paired];
+        return ['outcome' => $result->accepted ? 'accepted' : 'refused', 'paired' => $paired, 'rolled_back_at' => $rolledBackAt];
     };
 }
 
@@ -390,7 +401,7 @@ test('two waits of one run receiving the same idempotency key at once accept it 
         ->and(DB::table('swarm_durable_runs')->where('run_id', $runId)->value('status'))->toBe('waiting');
 });
 
-test('two signals closing two waits of one run at once are both accepted without a deadlock', function (): void {
+test('two signals closing two waits of one run at once are both accepted', function (): void {
     // Each acceptance inserts its signal row only once it holds the run row: inserted
     // first, its foreign-key check would take a shared lock on the run row, and two
     // acceptances each holding one and asking for the write lock deadlock on MySQL.
@@ -408,6 +419,10 @@ test('two signals closing two waits of one run at once are both accepted without
     // other: a timed-out handshake (null) means the race was not exercised.
     expect($first['outcome'])->toBe('accepted', json_encode([$first, $second]))
         ->and($second['outcome'])->toBe('accepted', json_encode([$first, $second]))
+        // An acceptance retries a deadlock (#662), so its result alone would hide one on the
+        // run row. One on the wait row is MySQL's: once the waits table has grown, its
+        // optimizer can close a wait through the (run_id, status) index, which locks both.
+        ->and(implode("\n", [...$first['rolled_back_at'], ...$second['rolled_back_at']]))->not->toContain('swarm_durable_runs')
         ->and([$first['paired'], $second['paired']])->each->toBeIn(['both-in-flight', 'other-blocked'])
         ->and(DB::table('swarm_durable_signals')->where('run_id', $runId)->where('status', 'consumed')->count())->toBe(2)
         ->and(DB::table('swarm_durable_waits')->where('run_id', $runId)->where('status', 'signalled')->count())->toBe(2)

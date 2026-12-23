@@ -745,6 +745,40 @@ setting. A custom `DurableRunStore` should refuse the early wait in `createWait(
 subclass of the bundled store that overrides `lockRunRow()` must also return
 `coordination_profile` from it.
 
+### A signal, wait timeout or child outcome is retried after a deadlock (#662)
+
+No configuration, migration or signature change. When `signal()`, a wait timeout
+closed by `recover()`, or a child swarm's outcome fails with a database concurrency
+error that Laravel recognizes, such as a deadlock, the package now runs that
+transaction again, up to three attempts in all. Before, a step that reached a declared
+`#[DurableWait]` boundary could deadlock on MySQL with one of these closing another wait
+of the same run: `signal()` threw SQLSTATE 40001, and a timeout or child outcome was left
+for a later `swarm:recover` sweep. When the attempts run out the failure is reported as
+before: `signal()` throws, and recovery logs the timeout or child outcome it could not
+deliver, goes on, and tries it again on a later sweep.
+
+Inside a database transaction of your own on the swarm connection nothing changes: the
+close gets one attempt, and its failure is handled as before. `signal()` throws it to
+you. `recover()` normally logs a failed timeout and goes on, so your transaction can
+commit with that wait still open; a later sweep closes it.
+
+Check these if they apply to you:
+
+- **A lock-wait timeout is retried too, where Laravel recognizes it** (MySQL and MariaDB
+  by default). A call blocked on one stuck row can wait for up to three timeouts before
+  it throws, not one.
+- **Code of yours that runs inside the close runs again on each attempt**, for example a
+  query listener. The rolled-back attempt's database writes are undone, but an event,
+  audit record or external call it made is not. If a listener signals another wait there
+  and is written to fire only once, that signal is rolled back with the failed attempt
+  and is not sent again, although its call returned accepted. Send such a signal after
+  the transaction commits, or call the outer `signal()` inside your own
+  `DB::transaction()` and decide there what to retry.
+- **A custom `DurableRunStore`** must write on the swarm database connection when it
+  closes a wait, so that a failed attempt is undone before the next one. If yours commits
+  a close elsewhere, the next attempt finds the wait closed and reports it as not
+  accepted, instead of throwing the first error.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0
