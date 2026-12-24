@@ -190,8 +190,11 @@ a child's real input, remove that override: recovery now uses the kept input.
 (#716). Calls need no change. A subclass that overrides the method must add it.
 
 **Rolling back.** Let pending children start or finish first, then stop the workers, the
-`swarm:recover` schedule and `swarm:relay`, and roll back the migration with the v0.30 package still installed. Dropping the column
-erases the kept inputs, and an earlier version recovers any child still pending from
+`swarm:recover` schedule and `swarm:relay`, and roll back only this migration with the v0.30
+package still installed:
+`php artisan migrate:rollback --batch=<its batch> --path=vendor/builtbyberry/laravel-swarm/database/migrations/2026_12_12_000001_add_recovery_input_to_swarm_durable_child_runs.php`
+(`php artisan migrate:status` shows the batch; pass your copy's path if you published it).
+Dropping the column erases the kept inputs, and an earlier version recovers any child still pending from
 its capture view. An earlier version also ignores `required` (#716): let parents with a
 required child end first.
 
