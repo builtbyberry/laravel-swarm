@@ -458,7 +458,8 @@ did not when the close came after that writer had saved the context: the writer 
 older copy in the history, which could also stay `waiting` or `running` for a run that the
 close had released. A child's outcome delivered while its parent finished could be missing
 from the parent's history for good. The history now holds both, and its status follows the
-run. [Durable Waits And Signals](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing)
+run. The history of a run waiting at its parallel branches still says `running`, as before.
+[Durable Waits And Signals](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing)
 lists the closes this does not cover.
 
 **A paused run.** `wait()` and `dispatchChildSwarm()` on a paused run set its history to

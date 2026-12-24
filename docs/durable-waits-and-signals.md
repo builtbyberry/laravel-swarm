@@ -421,9 +421,12 @@ The run's history keeps such a close too, along with everything the writer recor
 there. This holds for a close nested after the writer saved the context, or inside its
 write of the history, and for the writers that only publish the run's status: opening a
 wait, pausing, resuming, and a step's start. The history's status follows the run: a run
-that the nested close released is not left `waiting` in its history (#735). A close is not
-added to the history when it lands:
+that the nested close released is not left `waiting` in its history (#735). One status
+differs: while a run waits at its parallel branches, its history says `running`. A close is
+not added to the history when it lands:
 
+- inside the write that holds a step's retry for an open wait: the history can also stay
+  `waiting` after the close has released the run;
 - after the writer's last database query, for example a child's outcome delivered from a
   listener of Laravel's `TransactionCommitting` event, or from a query listener on that
   last query itself;

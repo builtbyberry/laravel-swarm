@@ -66,6 +66,7 @@ decisions remain outside this input surface. See
 - PHP **^8.4**
 - Laravel **^13.46.0** (requires `illuminate/concurrency` **^13.46.0**; [why 13.46.0](UPGRADING.md#laravel-13460-is-now-the-minimum))
 - `laravel/ai` **^1.3.0** ([why 1.3.0](UPGRADING.md#laravelai-130-is-now-the-minimum))
+- With database persistence: **MySQL**, **MariaDB**, **PostgreSQL** or **SQLite**. Microsoft SQL Server is not supported. CI runs SQLite, MySQL 8 and PostgreSQL 16, not MariaDB.
 
 PHP **^8.4** is supported alongside PHP 8.5. As of **v0.30.0**, the official `laravel/ai` requirement is **^1.3.0**. Upgrade the dependency and Swarm together; see [UPGRADING.md](UPGRADING.md#laravelai-130-is-now-the-minimum).
 

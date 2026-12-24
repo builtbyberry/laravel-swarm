@@ -266,19 +266,7 @@ See [Guardrails](guardrails.md) for the full behavior contract, inheritance rule
 
 **Public properties:** none beyond the inherited `message`.
 
-**Catching it:** In most applications, `LostSwarmLeaseException` surfaces as a failed queue job rather than a caught exception. Listen to `SwarmFailed` and inspect `$event->exceptionClass` to distinguish lease loss from other failures:
-
-```php
-use BuiltByBerry\LaravelSwarm\Events\SwarmFailed;
-use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
-
-// In your EventServiceProvider or AppServiceProvider
-Event::listen(SwarmFailed::class, function (SwarmFailed $event) {
-    if ($event->exceptionClass === LostSwarmLeaseException::class) {
-        Log::warning('Swarm lease lost', ['run_id' => $event->runId]);
-    }
-});
-```
+**Catching it:** The queued worker handles it: it stops, dispatches no `SwarmFailed`, and its job usually ends normally. Since v0.30.0 it logs a warning that begins `laravel-swarm: a queued swarm worker lost the execution lease of its run and stopped`, with `run_id`, `swarm_class` and `exception`. Alert on that warning to see lease loss. Cancelling a run while its worker is running logs it too.
 
 ---
 
@@ -404,6 +392,18 @@ See [A worker that dies before starting the child](durable-child-swarms.md#a-wor
 **When used:** a child swarm the parent marked as required failed or was cancelled. You cannot catch it: the durable worker records it as the parent's failure and dispatches `SwarmFailed`. The failure record holds `child_run_id` and `child_swarm_class` next to `class`, also when capture settings redact its message. With `swarm.capture.inputs` and `swarm.capture.outputs` both on, the exception on the event also has `$childRunId`, `$childSwarmClass` and `$childStatus` (`failed` or `cancelled`); otherwise the event carries a redacted `SwarmException` and names this class in `exceptionClass`. For the cause, see the child's `failure` under `children` in `php artisan swarm:inspect <parent-run-id> --json`.
 
 See [Requiring a child swarm](durable-child-swarms.md#requiring-a-child-swarm).
+
+---
+
+### `DurableRunIdInUseException`
+
+**Full class:** `BuiltByBerry\LaravelSwarm\Exceptions\DurableRunIdInUseException`
+
+**When thrown:** when `prompt()`, `run()`, `stream()`, `broadcast()`, `broadcastNow()`, `queue()` or `broadcastOnQueue()` is given a `RunContext` whose run ID belongs to a durable run, live or ended, and when a queued invoke or broadcast job is handled under such an ID. It is thrown before any agent runs or anything is written, so the durable run is left as it was. Start the run under a new run ID. (v0.30.0+)
+
+**Public properties:** none beyond the inherited `message`, which names the run ID.
+
+See [Upgrading](../UPGRADING.md#a-run-id-that-belongs-to-a-durable-run-is-refused-748).
 
 ---
 
