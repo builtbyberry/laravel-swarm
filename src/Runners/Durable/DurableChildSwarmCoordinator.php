@@ -767,6 +767,10 @@ class DurableChildSwarmCoordinator
      * so an application that catches it and commits commits none of the delivery; the wait
      * stays open and a later recovery delivers the outcome once.
      *
+     * Outside an application transaction the delivery is tried up to three times on a
+     * database concurrency error, such as the MySQL deadlock with a step checkpoint of the
+     * parent inserting its declared wait (#662).
+     *
      * @param  array<string, mixed>  $parent
      * @param  array<string, mixed>  $child
      */
@@ -820,7 +824,7 @@ class DurableChildSwarmCoordinator
                 }
 
                 return $firstDelivery;
-            }),
+            }, 3),
             $this->reportChildRollbackFailure((string) $parent['run_id'], (string) $child['child_run_id'], $waitName),
         );
     }

@@ -632,7 +632,10 @@ class DurableRecoveryCoordinator
      * If the boundary's onRollbackFailure callback fires, report both errors
      * and rethrow the exception received from the work (#670). The sweep stops
      * before the next wait. For all other caught failures, log and return null.
-     * The same log-and-skip behavior applies outside an application transaction.
+     * The same log-and-skip behavior applies outside an application transaction,
+     * where the close is first tried up to three times on a database concurrency
+     * error, such as the MySQL deadlock with a step checkpoint inserting its
+     * declared wait (#662).
      *
      * Overrides must preserve these return, logging and exception semantics.
      * The join phases before it have no savepoint per step: stopIfTransactionEnded()
@@ -668,7 +671,7 @@ class DurableRecoveryCoordinator
                     $this->historyStore->syncDurableState($wait['run_id'], $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($updated));
 
                     return $updated;
-                }),
+                }, 3),
                 static function (Throwable $failure) use (&$rollbackFailure): void {
                     $rollbackFailure = $failure;
                 },

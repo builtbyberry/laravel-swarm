@@ -100,6 +100,12 @@ class DurableSignalHandler
      * application commits, which a later resume() in the same transaction then deadlocks
      * against. Laravel's testing transaction wrapper counts as an application transaction.
      *
+     * Outside an application transaction the acceptance is tried up to three times on a
+     * database concurrency error. The wait is closed before the run row is locked, so on
+     * MySQL a step checkpoint inserting its declared wait can deadlock with it, and MySQL
+     * rolls this side back (#662). Each attempt closes, records and publishes afresh.
+     * Inside one, Laravel passes the error out to the application, as before.
+     *
      * @param  array<string, mixed>  $run
      * @return array{0: array<string, mixed>, 1: bool}
      */
@@ -130,7 +136,7 @@ class DurableSignalHandler
                         }
 
                         return $signal;
-                    }),
+                    }, 3),
                     $this->reportRollbackFailure($runId, $name),
                 );
             } catch (DurableWaitSetChangedException $changed) {
@@ -167,7 +173,8 @@ class DurableSignalHandler
      * A store without atomic acceptance: the signal is recorded first and accepted in its
      * own transaction, so an acceptance that aborts leaves the recorded signal behind and
      * the same idempotency key is then a duplicate (see AcceptsDurableSignals). Only a
-     * waiting run's wait is accepted; a paused run's signal is recorded.
+     * waiting run's wait is accepted; a paused run's signal is recorded. The acceptance is
+     * retried as acceptAtomically()'s is (#662); the signal is recorded once, before it.
      *
      * @param  array<string, mixed>  $run
      * @return array{0: array<string, mixed>, 1: bool}
@@ -191,7 +198,7 @@ class DurableSignalHandler
                     $this->publishAcceptance($runId, $run, $name, (int) $signal['id'], $capturedPayload);
 
                     return true;
-                }),
+                }, 3),
                 $this->reportRollbackFailure($runId, $name),
             );
         } catch (DurableWaitSetChangedException $changed) {

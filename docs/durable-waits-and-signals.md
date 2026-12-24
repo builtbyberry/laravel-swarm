@@ -336,9 +336,12 @@ published under the wait's name and also under the signal's own spelling: read
 them with the wait's name, and a read with the signal's spelling keeps working.
 
 A signal that releases a wait is recorded in the same transaction that releases
-it. If that transaction fails — a lock timeout, a deadlock, a crash before it
-commits — nothing of the signal is kept, and sending it again with the same
-idempotency key accepts it once. Such a failure reaches you only as the exception
+it. When `signal()` is not called inside a database transaction of your own and
+that transaction fails with a concurrency error Laravel recognizes, such as a
+MySQL deadlock with a step that is saving its result, `signal()` runs it again,
+up to three attempts in all. If it still fails — a lock timeout, a deadlock, a
+crash before it commits — nothing of the signal is kept, and sending it again
+with the same idempotency key accepts it once. Such a failure reaches you only as the exception
 `signal()` throws: no signal row, `SwarmSignalled` event or `signal.received`
 audit record is left for it, so log the failure and send the signal again. That also holds when you send the signal inside
 your own database transaction, and you catch the failure and commit. A signal
@@ -552,7 +555,10 @@ Schedule::command('swarm:recover')->everyFiveMinutes()->withoutOverlapping(max(1
 When recovery observes that a wait timeout elapsed, it releases the wait with a
 timeout outcome and dispatches the next durable step when the run can continue.
 
-Recovery normally logs a failed close and continues with the other waits. If
+A close that fails with a concurrency error Laravel recognizes is tried up to
+three times when `recover()` is not running inside a database transaction of your
+own, and so is the delivery of a child swarm's outcome. After that,
+recovery normally logs a failed close and continues with the other waits. If
 the close was rolled back and the wait remains open and overdue, a later sweep
 can select it again. A failure to roll back the closer's own savepoint changes
 how recovery handles the error.
