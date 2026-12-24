@@ -555,7 +555,8 @@ test('a child recorded by a last step is kept from prune and started after its p
         ->and(app(ContextStore::class)->find('child-a')['input'])->toBe('operational-secret')
         ->and($store->find($parentRunId)['status'])->toBe('completed');
 
-    // Started: nothing keeps the parent any longer.
+    // Started, and past the time a claim keeps the parent: nothing holds it any longer.
+    childInputPastGrace();
     $this->artisan('swarm:prune')->assertSuccessful();
     expect($store->find($parentRunId))->toBeNull()
         ->and($store->find('child-a')['status'])->toBe('pending');
@@ -586,4 +587,40 @@ test('a child an earlier version left behind a completed parent is neither start
 
     $this->artisan('swarm:prune')->assertSuccessful();
     expect(app(DurableRunStore::class)->find($parentRunId))->toBeNull();
+});
+
+test('prune during the start of a child, or on a parent that completed after it began, loses nothing', function (string $when): void {
+    config()->set('swarm.context.ttl', 1);
+    $prune = fn () => $this->artisan('swarm:prune')->assertSuccessful();
+
+    if ($when === 'child is being started') {
+        $parentRunId = childInputStrandFromLastStep();
+        $this->travel(3)->seconds();
+        // Recovery holds the claim here, and the child has no run yet.
+        app()->beforeResolving(FakeSequentialSwarm::class, function () use ($prune): void {
+            static $pruned = false;
+            $pruned || ($pruned = true) && $prune();
+        });
+    } else {
+        // The first table prune looks at is read after it chose which runs to keep.
+        $parentRunId = null;
+        DB::listen(function ($query) use (&$parentRunId): void {
+            if ($parentRunId === null && str_contains($query->sql, 'distinct "children"."parent_run_id"')) {
+                $parentRunId = '';
+                $parentRunId = childInputStrandFromLastStep();
+                $this->travel(3)->seconds();
+            }
+        });
+        $prune();
+    }
+
+    expect($parentRunId)->toBe('parent-last-step')
+        ->and(childInputRecover())->toContain($parentRunId)
+        ->and(app(DurableRunStore::class)->find('child-a')['status'])->toBe('pending');
+})->with(['child is being started', 'parent completes meanwhile']);
+
+test('prune runs before the migration that adds the kept input', function (): void {
+    Schema::table('swarm_durable_child_runs', fn ($table) => $table->dropColumn('recovery_input'));
+
+    $this->artisan('swarm:prune')->assertSuccessful();
 });

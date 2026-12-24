@@ -173,9 +173,10 @@ default, or `#[Timeout]`): set a deadline long enough for the child.
 In a sequential or hierarchical parent, the job that then completes it adds its own
 `step:<n>` entry to `completed_node_ids` and the node states, and a hierarchical parent's
 finish node is listed in `completed_node_ids` too; no agent ran for either.
-A child that is not required does not hold a parent that has no step left. The child still
-runs: if it was recorded and not started, `swarm:recover` starts it after the parent has
-completed.
+A child that is not required does not hold a parent that has no step left. If the
+child was recorded and not started, `swarm:recover` still starts it after the parent has
+completed, or [fails it](#a-worker-that-dies-before-starting-the-child) when its input was
+not kept. A child recorded before v0.30.0 is left as it is once its parent has completed.
 
 A child dispatched more than once under one run ID is required if any of those dispatches
 said so. A required child that could not be started has failed: dispatching it again does

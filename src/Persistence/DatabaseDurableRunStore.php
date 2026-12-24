@@ -3341,13 +3341,14 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
 
     /**
      * The completed parents of children recovery has still to start or fail: their rows hold
-     * the only copy of the child's input.
+     * the only copy of the child's input. A child claimed within the grace period counts: its
+     * own run, which refers to the parent, may not exist yet.
      *
      * @return array<int, string>
      *
      * @internal
      */
-    public function completedParentsOfUnstartedChildRunIds(): array
+    public function completedParentsOfUnstartedChildRunIds(int $graceSeconds): array
     {
         $childTable = (string) $this->config->get('swarm.tables.durable_child_runs', 'swarm_durable_child_runs');
         $durableTable = (string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs');
@@ -3357,7 +3358,9 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             ->join($durableTable.' as parents', 'parents.run_id', '=', 'children.parent_run_id')
             ->where('parents.status', 'completed')
             ->whereIn('children.status', ['pending', 'running'])
-            ->whereNull('children.dispatched_at')
+            ->where(static fn (Builder $query) => $query
+                ->whereNull('children.dispatched_at')
+                ->orWhere('children.dispatched_at', '>', Carbon::now('UTC')->subSeconds($graceSeconds)))
             ->whereNotNull('children.recovery_input')
             ->distinct()
             ->pluck('children.parent_run_id')
