@@ -38,6 +38,12 @@ trait WritesContextIfMetadataUnchanged
     protected function whereColumnTextIs(Builder $query, string $column, string $text): Builder
     {
         if ($this->connection instanceof MySqlConnection && ! $this->connection->isMaria()) {
+            // The text was read in the connection's charset. utf8 (utf8mb3) has no 4-byte
+            // characters and returns `?` for an emoji, so read the column the same way here.
+            if (in_array($this->connection->getConfig('charset'), ['utf8', 'utf8mb3'], true)) {
+                return $query->whereRaw("cast(convert(cast(`{$column}` as char) using utf8mb3) as json) = cast(? as json)", [$text]);
+            }
+
             return $query->whereRaw("`{$column}` = cast(? as json)", [$text]);
         }
 

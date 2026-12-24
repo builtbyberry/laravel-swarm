@@ -30,12 +30,13 @@ class SwarmPruneCommand extends Command
     protected int $nativeInputsRetained = 0;
 
     /**
-     * Runs of children that ended without their unfinished parent being told (#717). They can
-     * hold the only copy of the outcome the next swarm:recover delivers.
+     * Runs the next swarm:recover still needs: those of children that ended without their
+     * unfinished parent being told (#717), which can hold the only copy of the outcome, and
+     * completed parents with a child still to be started, whose rows hold its input.
      *
      * @var array<int, string>
      */
-    protected array $untoldChildRunIds = [];
+    protected array $keptRunIds = [];
 
     public function handle(Connection $connection, ConfigRepository $config, SwarmAuditDispatcher $audit): int
     {
@@ -46,7 +47,7 @@ class SwarmPruneCommand extends Command
         /** @var LoggerInterface $logger */
         $logger = $this->laravel->make(LoggerInterface::class);
         $this->nativeInputsRetained = 0;
-        $this->untoldChildRunIds = [];
+        $this->keptRunIds = [];
         $actorMetadata = ['actor' => Actor::system('artisan')->toArray()];
         $preventPrune = $config->get('swarm.retention.prevent_prune', false) === true;
 
@@ -107,7 +108,9 @@ class SwarmPruneCommand extends Command
             // Only for a store whose recovery delivers them: with another, nothing would let go
             // of these runs until their parents ended.
             $store = $this->laravel->make(DurableRunStore::class);
-            $this->untoldChildRunIds = $store instanceof DatabaseDurableRunStore ? $store->untoldEndedChildRunIds() : [];
+            $this->keptRunIds = $store instanceof DatabaseDurableRunStore
+                ? [...$store->untoldEndedChildRunIds(), ...$store->completedParentsOfUnstartedChildRunIds()]
+                : [];
         }
 
         foreach ($tables as $name => $table) {
@@ -324,14 +327,14 @@ class SwarmPruneCommand extends Command
                 });
         }
 
-        // Not the native inputs: telling the parent needs none of them, and they hold prompts
+        // Not the native inputs: recovery needs none of them here, and they hold prompts
         // and files whose retention is promised separately.
-        if ($this->untoldChildRunIds !== [] && ! in_array($role, ['audit_outbox', 'native_inputs'], true)) {
+        if ($this->keptRunIds !== [] && ! in_array($role, ['audit_outbox', 'native_inputs'], true)) {
             $column = $role === 'durable_child_runs' ? 'parent_run_id' : 'run_id';
 
             $query->where(fn (Builder $query) => $query
                 ->whereNull($column)
-                ->orWhereNotIn($column, $this->untoldChildRunIds));
+                ->orWhereNotIn($column, $this->keptRunIds));
         }
 
         return $query;

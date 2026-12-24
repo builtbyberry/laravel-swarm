@@ -3339,6 +3339,32 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             ->all();
     }
 
+    /**
+     * The completed parents of children recovery has still to start or fail: their rows hold
+     * the only copy of the child's input.
+     *
+     * @return array<int, string>
+     *
+     * @internal
+     */
+    public function completedParentsOfUnstartedChildRunIds(): array
+    {
+        $childTable = (string) $this->config->get('swarm.tables.durable_child_runs', 'swarm_durable_child_runs');
+        $durableTable = (string) $this->config->get('swarm.tables.durable', 'swarm_durable_runs');
+
+        return $this->connection->table($childTable.' as children')
+            ->useWritePdo()
+            ->join($durableTable.' as parents', 'parents.run_id', '=', 'children.parent_run_id')
+            ->where('parents.status', 'completed')
+            ->whereIn('children.status', ['pending', 'running'])
+            ->whereNull('children.dispatched_at')
+            ->whereNotNull('children.recovery_input')
+            ->distinct()
+            ->pluck('children.parent_run_id')
+            ->map(static fn (mixed $id): string => (string) $id)
+            ->all();
+    }
+
     private function endedChildRunsOfUnfinishedParents(): Builder
     {
         $childTable = (string) $this->config->get('swarm.tables.durable_child_runs', 'swarm_durable_child_runs');
@@ -3470,7 +3496,13 @@ class DatabaseDurableRunStore implements AcceptsDurableSignals, ChecksCitationSt
             ->join($durableTable.' as parents', 'children.parent_run_id', '=', 'parents.run_id')
             ->whereIn('children.status', ['pending', 'running'])
             ->whereNull('children.dispatched_at')
-            ->whereNull('parents.finished_at')
+            // A parent can complete with an ordinary child still to be started (#638). A row
+            // without recovery_input predates v0.30.0 and stays as that version left it.
+            ->where(static fn (Builder $query) => $query
+                ->whereNull('parents.finished_at')
+                ->orWhere(static fn (Builder $query) => $query
+                    ->where('parents.status', 'completed')
+                    ->whereNotNull('children.recovery_input')))
             ->orderBy('children.created_at')
             ->limit($limit);
 
