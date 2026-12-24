@@ -80,6 +80,10 @@ durable-wait migration rollout in [UPGRADING.md](UPGRADING.md#upgrading-to-v0290
 and preview the explicit `0.28-to-0.29`
 [upgrade recipe](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/upgrade-assistant.md#swarm-v029-recipe).
 
+Before upgrading to v0.30, update `laravel/ai` to 1.3.0 or later and follow the
+[order of the upgrade](UPGRADING.md#order-of-the-upgrade): it has a migration, and old and
+new workers must not run together. There is no upgrade recipe for v0.30.
+
 **No special stability configuration is required.** Laravel AI 1.0 is a stable release, so this package declares `"minimum-stability": "stable"` and installs cleanly into an application that does the same.
 
 Earlier versions of this document asked you to set `"minimum-stability": "dev"` in your application's `composer.json`. That is no longer necessary, and as of **v0.23.0** it is no longer recommended — it loosens the resolution floor for your *entire* dependency tree, not just for Swarm. If you added those keys solely to install this package, you can remove them.
