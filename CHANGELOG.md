@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.30.0 - unreleased
+## v0.30.0 - 2026-12-25
 
 Durable correctness: close the stuck-run, lost-checkpoint and lost-outcome gaps left after v0.29.0, and finish durable child-swarm recovery. The minimum `laravel/ai` is now 1.3.0 (#722).
 
