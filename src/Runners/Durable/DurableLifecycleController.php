@@ -13,15 +13,19 @@ use BuiltByBerry\LaravelSwarm\Events\SwarmPaused;
 use BuiltByBerry\LaravelSwarm\Events\SwarmResumed;
 use BuiltByBerry\LaravelSwarm\Exceptions\DurableWaitSetChangedException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableCancelResult;
 use BuiltByBerry\LaravelSwarm\Responses\DurablePauseResult;
 use BuiltByBerry\LaravelSwarm\Responses\DurableResumeResult;
+use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Database\Connection;
 use Illuminate\Database\DeadlockException;
 use Illuminate\Database\DetectsConcurrencyErrors;
+use Psr\Log\LoggerInterface;
 use Throwable;
 
 /**
@@ -30,6 +34,7 @@ use Throwable;
 class DurableLifecycleController
 {
     use DetectsConcurrencyErrors;
+    use SafeReporting;
 
     private const RESUME_ATTEMPTS = 3;
 
@@ -45,6 +50,7 @@ class DurableLifecycleController
         protected DurableChildSwarmCoordinator $children,
         protected SwarmAuditDispatcher $audit,
         protected DurableEagerDispatcher $eager,
+        protected LoggerInterface $logger,
     ) {}
 
     public function pause(string $runId): DurablePauseResult
@@ -140,10 +146,16 @@ class DurableLifecycleController
                     }
 
                     $updated = $this->runs->requireRun($runId);
-                    $context = $this->runs->loadContext($runId);
+                    $context = $this->runs->loadContextForUpdate($runId);
                     $this->historyStore->syncDurableState($runId, $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
 
                     if ($updated['status'] === 'waiting') {
+                        // Still waiting on something else, but a required child failed while it
+                        // was paused: its step job fails it.
+                        if ($this->durableRuns instanceof DatabaseDurableRunStore && $this->durableRuns->failedRequiredChild($runId) !== null) {
+                            $this->eager->enqueueStep($runId, (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
+                        }
+
                         return true;
                     }
 
@@ -258,10 +270,17 @@ class DurableLifecycleController
                 // This context is written back whole and published as terminal
                 // history. The run row is written above, so a locking read here
                 // returns the latest committed context; an older snapshot would erase
-                // what a fan-out committed since.
+                // what a fan-out committed since. Written conditionally (#733): a child's
+                // outcome can still be delivered inside this transaction, as no status
+                // gates it, and is kept.
                 $context = $this->runs->loadContextForUpdate($runId);
-                $this->contextStore->put($this->capture->terminalContext($context), $this->runs->ttlSeconds());
+                $this->runs->mergeAndPutContext($context, $this->contextStore, fn (RunContext $context): RunContext => $this->capture->terminalContext($context));
+                $open = $this->historyStore->isOpen($runId);
                 $this->historyStore->syncDurableState($runId, 'cancelled', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), true);
+
+                if ($open) {
+                    $this->historyStore->keepNestedCloses($runId, endedAs: 'cancelled');
+                }
             }
 
             return true;
@@ -293,12 +312,41 @@ class DurableLifecycleController
             'immediately_cancelled' => $immediatelyCancelled,
         ]);
 
+        if ($immediatelyCancelled) {
+            // Last: a listener that throws here must not cost this run's own children their
+            // cancellation. A run still executing tells its parent when its worker ends it.
+            $this->tellParentOfCancelledRun($runId, $run['parent_run_id'] ?? null);
+        }
+
         return new DurableCancelResult(
             runId: $runId,
             swarmClass: (string) $run['swarm_class'],
             topology: (string) $run['topology'],
             status: $immediatelyCancelled ? DurableLifecycleStatus::Cancelled : DurableLifecycleStatus::CancelScheduled,
         );
+    }
+
+    /**
+     * The run is cancelled whether or not its parent can be told, so a failure to tell it is
+     * logged and left to swarm:recover. Inside an application transaction it reaches the
+     * caller instead: the database may already have ended that transaction.
+     */
+    protected function tellParentOfCancelledRun(string $runId, ?string $parentRunId): void
+    {
+        try {
+            $this->children->markChildTerminalIfNeeded($runId, 'cancelled', null, null, logListenerFailures: true);
+        } catch (Throwable $exception) {
+            if ($this->connection->transactionLevel() > 0) {
+                throw $exception;
+            }
+
+            // Never the raw message: a database error carries the bound prompt or output.
+            $this->safeLog($this->logger, 'warning', 'laravel-swarm: a cancelled durable child could not be reported to its parent; swarm:recover retries it.', [
+                'parent_run_id' => $parentRunId,
+                'child_run_id' => $runId,
+                'exception_class' => $exception::class,
+            ]);
+        }
     }
 
     public function updateQueueRouting(string $runId, ?string $connection, ?string $queue): void

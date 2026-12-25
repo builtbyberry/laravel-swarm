@@ -124,7 +124,7 @@ it('retains captured signal plaintext and redacted operational payloads with sea
         ->and(DB::table('swarm_contexts')->where('run_id', $response->runId)->value('input'))->toStartWith('sw0:');
 })->with([true, false]);
 
-it('does not age reclaim a child intent claimed before child creation', function () {
+it('fails a child intent claimed before child creation once its claim is stale, and never starts it', function () {
     $response = WorkflowSwarm::make()->dispatchDurable('parent-task');
     $store = app(DurableRunStore::class);
     $store->createChildRun($response->runId, 'uncreated-child', WorkflowSwarm::class, 'child-wait', ['input' => 'child-task']);
@@ -135,7 +135,8 @@ it('does not age reclaim a child intent claimed before child creation', function
     expect($store->undispatchedChildRuns($response->runId))->toBe([])
         ->and($store->find('uncreated-child'))->toBeNull()
         ->and($store->childRunForChild('uncreated-child')['dispatched_at'])->not->toBeNull()
-        ->and($store->find($response->runId)['status'])->toBe('waiting');
+        ->and($store->childRunForChild('uncreated-child')['status'])->toBe('failed')
+        ->and($store->find($response->runId)['status'])->not->toBe('waiting');
     Http::assertNothingSent();
 });
 

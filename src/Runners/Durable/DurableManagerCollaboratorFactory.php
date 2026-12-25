@@ -82,7 +82,9 @@ class DurableManagerCollaboratorFactory
             'container' => $this->application,
         ]);
 
+        $fanOuts = $this->application->make(QueuedFanOutScope::class);
         $runContext = $this->application->makeWith(DurableRunContext::class, [
+            'fanOuts' => $fanOuts,
             'config' => $config,
             'durableRuns' => $durableRuns,
             'contextStore' => $contextStore,
@@ -178,6 +180,7 @@ class DurableManagerCollaboratorFactory
             'jobs' => $jobs,
             'connection' => $connection,
             'eager' => $eager,
+            'fanOuts' => $fanOuts,
         ]);
         $boundary = $this->application->makeWith(DurableBoundaryCoordinator::class, [
             'durableRuns' => $durableRuns,
@@ -210,6 +213,7 @@ class DurableManagerCollaboratorFactory
             'admission' => $admission,
             'connection' => $connection,
             'joinRelease' => $joinRelease,
+            'container' => $this->application,
         ]);
         $memoryReplayCoordinator = $this->application->make(MemoryReplayCoordinator::class);
         $hierarchical = $this->application->makeWith(DurableHierarchicalCoordinator::class, [
@@ -302,6 +306,7 @@ class DurableManagerCollaboratorFactory
             'checkpoints' => $checkpointCoordinator,
             'outbox' => $outbox,
             'eager' => $eager,
+            'recorder' => $recorder,
         ]);
         $branchAdvancer = $this->application->makeWith(DurableBranchAdvancer::class, [
             'durableRuns' => $durableRuns,

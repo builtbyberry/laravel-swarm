@@ -21,6 +21,7 @@ use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Events\SwarmCompleted;
 use BuiltByBerry\LaravelSwarm\Events\SwarmFailed;
 use BuiltByBerry\LaravelSwarm\Events\SwarmStarted;
+use BuiltByBerry\LaravelSwarm\Exceptions\DurableRunIdInUseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\GuardrailViolation;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
@@ -35,6 +36,8 @@ use BuiltByBerry\LaravelSwarm\Jobs\BroadcastSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeNativeAgentSettingsSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeNativeInputSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeSwarm;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
+use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableSwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\QueuedSwarmResponse;
 use BuiltByBerry\LaravelSwarm\Responses\StreamableSwarmResponse;
@@ -51,6 +54,7 @@ use BuiltByBerry\LaravelSwarm\Support\NativeInputManifest;
 use BuiltByBerry\LaravelSwarm\Support\PendingAgentRun;
 use BuiltByBerry\LaravelSwarm\Support\PendingSwarmRun;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use BuiltByBerry\LaravelSwarm\Support\SwarmExecutionState;
 use BuiltByBerry\LaravelSwarm\Support\SwarmPayloadLimits;
@@ -63,6 +67,7 @@ use Laravel\Ai\Attributes\WithoutBroadcasting;
 use Laravel\Ai\Contracts\Agent;
 use Laravel\Ai\Contracts\AgentInput;
 use Laravel\Ai\Messages\UserMessage;
+use Psr\Log\LoggerInterface;
 use Throwable;
 
 /**
@@ -80,6 +85,8 @@ use Throwable;
  */
 class SwarmRunner
 {
+    use SafeReporting;
+
     public function __construct(
         protected ConfigRepository $config,
         protected ContextStore $contextStore,
@@ -107,6 +114,7 @@ class SwarmRunner
         protected DispatchValidator $validator,
         protected LeaseManager $leases,
         protected NativeInputManager $nativeInputs,
+        protected LoggerInterface $logger,
     ) {}
 
     /**
@@ -192,6 +200,7 @@ class SwarmRunner
      */
     protected function runWithExecutionMode(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task, ExecutionMode $executionMode): ?SwarmResponse
     {
+        $this->refuseDurableRunId($task);
         $startedAt = MonotonicTime::now();
         $topology = $this->resolver->resolveTopology($swarm);
         $this->validator->ensureSwarmHasAgents($swarm);
@@ -317,7 +326,9 @@ class SwarmRunner
                 $this->nativeInputs->abandon($context);
             }
             throw $e;
-        } catch (LostSwarmLeaseException) {
+        } catch (LostSwarmLeaseException $lost) {
+            $this->logLostLease($context->runId, $swarm::class, $lost);
+
             return null;
         } catch (Throwable $exception) {
             if (! $historyStarted) {
@@ -342,7 +353,9 @@ class SwarmRunner
                             $contextTtl,
                         );
                     }
-                } catch (LostSwarmLeaseException) {
+                } catch (LostSwarmLeaseException $lost) {
+                    $this->logLostLease($context->runId, $swarm::class, $lost, $exception);
+
                     return null;
                 }
 
@@ -385,6 +398,7 @@ class SwarmRunner
      */
     public function stream(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): StreamableSwarmResponse
     {
+        $this->refuseDurableRunId($task);
         $this->validator->ensureStreamableTopology($swarm);
         $topology = $this->resolver->resolveTopology($swarm);
         $context = RunContext::fromTask($task);
@@ -415,6 +429,7 @@ class SwarmRunner
         // Honor a swarm's #[WithoutBroadcasting(...)] declaration: excluded
         // stream-event types still flow through the returned stream (so replay
         // and terminal persistence are unaffected) but are never broadcast.
+        $this->refuseDurableRunId($task);
         $withoutBroadcasting = WithoutBroadcasting::eventsFor($swarm);
 
         return $this->stream($swarm, $task)
@@ -432,6 +447,7 @@ class SwarmRunner
      */
     public function queue(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): QueuedSwarmResponse
     {
+        $this->refuseDurableRunId($task);
         $this->validator->validateForDispatch($swarm);
         $this->validator->ensureQueueable($swarm);
         $this->validator->ensureContainerResolvable($swarm);
@@ -482,6 +498,7 @@ class SwarmRunner
      */
     public function broadcastOnQueue(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task, Channel|array $channels): QueuedSwarmResponse
     {
+        $this->refuseDurableRunId($task);
         $this->validator->ensureStreamableTopology($swarm);
         $this->validator->validateForDispatch($swarm);
         $this->validator->ensureQueueable($swarm);
@@ -583,6 +600,54 @@ class SwarmRunner
         return new DurableSwarmResponse($pendingDispatch, $this->durable, $start->runId);
     }
 
+    /**
+     * Refuse to start a non-durable run under the run ID of an existing durable run,
+     * before anything runs or is written. Only a caller-supplied RunContext can carry
+     * an existing run ID: every other task form starts under a fresh one.
+     *
+     * @param  SwarmTaskInput  $task
+     */
+    public function refuseDurableRunId(string|array|RunContext|AgentInput|UserMessage $task): void
+    {
+        if ($task instanceof RunContext && $this->ownedByDurableRun($task->runId)) {
+            throw DurableRunIdInUseException::forRunId($task->runId);
+        }
+    }
+
+    /**
+     * Whether a durable run owns this run ID. Asked only when this process keeps a
+     * database record a run could overwrite: history, context, or callbacks (which
+     * follow the global persistence driver). A process that keeps everything in the
+     * cache writes nothing a durable run owns, and makes no query.
+     */
+    protected function ownedByDurableRun(string $runId): bool
+    {
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || ! $this->writesDatabaseRunRecords()) {
+            return false;
+        }
+
+        return $this->durableRuns->isDurableRun($runId);
+    }
+
+    protected function writesDatabaseRunRecords(): bool
+    {
+        $global = $this->config->get('swarm.persistence.driver', 'cache');
+
+        if ($global === 'database') {
+            return true;
+        }
+
+        foreach (['history', 'context'] as $store) {
+            $driver = $this->config->get("swarm.{$store}.driver");
+
+            if ((blank($driver) ? $global : $driver) === 'database') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     protected function assertNativeRecipientsExist(Swarm $swarm, Topology $topology, RunContext $context): void
     {
         if ($topology === Topology::Hierarchical) {
@@ -627,15 +692,19 @@ class SwarmRunner
         $contextTtl = (int) $this->config->get('swarm.context.ttl', 3600);
         $context->mergeMetadata($violation->safeContextMetadata());
 
-        $this->historyStore->recordPreflightFailure(
-            $context->runId,
-            $swarm::class,
-            $topology->value,
-            $context,
-            $context->metadata,
-            $violation,
-            $contextTtl,
-        );
+        // A durable dispatch rejected under a durable run's own ID leaves that run's
+        // history alone; the event and the audit still report the rejected attempt.
+        if (! ($executionMode === ExecutionMode::Durable && $this->ownedByDurableRun($context->runId))) {
+            $this->historyStore->recordPreflightFailure(
+                $context->runId,
+                $swarm::class,
+                $topology->value,
+                $context,
+                $context->metadata,
+                $violation,
+                $contextTtl,
+            );
+        }
 
         $this->events->dispatch(new SwarmFailed(
             runId: $context->runId,
@@ -730,7 +799,8 @@ class SwarmRunner
         $contextTtl = (int) $this->config->get('swarm.context.ttl', 3600);
         $queueLeaseSeconds = $this->leases->resolveQueueLeaseSeconds($timeoutSeconds);
 
-        // The lease is taken only while the run is released to its join; a stray or
+        // The lease is taken only while the run is released to its join, or while its first
+        // fan-out was never saved and the durable lease taken for it is past; a stray or
         // duplicate delivery is acknowledged here as a no-op.
         $acquisition = $this->historyStore->acquireQueuedRunContinuationLease($runId, $contextTtl, $queueLeaseSeconds);
 
@@ -740,6 +810,31 @@ class SwarmRunner
 
         [$durableRun, $context] = $this->readQueuedHierarchicalContinuation($runId);
 
+        // At index 0 the first fan-out was never saved, and the workers before it are run
+        // again (#756). The claim decided that from the row it locked. This read is an
+        // ordinary one, and inside an application's older MySQL snapshot it can still show
+        // index 0 after the group was saved and joined: then no worker is called.
+        $replaysFirstFanOut = (int) $durableRun['next_step_index'] === 0;
+
+        if ($replaysFirstFanOut !== $acquisition->replaysFirstFanOut) {
+            throw new SwarmException("Swarm run [{$runId}] was read at step index [{$durableRun['next_step_index']}], which is not the state its continuation lease was taken in.");
+        }
+
+        // The replay writes under the lease only: its context is published by the fan-out, and
+        // ownership is checked again before each worker call, since a cancel can land there.
+        $assertOwned = null;
+
+        if ($replaysFirstFanOut) {
+            $history = $this->historyStore;
+
+            if (! $history instanceof DatabaseRunHistoryStore) {
+                throw new SwarmException("Swarm run [{$runId}] can only replay its first parallel group on the bundled database run history store.");
+            }
+
+            $token = (string) $acquisition->executionToken;
+            $assertOwned = static fn () => $history->assertQueuedLeaseHeld($runId, $token, $queueLeaseSeconds);
+        }
+
         // The join applies the durable parallel failure policy before anything runs past
         // it, as the step-durable join does. A join that must fail is failed through the
         // durable terminal path, and the job returns normally: a policy failure is final,
@@ -748,7 +843,9 @@ class SwarmRunner
             if ($this->durable->failQueueHierarchicalJoinIfPolicyFails($runId, $context)) {
                 return null;
             }
-        } catch (LostSwarmLeaseException|LostDurableLeaseException) {
+        } catch (LostSwarmLeaseException|LostDurableLeaseException $lost) {
+            $this->logLostLease($runId, $swarm::class, $lost);
+
             return null;
         }
 
@@ -761,18 +858,22 @@ class SwarmRunner
             ttlSeconds: $contextTtl,
             leaseSeconds: $queueLeaseSeconds,
             executionToken: $acquisition->executionToken,
-            verifyOwnership: null,
+            verifyOwnership: $assertOwned,
             context: $context,
             contextStore: $this->contextStore,
             artifactRepository: $this->artifactRepository,
             historyStore: $this->historyStore,
             events: $this->events,
             queueHierarchicalParallelCoordination: 'multi_worker',
+            persistContext: $replaysFirstFanOut ? static fn (RunContext $context): null => null : null,
+            beforeInvocation: $assertOwned,
         );
 
         try {
             $outcome = $this->hierarchical->continueQueuedAfterParallelJoin($state, $durableRun);
-        } catch (LostSwarmLeaseException) {
+        } catch (LostSwarmLeaseException $lost) {
+            $this->logLostLease($runId, $swarm::class, $lost);
+
             return null;
         } catch (Throwable $exception) {
             try {
@@ -792,8 +893,18 @@ class SwarmRunner
             // F-D1 guarantee for the deferral path: a reclaim never double-dispatches.
             try {
                 $this->durable->enterQueueHierarchicalParallelCoordination($state, $outcome);
-            } catch (LostSwarmLeaseException) {
-                return null;
+            } catch (LostSwarmLeaseException $lost) {
+                $this->logLostLease($runId, $swarm::class, $lost);
+            } catch (Throwable $exception) {
+                // An ordinary error in a first fan-out fails the run, as on its first attempt.
+                // Left to recovery, one that always happens would call the workers before the
+                // group again on every sweep. A fan-out that was saved let the lease go, so an
+                // error after that records nothing here.
+                if ($replaysFirstFanOut) {
+                    $this->handleResumeFailure($state, $swarm, $topology, $context, $exception, $startedAt, $contextTtl, $runId);
+                }
+
+                throw $exception;
             }
 
             return null;
@@ -844,7 +955,7 @@ class SwarmRunner
      * write terminal context, fail the coordination row, and emit SwarmFailed + audit.
      *
      * Re-raise is the caller's responsibility so the original exception still surfaces.
-     * Returns silently on LostSwarmLeaseException so the caller can decide to swallow.
+     * A lost lease is logged here, and nothing else is written.
      */
     protected function handleResumeFailure(
         SwarmExecutionState $state,
@@ -858,7 +969,9 @@ class SwarmRunner
     ): void {
         try {
             $this->historyStore->fail($context->runId, $exception, $contextTtl, $state->executionToken, $state->leaseSeconds);
-        } catch (LostSwarmLeaseException) {
+        } catch (LostSwarmLeaseException $lost) {
+            $this->logLostLease($runId, $swarm::class, $lost, $exception);
+
             return;
         }
 
@@ -883,6 +996,21 @@ class SwarmRunner
             $exception,
             MonotonicTime::elapsedMilliseconds($startedAt),
         );
+    }
+
+    /**
+     * A worker that no longer owns its run stops, and its job usually ends normally: this
+     * is the only trace of it (#740). $failure is the error the worker was recording as the run's
+     * failure when it found the lease gone.
+     */
+    protected function logLostLease(string $runId, string $swarmClass, Throwable $lost, ?Throwable $failure = null): void
+    {
+        $this->safeLog($this->logger, 'warning', 'laravel-swarm: a queued swarm worker lost the execution lease of its run and stopped; what it had not saved yet is not saved. If a wait was opened or a signal sent from inside this worker and the run does not show it, it was lost: open the wait again before sending the signal again.', array_filter([
+            'run_id' => $runId,
+            'swarm_class' => $swarmClass,
+            'exception' => $lost::class,
+            'failure' => $failure !== null ? $failure::class : null,
+        ]));
     }
 
     /**
@@ -912,7 +1040,9 @@ class SwarmRunner
                     $this->historyStore->complete($context->runId, $capturedResponse, $contextTtl, $state->executionToken, $state->leaseSeconds);
                 },
             );
-        } catch (LostSwarmLeaseException) {
+        } catch (LostSwarmLeaseException $lost) {
+            $this->logLostLease($context->runId, $swarm::class, $lost);
+
             return null;
         }
 

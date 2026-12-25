@@ -65,9 +65,10 @@ decisions remain outside this input surface. See
 
 - PHP **^8.4**
 - Laravel **^13.46.0** (requires `illuminate/concurrency` **^13.46.0**; [why 13.46.0](UPGRADING.md#laravel-13460-is-now-the-minimum))
-- `laravel/ai` **^1.0**
+- `laravel/ai` **^1.3.0** ([why 1.3.0](UPGRADING.md#laravelai-130-is-now-the-minimum))
+- With database persistence: **MySQL**, **MariaDB**, **PostgreSQL** or **SQLite**. Microsoft SQL Server is not supported. CI runs SQLite, MySQL 8 and PostgreSQL 16, not MariaDB.
 
-PHP **^8.4** is supported alongside PHP 8.5. As of **v0.27.0**, the official `laravel/ai` requirement is **^1.0**. Upgrade the dependency and Swarm together; see [UPGRADING.md](UPGRADING.md#upgrading-to-v0270).
+PHP **^8.4** is supported alongside PHP 8.5. As of **v0.30.0**, the official `laravel/ai` requirement is **^1.3.0**. Upgrade the dependency and Swarm together; see [UPGRADING.md](UPGRADING.md#laravelai-130-is-now-the-minimum).
 
 Before upgrading to v0.28, follow the required migration, worker-restart,
 `APP_KEY`, and config-cache steps in
@@ -79,13 +80,17 @@ durable-wait migration rollout in [UPGRADING.md](UPGRADING.md#upgrading-to-v0290
 and preview the explicit `0.28-to-0.29`
 [upgrade recipe](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/upgrade-assistant.md#swarm-v029-recipe).
 
+Before upgrading to v0.30, update `laravel/ai` to 1.3.0 or later and follow the
+[order of the upgrade](UPGRADING.md#order-of-the-upgrade): it has a migration, and old and
+new workers must not run together. There is no upgrade recipe for v0.30.
+
 **No special stability configuration is required.** Laravel AI 1.0 is a stable release, so this package declares `"minimum-stability": "stable"` and installs cleanly into an application that does the same.
 
 Earlier versions of this document asked you to set `"minimum-stability": "dev"` in your application's `composer.json`. That is no longer necessary, and as of **v0.23.0** it is no longer recommended — it loosens the resolution floor for your *entire* dependency tree, not just for Swarm. If you added those keys solely to install this package, you can remove them.
 
 Laravel Swarm orchestrates the same Laravel AI agents, providers, and streams as your application. Treat Composer updates to Laravel or `laravel/ai` as integration-test events: run your test suite and any queued, streamed, or durable swarm smoke paths after dependency changes. This package's [changelog](CHANGELOG.md) covers Swarm-owned changes; it does not replace verification against upstream Laravel or Laravel AI releases.
 
-The declared `laravel/ai ^1.0` range permits compatible 1.x releases. Treat minor
+The declared `laravel/ai ^1.3.0` range permits compatible 1.x releases. Treat minor
 and patch updates as integration-test events; a successful Composer resolution
 alone does not verify an application's workflow behavior. See the
 [Laravel AI 1.0 upgrade guidance](UPGRADING.md#upgrading-to-v0270).
@@ -701,9 +706,14 @@ Use [Persistence And History](https://github.com/builtbyberry/laravel-swarm/blob
 - Schedule `swarm:relay` every minute for durable execution, the audit outbox,
   and terminal workflow callbacks. One schedule covers all three lanes; for
   faster durable steps turn on eager dispatch rather than running it more often.
-  Without it, durable runs stall after the first step (with eager dispatch on,
-  only lost pushes and relay-driven work), queued audit failures accumulate
-  without retry, and enabled terminal callbacks remain pending. Use
+  Without the relay, durable runs stall after the first step (with eager
+  dispatch on, only lost pushes and relay-driven work stall, except on `sync`
+  and `deferred`, where every later step and branch does), queued audit failures
+  accumulate without retry, and enabled terminal callbacks remain pending.
+  Eager dispatch shortens step and branch latency on connections that eagerly
+  push them. With `sync`, `deferred`, or a failover path that can reach either
+  before a terminal member, relay cadence governs delivery. Queued hierarchical
+  join resumes also wait for the relay. Use
   `swarm:relay --type=audit` or `swarm:relay --type=callback` to drain one lane
   during focused recovery. To poll without a framework boot per tick, run
   `swarm:relay --daemon` under a supervisor instead of the schedule entry. See [Durable Execution](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-execution.md),

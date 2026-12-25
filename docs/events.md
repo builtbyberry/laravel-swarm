@@ -213,7 +213,7 @@ Event::listen(SwarmStepStarted::class, function (SwarmStepStarted $event): void 
 
 **Full class:** `BuiltByBerry\LaravelSwarm\Events\SwarmStepCompleted`
 
-**When it fires:** after a single agent step finishes successfully and its result is recorded.
+**When it fires:** after a single agent step finishes successfully and its result is recorded. In a durable run that is before the step's checkpoint, so a synchronous listener that reads `ContextStore` sees the context from before the step. In a sequential run, a change it writes there is overwritten when that checkpoint commits.
 
 | Property | Type | Description |
 |---|---|---|
@@ -497,7 +497,7 @@ Event::listen(SwarmChildCompleted::class, function (SwarmChildCompleted $event):
 
 **Full class:** `BuiltByBerry\LaravelSwarm\Events\SwarmChildFailed`
 
-**When it fires:** when a durable child swarm fails. The `failure` property carries structured failure information if available.
+**When it fires:** when a durable child swarm fails or is cancelled. The `failure` property carries structured failure information if available. The parent continues, unless the child was [required](durable-child-swarms.md#requiring-a-child-swarm): then `SwarmFailed` follows for a parent that has not itself been cancelled.
 
 | Property | Type | Description |
 |---|---|---|

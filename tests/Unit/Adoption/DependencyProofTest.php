@@ -11,7 +11,7 @@ function adoptionProofInputs(string $lane = 'minimum'): array
 {
     $manifest = json_decode(file_get_contents(dirname(__DIR__, 3).'/composer.json'), true, flags: JSON_THROW_ON_ERROR);
     $packages = [
-        ['name' => 'laravel/ai', 'version' => 'v1.0.0', 'source' => ['type' => 'git', 'url' => 'https://github.com/laravel/ai.git', 'reference' => '101c7ea33cd8569d82570f753fbf38e48b7d3d95']],
+        ['name' => 'laravel/ai', 'version' => 'v1.3.0', 'source' => ['type' => 'git', 'url' => 'https://github.com/laravel/ai.git', 'reference' => '6837b4c557f67e04e8a13d882fe7724032278c27']],
         // Stable lanes carry the exact floor release; the moving lane carries the captured branch head.
         ['name' => 'laravel/framework', 'version' => $lane === 'moving-dev' ? '13.x-dev' : 'v13.46.0', 'source' => ['type' => 'git', 'url' => 'https://github.com/laravel/framework.git', 'reference' => $lane === 'moving-dev' ? str_repeat('a', 40) : '7129f8a374a0fa604800440050edb827a3d9113e']],
     ];
@@ -33,7 +33,8 @@ it('rejects a minimum lane that does not execute the exact declared floor', func
         'framework-below-floor' => $args[1]['packages'][1]['version'] = 'v13.45.0',
         'framework-ref' => $args[1]['packages'][1]['source']['reference'] = str_repeat('a', 40),
         'framework-source' => $args[1]['packages'][1]['source']['url'] = 'https://github.com/fork/framework.git',
-        'ai-version' => $args[1]['packages'][0]['version'] = 'v1.0.1',
+        'ai-version' => $args[1]['packages'][0]['version'] = 'v1.3.1',
+        'ai-below-floor' => $args[1]['packages'][0]['version'] = 'v1.2.3',
         'ai-ref' => $args[1]['packages'][0]['source']['reference'] = str_repeat('a', 40),
         'unrestored-pest' => $args[0]['require-dev']['pestphp/pest'] = '^4.7',
         'unrestored-plugin' => $args[0]['require-dev']['pestphp/pest-plugin-laravel'] = '^4.1',
@@ -47,7 +48,7 @@ it('rejects a minimum lane that does not execute the exact declared floor', func
     ['framework-below-floor', 'exact official Laravel v13.46.0'],
     ['framework-ref', 'exact official Laravel v13.46.0'],
     ['framework-source', 'official source'],
-    ['ai-version', 'exact official AI v1.0.0'], ['ai-ref', 'exact official AI v1.0.0'],
+    ['ai-version', 'exact official AI v1.3.0'], ['ai-below-floor', 'exact official AI v1.3.0'], ['ai-ref', 'exact official AI v1.3.0'],
     ['unrestored-pest', 'restore the normal Pest 5'], ['unrestored-plugin', 'restore the normal Pest 5'],
     ['unrestored-framework', 'restore the normal Pest 5'],
 ]);
@@ -84,6 +85,7 @@ it('rejects changed production constraints and non official resolutions', functi
     match ($mutation) {
         'php' => $args[0]['require']['php'] = '^8.3',
         'ai-floor' => $args[0]['require']['laravel/ai'] = '^0.10.3',
+        'ai-old-floor' => $args[0]['require']['laravel/ai'] = '^1.0',
         'illuminate' => $args[0]['require']['illuminate/contracts'] = '^12.0',
         'json-schema' => $args[0]['require']['illuminate/json-schema'] = '^13.0',
         'concurrency' => $args[0]['require']['illuminate/concurrency'] = '^13.0',
@@ -101,7 +103,7 @@ it('rejects changed production constraints and non official resolutions', functi
     };
     expect(implode(' ', adoptionDependencyErrors(...$args)))->toContain($expected);
 })->with([
-    ['php', 'PHP ^8.4'], ['ai-floor', 'AI ^1.0'], ['illuminate', 'Illuminate constraint'],
+    ['php', 'PHP ^8.4'], ['ai-floor', 'AI ^1.3.0'], ['ai-old-floor', 'AI ^1.3.0'], ['illuminate', 'Illuminate constraint'],
     ['json-schema', 'Illuminate constraint'], ['concurrency', 'Illuminate constraint: concurrency'],
     ['concurrency-old-floor', 'Illuminate constraint: concurrency'], ['repositories', 'repository or patch'], ['patches', 'repository or patch'],
     ['stability', 'stable official'], ['prefer-stable', 'stable official'], ['version', 'Stable AI'],
@@ -114,7 +116,7 @@ it('rejects a laravel/ai development branch in the moving lane even at a full co
     $args[1]['packages'][0]['version'] = $version;
     $args[1]['packages'][0]['source']['reference'] = $reference;
     $args[2] = $args[1];
-    expect(adoptionDependencyErrors(...$args))->toContain('Stable AI must be >=1.0.0 and <2.0.0.');
+    expect(adoptionDependencyErrors(...$args))->toContain('Stable AI must be >=1.3.0 and <2.0.0.');
 })->with([['1.x-dev', str_repeat('a', 40)], ['0.x-dev', str_repeat('a', 40)], ['dev-main', str_repeat('a', 40)], ['1.x-dev', 'moving']]);
 
 it('parses the actual nightly workflow and requires hard gates after verified moving resolution', function () {
@@ -155,7 +157,7 @@ it('preserves full Pest 5 coverage and proves the Laravel floor on the lowest la
     expect($coverage[0])->not->toHaveKeys(['if', 'continue-on-error']);
     $normalSetup = array_values(array_filter($normal['steps'], fn (array $step): bool => str_starts_with($step['uses'] ?? '', 'shivammathur/setup-php@')))[0];
     expect($normalSetup['with']['coverage'])->toBe('xdebug');
-    expect($normalSetup['with']['ini-values'])->toBe('memory_limit=1G');
+    expect($normalSetup['with']['ini-values'])->toBe('memory_limit=2G');
     $normalCommands = implode("\n", array_column($normal['steps'], 'run'));
     expect($normalCommands)->not->toContain('policy.advisories.ignore', 'policy.advisories.block');
     $manifest = json_decode(file_get_contents(dirname(__DIR__, 3).'/composer.json'), true, flags: JSON_THROW_ON_ERROR);
@@ -167,7 +169,7 @@ it('preserves full Pest 5 coverage and proves the Laravel floor on the lowest la
             '@php -d memory_limit=512M vendor/bin/pest --group=ci-serial',
         ])
         ->and($manifest['scripts']['test:coverage:ci'])->toBe([
-            'vendor/bin/pest --parallel --processes=4 --max-batch-size=1 --exclude-group=ci-serial --coverage --min=80',
+            'SWARM_COVERAGE_COMPACT=1 vendor/bin/pest --parallel --processes=4 --max-batch-size=1 --exclude-group=ci-serial --coverage --min=80',
             '@php -d memory_limit=512M vendor/bin/pest --group=ci-serial',
         ]);
     foreach (['test:ci', 'test:coverage:ci'] as $script) {
@@ -209,7 +211,7 @@ it('preserves full Pest 5 coverage and proves the Laravel floor on the lowest la
     expect(array_keys($workflow['jobs']))->toBe(['tests']);
     $runs = array_values(array_filter(array_column($normal['steps'], 'run')));
     $ordered = [
-        'composer update --with laravel/ai:1.0.0 --prefer-lowest --prefer-stable --prefer-dist --no-interaction --no-progress',
+        'composer update --with laravel/ai:1.3.0 --prefer-lowest --prefer-stable --prefer-dist --no-interaction --no-progress',
         "php .github/workflows/verify-adoption-dependencies.php \${{ matrix.dependencies == 'lowest' && 'minimum' || 'current' }}",
         'composer test:coverage:ci',
         'composer test:process-concurrency:ci',
@@ -242,9 +244,11 @@ it('keeps mutation coverage on the hosted stable driver without weakening its ba
     expect($workflow['on'])->toHaveKeys(['schedule', 'workflow_dispatch']);
     expect($workflow['permissions'])->toBe(['contents' => 'read']);
     $job = $workflow['jobs']['mutate'];
-    expect($job['continue-on-error'])->toBeTrue()
+    // The workflow gates no pull request, so a run that ends without a score must show as failed.
+    expect($job)->not->toHaveKey('continue-on-error')
         ->and($job['timeout-minutes'])->toBe(240);
     $steps = array_column($job['steps'], null, 'name');
+    expect($steps['Run Pest mutation testing'])->not->toHaveKey('continue-on-error');
     expect($steps['Setup PHP']['with'])->toMatchArray([
         'php-version' => '8.5',
         'coverage' => 'xdebug',
@@ -425,16 +429,16 @@ BASH);
     }
 })->with(['valid', 'unavailable', 'empty', 'malformed', 'wrong-branch', 'ambiguous']);
 
-it('accepts current stable AI 1.x while refusing other majors prereleases and dev identities', function (string $lane, string $version, bool $accepted) {
+it('accepts stable AI 1.x from the floor up while refusing older releases other majors prereleases and dev identities', function (string $lane, string $version, bool $accepted) {
     $args = adoptionProofInputs($lane);
     $args[1]['packages'][0]['version'] = $version;
-    if ($version !== 'v1.0.0') {
-        // Any stable 1.x release at its own commit, not only the v1.0.0 floor the minimum lane pins.
+    if ($version !== 'v1.3.0') {
+        // Any stable 1.x release from the floor up at its own commit, not only the v1.3.0 floor the minimum lane pins.
         $args[1]['packages'][0]['source']['reference'] = str_repeat('e', 40);
     }
     $args[2] = $args[1];
     expect(adoptionDependencyErrors(...$args) === [])->toBe($accepted);
-})->with(['current', 'moving-dev'])->with([['v1.0.0', true], ['v1.0.1', true], ['v1.2.3', true], ['v1.3.0', true], ['v0.11.2', false], ['v2.0.0', false], ['v1.1.0-beta.1', false], ['1.x-dev', false]]);
+})->with(['current', 'moving-dev'])->with([['v1.3.0', true], ['v1.3.1', true], ['v1.6.0', true], ['v1.0.0', false], ['v1.2.3', false], ['v0.11.2', false], ['v2.0.0', false], ['v1.4.0-beta.1', false], ['1.x-dev', false]]);
 
 it('retains process skips analysis memory compliance and advisory policy in the executable gates', function () {
     $root = dirname(__DIR__, 3);
@@ -452,7 +456,7 @@ it('retains process skips analysis memory compliance and advisory policy in the 
         expect($steps[$name]['if'])->toBe("matrix.dependencies == 'stable-latest'");
         expect($steps[$name])->not->toHaveKey('continue-on-error');
     }
-    expect($steps['Install lowest dependencies']['run'])->toContain('--with laravel/ai:1.0.0');
+    expect($steps['Install lowest dependencies']['run'])->toContain('--with laravel/ai:1.3.0');
     $audit = Yaml::parseFile($root.'/.github/workflows/audit.yml')['jobs']['audit'];
     expect($audit['continue-on-error'])->toBeTrue();
     expect(array_column($audit['strategy']['matrix']['resolution'], 'flags'))->toBe(['--prefer-stable', '--prefer-lowest --prefer-stable']);

@@ -16,11 +16,12 @@ the manual equivalent of every step the installer performs.
 
 - PHP **^8.4**
 - Laravel **^13.46.0** (requires `illuminate/concurrency` **^13.46.0**; [why 13.46.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravel-13460-is-now-the-minimum))
-- `laravel/ai` **^1.0** (a transitive dependency, installed by Composer)
+- `laravel/ai` **^1.3.0** (a transitive dependency, installed by Composer; [why 1.3.0](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#laravelai-130-is-now-the-minimum))
+- With database persistence: **MySQL**, **MariaDB**, **PostgreSQL** or **SQLite**. Microsoft SQL Server is not supported. CI runs SQLite, MySQL 8 and PostgreSQL 16, not MariaDB.
 
-PHP **^8.4** is supported alongside PHP 8.5. As of **v0.27.0**, the official
-`laravel/ai` requirement is **^1.0**. Update the dependency and Swarm together;
-see the [upgrade instructions](../UPGRADING.md#upgrading-to-v0270). Retest the
+PHP **^8.4** is supported alongside PHP 8.5. As of **v0.30.0**, the official
+`laravel/ai` requirement is **^1.3.0**. Update the dependency and Swarm together;
+see the [upgrade instructions](../UPGRADING.md#laravelai-130-is-now-the-minimum). Retest the
 application's workflow paths after resolving Laravel or Laravel AI updates.
 
 **No special stability configuration is required.** Laravel AI 1.0 is a stable

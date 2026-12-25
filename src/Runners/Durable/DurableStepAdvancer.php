@@ -9,8 +9,11 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Enums\Topology;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
+use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException;
+use BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmOpenException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Runners\DurableHierarchicalStepResult;
+use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
 use BuiltByBerry\LaravelSwarm\Runners\NativeOutcomeValidator;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
@@ -41,6 +44,7 @@ class DurableStepAdvancer
         protected DurableOutbox $outbox,
         protected LoggerInterface $logger,
         protected DurableEagerDispatcher $eager,
+        protected DurableRunRecorder $recorder,
     ) {}
 
     /**
@@ -113,7 +117,7 @@ class DurableStepAdvancer
         // the lease: the durable lease is that run's coordination lease, and taking it
         // would run the continuation on the wrong path beside its own. The entry it was
         // pushed for directly is settled so the relay does not deliver it again; a relay
-        // push carries none, its row already gone.
+        // push carries no entry id and leaves cleanup to the relay.
         if ($this->runs->isQueueHierarchicalParallel($run)) {
             $this->ignoreQueueHierarchicalAdvance($run, $expectedStepIndex, $outboxEntryId);
 
@@ -123,6 +127,11 @@ class DurableStepAdvancer
         $stepLeaseSeconds = $this->runs->validateStepTimeoutSeconds((int) $run['step_timeout_seconds']);
         $attemptStartedAt = Carbon::now('UTC');
         $token = $this->durableRuns->acquireLease($runId, $expectedStepIndex, $stepLeaseSeconds);
+
+        // A required child has failed while the run still waits on something else.
+        if ($token === null && $this->durableRuns instanceof DatabaseDurableRunStore) {
+            $token = $this->durableRuns->acquireLeaseForFailedRequiredChild($runId, $expectedStepIndex, $stepLeaseSeconds);
+        }
 
         if ($token === null) {
             // A job pushed directly on commit for a retry this worker's clock does not
@@ -144,6 +153,12 @@ class DurableStepAdvancer
         $run = $this->runs->requireRun($runId);
         $context = $this->runs->loadContext($runId);
         $stepLeaseSeconds = $this->runs->validateStepTimeoutSeconds((int) $run['step_timeout_seconds']);
+
+        // Before the deadline: a child recovery had to fail is often told after it, and the
+        // failure is to name that child. A requested cancellation still comes first.
+        if (($run['cancel_requested_at'] ?? null) === null && $this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds)) {
+            return;
+        }
 
         if ($this->runs->hasTimedOut($run)) {
             try {
@@ -167,10 +182,25 @@ class DurableStepAdvancer
 
         [$swarm, $state] = $this->executionBuilder->build($run, $token, $context, $expectedStepIndex, $stepLeaseSeconds);
         $hierarchicalResult = null;
+        $step = null;
+
+        // The last step is already checkpointed, and the run has only waited for a required
+        // child since: this job completes it and runs no agent (#638). A hierarchical
+        // plan's route cursor says the same for its run.
+        $isFinishing = $run['topology'] === Topology::Sequential->value && $expectedStepIndex >= (int) $run['total_steps'];
+        $holdForRequiredChild = fn (): bool => $this->recorder->holdForRequiredChild($runId, $context);
 
         try {
             if ($run['topology'] === Topology::Parallel->value) {
-                $this->parallel->advance($state, $run, $token, $stepLeaseSeconds, $expectedStepIndex);
+                try {
+                    $this->parallel->advance($state, $run, $token, $stepLeaseSeconds, $expectedStepIndex);
+                } catch (RequiredChildSwarmFailedException) {
+                    $this->endForRequiredChild($run, $token, $context, $stepLeaseSeconds);
+                } catch (RequiredChildSwarmOpenException) {
+                    // The cursor stays at the join, which runs no agent when it runs again.
+                    // Top-level parallel branch events stay unsealed, as documented.
+                    $this->checkpoints->checkpointAndDispatch([...$run, 'durable_streaming' => false], $swarm, $token, $context, $stepLeaseSeconds, $expectedStepIndex, null, null, $holdForRequiredChild, $state->nativeSettingsAttempt);
+                }
 
                 return;
             }
@@ -191,7 +221,7 @@ class DurableStepAdvancer
                 }
 
                 $step = $hierarchicalResult->step;
-            } else {
+            } elseif (! $isFinishing) {
                 // The attempt epoch is the run's recovery count, bumped before any
                 // recovery/retry re-dispatch — so a re-executed node streams under a
                 // strictly higher epoch than its crashed attempt (#298 F2). The
@@ -208,6 +238,12 @@ class DurableStepAdvancer
             return;
         } catch (Throwable $exception) {
             try {
+                // A run whose required child failed ends as it would have had this step not
+                // thrown, and is not retried. The job still reports what the step threw.
+                if ($this->endForRequiredChild($run, $token, $context, $stepLeaseSeconds)) {
+                    throw $exception;
+                }
+
                 $retry = $this->retryHandler->scheduleRunRetryIfAllowed($run, $swarm, $context, $token, $stepLeaseSeconds, $expectedStepIndex, $exception);
                 if ($retry['scheduled']) {
                     return;
@@ -237,6 +273,11 @@ class DurableStepAdvancer
             return;
         }
 
+        // A required child may have failed while this step ran: the step is not the last word.
+        if ($this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds)) {
+            return;
+        }
+
         if (($run['pause_requested_at'] ?? null) !== null) {
             try {
                 $this->terminal->pauseRun($run, $token, $context);
@@ -249,19 +290,27 @@ class DurableStepAdvancer
 
         $nextStepIndex = $hierarchicalResult !== null && $hierarchicalResult->nextStepIndex !== null
             ? $hierarchicalResult->nextStepIndex
-            : $expectedStepIndex + 1;
+            : ($isFinishing ? $expectedStepIndex : $expectedStepIndex + 1);
         $isComplete = in_array($run['topology'], [Topology::Hierarchical->value, Topology::StaticHierarchical->value], true)
             ? $hierarchicalResult?->complete === true
             : $nextStepIndex >= (int) $run['total_steps'];
 
         if ($isComplete) {
             try {
-                $this->terminal->completeRun($run, $token, $context, $stepLeaseSeconds, $step ?? null, $hierarchicalResult, nativeSettingsAttempt: $state->nativeSettingsAttempt, sealFinalNode: true);
+                $this->terminal->completeRun($run, $token, $context, $stepLeaseSeconds, $step, $hierarchicalResult, nativeSettingsAttempt: $state->nativeSettingsAttempt, sealFinalNode: true);
+
+                return;
             } catch (LostDurableLeaseException|LostSwarmLeaseException) {
                 return;
-            }
+            } catch (RequiredChildSwarmFailedException) {
+                $this->endForRequiredChild($run, $token, $context, $stepLeaseSeconds);
 
-            return;
+                return;
+            } catch (RequiredChildSwarmOpenException) {
+                // Save the last step below and wait for the child. Declared waits and
+                // children are still not entered after a last step.
+                $enterDurableBoundary = $holdForRequiredChild;
+            }
         }
 
         try {
@@ -273,13 +322,64 @@ class DurableStepAdvancer
                 $stepLeaseSeconds,
                 $nextStepIndex,
                 $hierarchicalResult,
-                $step ?? null,
+                $step,
                 $enterDurableBoundary,
                 $state->nativeSettingsAttempt,
             );
         } catch (LostDurableLeaseException|LostSwarmLeaseException) {
             return;
         }
+    }
+
+    /**
+     * failForRequiredChild(), except that a cancellation requested meanwhile comes first.
+     *
+     * @param  array<string, mixed>  $run
+     */
+    protected function endForRequiredChild(array $run, string $token, RunContext $context, int $stepLeaseSeconds): bool
+    {
+        $runId = (string) $run['run_id'];
+
+        if (($this->runs->requireRun($runId)['cancel_requested_at'] ?? null) === null) {
+            return $this->failForRequiredChild($run, $token, $context, $stepLeaseSeconds);
+        }
+
+        if (! $this->durableRuns instanceof DatabaseDurableRunStore || $this->durableRuns->failedRequiredChild($runId) === null) {
+            return false;
+        }
+
+        try {
+            $this->terminal->cancelRun($run, $token, $context);
+        } catch (LostDurableLeaseException|LostSwarmLeaseException) {
+            // Another worker holds the run, or recovery will queue its step again.
+        }
+
+        return true;
+    }
+
+    /**
+     * Fail the run if a required child of it failed or was cancelled. It is never retried:
+     * the child has ended, and no agent of this run failed. Returns whether the job is done.
+     *
+     * @param  array<string, mixed>  $run
+     */
+    protected function failForRequiredChild(array $run, string $token, RunContext $context, int $stepLeaseSeconds): bool
+    {
+        $child = $this->durableRuns instanceof DatabaseDurableRunStore
+            ? $this->durableRuns->failedRequiredChild((string) $run['run_id'])
+            : null;
+
+        if ($child === null) {
+            return false;
+        }
+
+        try {
+            $this->terminal->failRun($run, $token, new RequiredChildSwarmFailedException($child['child_run_id'], $child['child_swarm_class'], $child['status']), $context, $stepLeaseSeconds);
+        } catch (LostDurableLeaseException|LostSwarmLeaseException) {
+            // Another worker holds the run, or recovery will queue its step again.
+        }
+
+        return true;
     }
 
     /**

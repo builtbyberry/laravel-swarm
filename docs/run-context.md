@@ -109,6 +109,12 @@ $context = RunContext::from(
 );
 ```
 
+A run ID that belongs to a durable run, live or ended, cannot be reused by an ordinary run.
+`prompt()`, `run()`, `stream()`, `broadcast()`, `broadcastNow()`, `queue()` and
+`broadcastOnQueue()` throw `DurableRunIdInUseException` before anything runs, and the
+durable run is left as it was. A second `dispatchDurable()` under the same ID is refused by
+the durable run's own record. Use a different key for each kind of run.
+
 ### `$input`
 
 **Type:** `string`
@@ -119,7 +125,7 @@ The original task prompt as a string. When you pass an array to `prompt()` or `R
 
 **Type:** `array<string, mixed>`
 
-An associative array for carry-forward state between agents. This is where the swarm runtime stores `last_output` after each sequential step, making the previous agent's response available as the next agent's prompt. When you pass an array to `prompt()` directly, the array is stored in `$data` as well as serialized into `$input`.
+An associative array for carry-forward state between agents. This is where the swarm runtime stores `last_output` after each sequential step, making the previous agent's response available as the next agent's prompt. A durable run saves it when the step's checkpoint commits. When you pass an array to `prompt()` directly, the array is stored in `$data` as well as serialized into `$input`.
 
 Use `$data` for information that agents or your application code need to act on during the run — structured task keys, intermediate computed values, or accumulated step outputs. `$data` is available on `$response->context->data` after a synchronous `prompt()` call.
 
@@ -260,7 +266,7 @@ For durable runs that use waits and signals, the context carries signal payloads
 
 ### `signalPayload(string $name): mixed`
 
-Returns the payload array sent with the named signal, or `null` if no matching signal has been recorded:
+Returns the payload sent with the signal that closed the named wait, or `null` if none has been recorded. Pass the wait's name, as it was opened or declared:
 
 ```php
 $approval = $context->signalPayload('approval_received');
@@ -272,7 +278,7 @@ if (is_array($approval) && $approval['approved'] === true) {
 
 ### `waitOutcome(string $name): ?DurableWaitOutcome`
 
-Returns a `DurableWaitOutcome` for the named wait, or `null` if no outcome has been recorded yet:
+Returns a `DurableWaitOutcome` for the named wait, or `null` if no outcome has been recorded yet. Pass the wait's name, as it was opened or declared:
 
 ```php
 $outcome = $context->waitOutcome('approval_received');

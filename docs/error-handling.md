@@ -21,7 +21,7 @@ Regardless of execution mode, Laravel Swarm applies a consistent terminal failur
 3. Artifacts and context from completed steps are preserved. Steps that already checkpointed (durable) or recorded (all modes) are not lost.
 4. The run ID remains valid for inspection via `SwarmHistory` and, for durable runs, `DurableSwarmManager::inspect()`.
 
-For input guardrail blocks on dispatch paths (`queue()`, `broadcastOnQueue()`, `dispatchDurable()`), the failure row is written before the exception propagates — so history is always present even if the run never started executing agents.
+For input guardrail blocks on dispatch paths (`queue()`, `broadcastOnQueue()`, `dispatchDurable()`), the failure row is written before the exception propagates — so history is always present even if the run never started executing agents. The one exception is a `dispatchDurable()` under the run ID of an existing durable run: that run's history is left alone, while the exception is still thrown and `SwarmFailed` still dispatched. The other entry points refuse a durable run's ID with `DurableRunIdInUseException` before guardrails run, and write nothing.
 
 ## Native Tool Failures
 
@@ -33,7 +33,7 @@ the run takes the terminal failure path.
 changed this upstream. A throwing tool no longer ends the run: the handler's
 exception is wrapped in an internal `ToolExecutionException`, and the text
 generation loop reports it and hands the model `The tool call failed: <message>`
-as a failed tool result so the agent can recover. On `laravel/ai` 1.0–1.3 the
+as a failed tool result so the agent can recover. On `laravel/ai` 1.3 the
 exception simply propagated.
 
 Swarm preserves its own contract across that change.
@@ -43,7 +43,7 @@ which behavior you get:
 | Value | Behavior |
 | --- | --- |
 | `propagate` (default) | The handler's own exception is rethrown and the swarm run fails, on every supported `laravel/ai` version. |
-| `recover` | Defer to `laravel/ai`. On >= 1.4 the failure is reported and returned to the model and the run continues; on 1.0–1.3 `laravel/ai` has no such recovery, so this behaves as `propagate`. |
+| `recover` | Defer to `laravel/ai`. On >= 1.4 the failure is reported and returned to the model and the run continues; on 1.3 `laravel/ai` has no such recovery, so this behaves as `propagate`. |
 
 An unrecognised value falls back to `propagate`. The read itself stays quiet,
 because it happens inside the failure path — `swarm:health` is where the
@@ -145,7 +145,7 @@ alive at the first level on 1.4.1+: set `recover`, or hold `laravel/ai` at 1.4.0
 ### When `propagate` does not apply
 
 `propagate` is implemented by a wildcard `ToolFailed` listener that rethrows from
-inside `laravel/ai`'s own catch block, which is the program point where 1.0–1.3
+inside `laravel/ai`'s own catch block, which is the program point where 1.3
 failed. It therefore holds **only while that event dispatch reaches Swarm's
 listener.** On `laravel/ai` >= 1.4, two things leave `laravel/ai`'s recovery in
 place regardless of the configured policy:
@@ -266,19 +266,7 @@ See [Guardrails](guardrails.md) for the full behavior contract, inheritance rule
 
 **Public properties:** none beyond the inherited `message`.
 
-**Catching it:** In most applications, `LostSwarmLeaseException` surfaces as a failed queue job rather than a caught exception. Listen to `SwarmFailed` and inspect `$event->exceptionClass` to distinguish lease loss from other failures:
-
-```php
-use BuiltByBerry\LaravelSwarm\Events\SwarmFailed;
-use BuiltByBerry\LaravelSwarm\Exceptions\LostSwarmLeaseException;
-
-// In your EventServiceProvider or AppServiceProvider
-Event::listen(SwarmFailed::class, function (SwarmFailed $event) {
-    if ($event->exceptionClass === LostSwarmLeaseException::class) {
-        Log::warning('Swarm lease lost', ['run_id' => $event->runId]);
-    }
-});
-```
+**Catching it:** The queued worker handles it: it stops, dispatches no `SwarmFailed`, and its job usually ends normally. Since v0.30.0 it logs a warning that begins `laravel-swarm: a queued swarm worker lost the execution lease of its run and stopped`, with `run_id`, `swarm_class` and `exception`. Alert on that warning to see lease loss. Cancelling a run while its worker is running logs it too.
 
 ---
 
@@ -384,6 +372,38 @@ try {
 **When thrown:** when the orchestration deadline set by `#[Timeout]` is exceeded. See [Timeout Behavior](#timeout-behavior) for the exact semantics.
 
 **Public properties:** none beyond the inherited `message`.
+
+---
+
+### `UnrecoverableChildIntentException`
+
+**Full class:** `BuiltByBerry\LaravelSwarm\Exceptions\UnrecoverableChildIntentException`
+
+**When used:** `swarm:recover` found a child swarm whose worker died before starting it, and either the input its parent gave it is not available or the worker had already claimed the child. You cannot catch it: recovery records it as the failure class of the child, closes the parent's wait as `child_failed`, dispatches `SwarmChildFailed` and logs an error. Dispatch the work again, under a new run id, if it is still needed.
+
+See [A worker that dies before starting the child](durable-child-swarms.md#a-worker-that-dies-before-starting-the-child).
+
+---
+
+### `RequiredChildSwarmFailedException`
+
+**Full class:** `BuiltByBerry\LaravelSwarm\Exceptions\RequiredChildSwarmFailedException`
+
+**When used:** a child swarm the parent marked as required failed or was cancelled. You cannot catch it: the durable worker records it as the parent's failure and dispatches `SwarmFailed`. The failure record holds `child_run_id` and `child_swarm_class` next to `class`, also when capture settings redact its message. With `swarm.capture.inputs` and `swarm.capture.outputs` both on, the exception on the event also has `$childRunId`, `$childSwarmClass` and `$childStatus` (`failed` or `cancelled`); otherwise the event carries a redacted `SwarmException` and names this class in `exceptionClass`. For the cause, see the child's `failure` under `children` in `php artisan swarm:inspect <parent-run-id> --json`.
+
+See [Requiring a child swarm](durable-child-swarms.md#requiring-a-child-swarm).
+
+---
+
+### `DurableRunIdInUseException`
+
+**Full class:** `BuiltByBerry\LaravelSwarm\Exceptions\DurableRunIdInUseException`
+
+**When thrown:** when `prompt()`, `run()`, `stream()`, `broadcast()`, `broadcastNow()`, `queue()` or `broadcastOnQueue()` is given a `RunContext` whose run ID belongs to a durable run, live or ended, and when a queued invoke or broadcast job is handled under such an ID. It is thrown before any agent runs or anything is written, so the durable run is left as it was. Start the run under a new run ID. (v0.30.0+)
+
+**Public properties:** none beyond the inherited `message`, which names the run ID.
+
+See [Upgrading](../UPGRADING.md#a-run-id-that-belongs-to-a-durable-run-is-refused-748).
 
 ---
 
@@ -573,7 +593,12 @@ Callback deliveries are persisted in `swarm_callback_deliveries`.
   reuse that positive result. An installation without the callback table re-probes once per terminal
   write so a migration becomes visible without a worker restart. It then retains that writer's
   pre-feature transaction behavior, except `recordPreflightFailure()` always uses one transaction
-  to make its write-once check atomic. The indexed
+  for its write-once check, and the history write and callback settlement share it. Its write itself
+  excludes a finished row, so a cancel or failure nested on the same connection between its locking read and
+  its write is kept, and `catch` is armed in that transaction only when the preflight failure was
+  recorded. This covers the stored history and callback settlement only: the caller can still
+  dispatch `SwarmFailed` for the rejected attempt. If another writer inserts the run's history after
+  its existence check, the insert error is raised. The indexed
   check cannot be removed safely: another process may have registered the row before the switch was
   turned off. This database-driver write-once terminal-history guarantee does not apply to the cache
   history driver.
@@ -755,9 +780,11 @@ Note: for `queue()` and `broadcastOnQueue()`, input guardrails run twice — onc
 - Redispatches runs where the lease has expired and the status is `pending` or `running`
 - Releases branch parents that are waiting on branches that have all reached terminal state. The release and the continuation's outbox row commit together; `swarm:relay` pushes the continuation (or eager dispatch, for step-durable runs), so run the relay as well, on a schedule or as a daemon
 - Dispatches due retries (runs where `next_retry_at` has passed)
+- Redispatches a retry in the stale-run sweep if its worker dies after taking the lease, before or after it starts running, once the lease has expired and the row has been idle for `swarm.durable.recovery.grace_seconds`.
 - Releases timed-out durable waits
+- Delivers the outcome of a child swarm whose parent was never told, and continues the parent (with a custom store, only an outcome already recorded on the child)
 
-Recovery is safe to run repeatedly — it is idempotent. It does not replay completed steps. Schedule it frequently:
+Recovery is safe to run repeatedly — it is idempotent. It does not replay completed steps, except the workers before the first parallel group of a coordinated `queue()` run whose group was never saved; see [Hierarchical Routing](hierarchical-routing.md#queue). Schedule it frequently:
 
 ```php
 use Illuminate\Support\Facades\Schedule;

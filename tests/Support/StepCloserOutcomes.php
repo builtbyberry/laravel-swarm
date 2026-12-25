@@ -625,10 +625,11 @@ final class StepCloserOutcomes
     }
 
     /**
-     * G8: a wait closes after the step published its history and before it writes its
-     * context back (the recorder's two writes are separate transactions). The row the step
-     * wrote holds both the step's own output and the closer's outcome, written under the
-     * step's own durable lease.
+     * G8: a wait closes after the step published its history and before it writes to its
+     * context row (the recorder's two writes are separate transactions). The row the step
+     * wrote, under its own durable lease, holds the closer's outcome and still the previous
+     * step's output; the checkpoint then saves the step's own output beside the outcome
+     * (#726).
      */
     public static function closedBetweenRecorderWrites(string $closer): void
     {
@@ -661,9 +662,16 @@ final class StepCloserOutcomes
             ->and($afterWrite)->toBeArray()
             ->and($stepToken)->toBeString()
             ->and($afterWrite['token'])->toBe($stepToken)
-            ->and($afterWrite['row']['data']['last_output'] ?? null)->toBe('writer-out')
-            ->and($afterWrite['row']['data']['steps'] ?? null)->toBe(2);
+            ->and($afterWrite['row']['data']['last_output'] ?? null)->toBe('researcher-out')
+            ->and($afterWrite['row']['data']['steps'] ?? null)->toBe(1);
 
         self::expectOutcome($afterWrite['row']['metadata'] ?? [], $closed, 'context row the step wrote');
+
+        $checkpointed = self::row($runId);
+
+        expect($checkpointed['data']['last_output'] ?? null)->toBe('writer-out')
+            ->and($checkpointed['data']['steps'] ?? null)->toBe(2);
+
+        self::expectOutcome($checkpointed['metadata'] ?? [], $closed, 'context row after the checkpoint');
     }
 }

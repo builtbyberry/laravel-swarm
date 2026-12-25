@@ -15,6 +15,7 @@ use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Responses\DurableSignalResult;
 use BuiltByBerry\LaravelSwarm\Support\ApplicationTransactionBoundary;
+use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Closure;
@@ -99,6 +100,12 @@ class DurableSignalHandler
      * application commits, which a later resume() in the same transaction then deadlocks
      * against. Laravel's testing transaction wrapper counts as an application transaction.
      *
+     * Outside an application transaction the acceptance is tried up to three times on a
+     * database concurrency error. The wait is closed before the run row is locked, so on
+     * MySQL a step checkpoint inserting its declared wait can deadlock with it, and MySQL
+     * rolls this side back (#662). Each attempt closes, records and publishes afresh.
+     * Inside one, Laravel passes the error out to the application, as before.
+     *
      * @param  array<string, mixed>  $run
      * @return array{0: array<string, mixed>, 1: bool}
      */
@@ -121,15 +128,15 @@ class DurableSignalHandler
             try {
                 $accepted = ApplicationTransactionBoundary::run(
                     $this->connection,
-                    fn (): ?array => $this->connection->transaction(function () use ($store, $runId, $name, $capturedPayload, $idempotencyKey): ?array {
+                    fn (): ?array => $this->connection->transaction(function () use ($store, $run, $runId, $name, $capturedPayload, $idempotencyKey): ?array {
                         $signal = $store->acceptSignal($runId, $name, $capturedPayload, $idempotencyKey);
 
                         if ($signal !== null && $signal['released']) {
-                            $this->publishAcceptance($runId, $name, $signal['id'], $capturedPayload);
+                            $this->publishAcceptance($runId, $run, $name, $signal['id'], $capturedPayload);
                         }
 
                         return $signal;
-                    }),
+                    }, 3),
                     $this->reportRollbackFailure($runId, $name),
                 );
             } catch (DurableWaitSetChangedException $changed) {
@@ -166,7 +173,8 @@ class DurableSignalHandler
      * A store without atomic acceptance: the signal is recorded first and accepted in its
      * own transaction, so an acceptance that aborts leaves the recorded signal behind and
      * the same idempotency key is then a duplicate (see AcceptsDurableSignals). Only a
-     * waiting run's wait is accepted; a paused run's signal is recorded.
+     * waiting run's wait is accepted; a paused run's signal is recorded. The acceptance is
+     * retried as acceptAtomically()'s is (#662); the signal is recorded once, before it.
      *
      * @param  array<string, mixed>  $run
      * @return array{0: array<string, mixed>, 1: bool}
@@ -182,15 +190,15 @@ class DurableSignalHandler
         try {
             $accepted = ApplicationTransactionBoundary::run(
                 $this->connection,
-                fn (): bool => $this->connection->transaction(function () use ($runId, $name, $signal, $capturedPayload): bool {
+                fn (): bool => $this->connection->transaction(function () use ($run, $runId, $name, $signal, $capturedPayload): bool {
                     if (! $this->durableRuns->releaseWaitWithSignal($runId, $name, (int) $signal['id'])) {
                         return false;
                     }
 
-                    $this->publishAcceptance($runId, $name, (int) $signal['id'], $capturedPayload);
+                    $this->publishAcceptance($runId, $run, $name, (int) $signal['id'], $capturedPayload);
 
                     return true;
-                }),
+                }, 3),
                 $this->reportRollbackFailure($runId, $name),
             );
         } catch (DurableWaitSetChangedException $changed) {
@@ -229,25 +237,39 @@ class DurableSignalHandler
     /**
      * Publish an accepted signal to the context and history and move the run on. Runs
      * inside the acceptance transaction.
+     *
+     * Only the context's metadata is written, over the row as it is when the write lands:
+     * another close of the run nested in this transaction (a query listener or a hook) is
+     * kept, and both outcomes are published (#733).
+     *
+     * The payload and outcome are published under each name in publishedNames() (#665).
+     *
+     * @param  array<string, mixed>  $run  the run row
      */
-    protected function publishAcceptance(string $runId, string $name, int $signalId, mixed $capturedPayload): void
+    protected function publishAcceptance(string $runId, array $run, string $name, int $signalId, mixed $capturedPayload): void
     {
-        $context = $this->runs->loadContextForUpdate($runId);
-        $signals = is_array($context->metadata['durable_signals'] ?? null) ? $context->metadata['durable_signals'] : [];
-        $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
-        $signals[$name] = ['payload' => $capturedPayload, 'signal_id' => $signalId];
-        $outcomes[$name] = ['status' => 'signalled', 'payload' => $capturedPayload, 'timed_out' => false];
-        $context->mergeMetadata([
-            'durable_signals' => $signals,
-            'durable_wait_outcomes' => $outcomes,
-        ]);
-        $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds());
+        $names = $this->publishedNames($runId, $name, $signalId);
+
+        $context = $this->runs->writeContextMetadata($runId, $this->contextStore, static function (RunContext $context) use ($names, $signalId, $capturedPayload): void {
+            $signals = is_array($context->metadata['durable_signals'] ?? null) ? $context->metadata['durable_signals'] : [];
+            $outcomes = is_array($context->metadata['durable_wait_outcomes'] ?? null) ? $context->metadata['durable_wait_outcomes'] : [];
+
+            foreach ($names as $published) {
+                $signals[$published] = ['payload' => $capturedPayload, 'signal_id' => $signalId];
+                $outcomes[$published] = ['status' => 'signalled', 'payload' => $capturedPayload, 'timed_out' => false];
+            }
+
+            $context->mergeMetadata([
+                'durable_signals' => $signals,
+                'durable_wait_outcomes' => $outcomes,
+            ]);
+        }, fn (RunContext $context) => $this->contextStore->put($this->capture->activeContext($context), $this->runs->ttlSeconds()));
 
         // History follows the run: it stays waiting while another wait is open or the
         // run is still at its branch boundary — which is what a queued-hierarchical
         // continuation lease requires — and is written before any join is released.
         $updated = $this->runs->requireRun($runId);
-        $this->historyStore->syncDurableState($runId, $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
+        $this->historyStore->syncDurableState($runId, $updated['status'], $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($updated));
 
         if ($this->runs->closerDispatchesStep($updated)) {
             $this->eager->enqueueStep($runId, (int) $updated['next_step_index'], $updated['queue_connection'], $updated['queue_name']);
@@ -261,6 +283,38 @@ class DurableSignalHandler
     }
 
     /**
+     * The names an accepted signal is published under: the name of each wait it closed,
+     * as the wait was opened, and the name it was sent with (#665).
+     *
+     * A database whose collation treats two names as equal closes a wait whose name is
+     * spelled differently from the signal's: MySQL's default collation ignores case, so
+     * `gate` closes `Gate`. RunContext::waitOutcome() and signalPayload() compare names
+     * exactly, and a declared wait is read back under its own name, so the outcome is
+     * published under the wait's name; the sent name is kept, so a read with it still
+     * works. Every closed wait is linked to the signal (see releaseWaitWithSignal()), and
+     * this transaction wrote those rows, after the store locked the run row. A store that
+     * links none publishes under the sent name alone.
+     *
+     * @return list<string>
+     */
+    protected function publishedNames(string $runId, string $name, int $signalId): array
+    {
+        $names = [];
+
+        foreach ($this->durableRuns->waits($runId) as $wait) {
+            $waitName = $wait['name'] ?? null;
+
+            if (is_string($waitName) && $waitName !== '' && is_numeric($wait['signal_id'] ?? null) && (int) $wait['signal_id'] === $signalId) {
+                $names[] = $waitName;
+            }
+        }
+
+        $names[] = $name;
+
+        return array_values(array_unique($names));
+    }
+
+    /**
      * @param  array<string, mixed>  $metadata
      * @param  (Closure(Closure(): void): void)|null  $deferEffects  Collect effects for later execution; null invokes them here.
      */
@@ -268,10 +322,18 @@ class DurableSignalHandler
     {
         $run = $this->runs->requireRun($runId);
         $metadata = $this->payloads->payload($metadata);
-        $this->durableRuns->createWait($runId, $name, $reason, $timeoutSeconds, $metadata);
 
-        $context = $this->runs->loadContext($runId);
-        $this->historyStore->syncDurableState($runId, 'waiting', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false);
+        // One transaction, under the run lock createWait() takes first: a step checkpointing
+        // meanwhile finds the wait created and published, or neither. Between the two it
+        // could go past the wait of a run that does not count its waits (#638).
+        $context = $this->connection->transaction(function () use ($runId, $run, $name, $reason, $timeoutSeconds, $metadata): RunContext {
+            $this->durableRuns->createWait($runId, $name, $reason, $timeoutSeconds, $metadata);
+
+            $context = $this->runs->loadContextForUpdate($runId);
+            $this->historyStore->syncDurableState($runId, 'waiting', $this->capture->context($context), $context->metadata, $this->runs->ttlSeconds(), false, leaseSeconds: $this->runs->waitPublishLease($run));
+
+            return $context;
+        }, 3);
 
         $eventMetadata = $this->payloads->eventMetadata($context);
         $notify = function () use ($runId, $run, $name, $reason, $timeoutSeconds, $eventMetadata): void {

@@ -42,11 +42,16 @@ interface DurableRunStore
      * row earlier in the same transaction.
      *
      * Before it writes the context, it merges what wait closers committed since the step
-     * loaded its context (DurableCloserOutcomes::KEYS: signal payloads, wait outcomes and
-     * child statuses) from a locking read of the context row into `$payload->context`, in
-     * place: the row's entry wins for the same wait or child. Callers read the merged
-     * keys back from `$payload->context` for the history and the boundary decision that
-     * follow (#652). An implementation that writes the older context instead erases them.
+     * loaded its context (DurableCloserOutcomes::KEYS: signal payloads, wait outcomes,
+     * child statuses and dispatched children) from a locking read of the context row into
+     * `$payload->context`, in place: the row's entry wins for the same wait or child.
+     * Callers read the merged keys back from `$payload->context` for the history and the
+     * boundary decision that follow (#652). An implementation that writes the older
+     * context instead erases them.
+     *
+     * A close of the run can also run inside this call, in the same transaction, between
+     * that read and the write (a query listener or a hook). The write must keep it (#733);
+     * see DatabaseDurableRunStore::writeStepContext().
      */
     public function waitForBranches(string $runId, BranchWaitPayload $payload): void;
 
@@ -70,6 +75,11 @@ interface DurableRunStore
     public function storeHierarchicalNodeOutput(string $runId, string $nodeId, string $output, int $ttlSeconds): void;
 
     /**
+     * Before it writes `$context`, it merges what wait closers wrote to the context row
+     * into it, in place, as waitForBranches() does, and keeps a close of the run that runs
+     * inside this call in the same transaction (#733). The caller reads the merged keys
+     * back from `$context`.
+     *
      * @param  array<string, mixed>  $routeCursor
      * @param  array<string, mixed>|null  $routePlan
      * @param  array{node_id: string, output: string}|null  $nodeOutput
@@ -133,6 +143,8 @@ interface DurableRunStore
     public function cancelBranches(string $runId, ?string $parentNodeId = null): void;
 
     /**
+     * Include stale pending or running branches whose retry deadline has passed and whose lease has expired (#657).
+     *
      * @return array<int, array<string, mixed>>
      */
     public function recoverableBranches(?string $runId = null, ?string $swarmClass = null, int $limit = 50, int $graceSeconds = 300): array;
@@ -145,7 +157,7 @@ interface DurableRunStore
     public function markCompleted(string $runId, string $executionToken): void;
 
     /**
-     * @param  array{message?: string, class: class-string<\Throwable>, timed_out?: bool}|null  $failure  `message` is omitted when the capture policy Skips failures.
+     * @param  array{message?: string, class: class-string<\Throwable>, timed_out?: bool, child_run_id?: string, child_swarm_class?: string}|null  $failure  `message` is omitted when the capture policy Skips failures.
      */
     public function markFailed(string $runId, string $executionToken, ?array $failure = null): void;
 
@@ -184,6 +196,8 @@ interface DurableRunStore
     public function cancel(string $runId): bool;
 
     /**
+     * Include stale pending or running runs whose retry deadline has passed and whose lease has expired (#657).
+     *
      * @return array<int, array<string, mixed>>
      */
     public function recoverable(?string $runId = null, ?string $swarmClass = null, int $limit = 50, int $graceSeconds = 300): array;
@@ -208,7 +222,9 @@ interface DurableRunStore
      * continuation lease. That lease lives on the run-history row (status flips to
      * 'running' with a stamped leased_until) while the durable run stays 'pending',
      * so this joins the unfinished QueueHierarchicalParallel durable run to its
-     * history row that is 'running' with a lease expired past the grace window.
+     * history row that is 'running' with a lease expired past the grace window. A run
+     * still at step index 0 is returned only once its own durable leased_until is null or
+     * past (#756): its worker may still be saving its first parallel group.
      *
      * @return array<int, array<string, mixed>>
      */
@@ -264,7 +280,9 @@ interface DurableRunStore
      * Open a named wait on the run. A store that refuses a wait close it cannot prove
      * complete (see releaseWaitWithSignal()) must record, with each wait it creates,
      * what it needs to tell later whether a transaction sees every wait created on the
-     * run.
+     * run. A store should refuse, before it writes anything, a wait on a queued
+     * hierarchical run whose first parallel group has not been saved (#740): such a run
+     * has no boundary to wait at.
      *
      * @see DatabaseDurableRunStore::createWait()
      *
@@ -338,6 +356,14 @@ interface DurableRunStore
     public function progress(string $runId): array;
 
     /**
+     * `$contextPayload` is the capture/evidence view of the child's context, so it is
+     * redacted when `swarm.capture.*` says so. It is not what recovery starts the child
+     * with: the bundled database store keeps that separately.
+     *
+     * Repeating a run id replaces an intent nobody has started. It must leave a claimed or
+     * completed child as it is: reset to pending with its claim kept, the child is never
+     * started and its parent waits forever.
+     *
      * @param  array<string, mixed>  $contextPayload
      */
     public function createChildRun(string $parentRunId, string $childRunId, string $childSwarmClass, string $waitName, array $contextPayload): void;
@@ -358,10 +384,7 @@ interface DurableRunStore
      * The claim does NOT expire. A worker killed uncatchably between claiming and
      * committing the child's run — SIGKILL on deploy, `queue:work --timeout`, OOM,
      * eviction — therefore leaves a claim nobody hands back, and that child is not
-     * re-dispatched. That is a known, documented limitation: re-dispatching a stranded
-     * child requires an operational input distinct from the capture/evidence view,
-     * because the stored payload is `[redacted]` under `swarm.capture.inputs=false`
-     * and a sweep would otherwise run the child on the sentinel. See UPGRADING.md.
+     * re-dispatched. That is a known, documented limitation. See UPGRADING.md.
      */
     public function markChildRunDispatched(string $childRunId, ?DateTimeInterface $dispatchedAt = null): bool;
 

@@ -25,7 +25,7 @@ gives the same report, which is verification advice only on 0.29.x.
 
 Already-target 0.29.x receives verification advice only. Other source lines are
 refused. The recipe targets core 0.29.0 and keeps Laravel AI on the supported 1.x
-line with a 1.0.0 minimum, matching core's `laravel/ai ^1.0` requirement.
+line with a 1.0.0 minimum, matching core 0.29's `laravel/ai ^1.0` requirement.
 Companion targets are Pulse 0.3.0, Filament 0.5.0, MCP 0.4.0, and memory-vector
 0.4.0. Their accepted source/target minors are 0.2/0.3, 0.4/0.5, 0.3/0.4, and
 0.3/0.4 respectively.
@@ -79,7 +79,7 @@ php artisan swarm:upgrade --recipe=0.27-to-0.28 --json
 
 Already-target 0.28.x receives verification advice only. Other source lines are
 refused. The recipe targets core 0.28.0 and keeps Laravel AI on the supported 1.x
-line with a 1.0.0 minimum, matching core's `laravel/ai ^1.0` requirement; it does
+line with a 1.0.0 minimum, matching core 0.28's `laravel/ai ^1.0` requirement; it does
 not force v1.1.0. Companion targets are Pulse 0.2.0, Filament 0.4.0, MCP 0.3.0,
 and memory-vector 0.3.0. Their accepted source/target minors are 0.1/0.2,
 0.3/0.4, 0.2/0.3, and 0.2/0.3 respectively.
@@ -92,7 +92,9 @@ availability. Review a Composer dry-run before the intended update.
 The report's short checklist points to [Upgrading to v0.28.0](../UPGRADING.md#upgrading-to-v0280):
 migrate before the code swap on database persistence; configure `APP_KEY` before
 queueing; make authored parallel swarm classes container-resolvable with stable
-reconstructed slots; and treat database run-history terminal status as write-once.
+reconstructed slots; and treat database run-history terminal status as write-once
+(see [what that covers](../UPGRADING.md#run-history-is-write-once-on-database-persistence)
+and [its v0.30.0 extension](../UPGRADING.md#a-finished-runs-history-stays-finished-744)).
 Terminal workflow callbacks are experimental and default-off.
 
 Apply only reviewed action IDs with the same recipe and digest:

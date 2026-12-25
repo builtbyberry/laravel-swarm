@@ -11,8 +11,9 @@ namespace BuiltByBerry\LaravelSwarm\Responses;
  * - skipped:    entries permanently invalid (unknown dispatch_type, unknown queue_connection,
  *               or malformed payload) skipped without dispatch. Each is reported via
  *               report() so it appears in the application error tracker.
- * - failed:     entries that could not be dispatched due to a transient error (queue driver
- *               unavailable, network blip, etc.). These are NOT deleted — they retain their
+ * - failed:     valid entries whose dispatch threw: a transient error (queue driver
+ *               unavailable, network blip, etc.), or a job, queue listener or payload hook
+ *               that threw while the push ran the job inline. These are NOT deleted — they retain their
  *               reserved_at timestamp and become re-claimable after the configured reservation
  *               timeout. Each is reported via report() so the outage appears in the error tracker.
  * - claimed:    total rows atomically reserved in phase 1 of this drain call.

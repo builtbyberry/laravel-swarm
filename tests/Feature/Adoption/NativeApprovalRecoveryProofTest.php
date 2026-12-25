@@ -53,11 +53,11 @@ function nativeApprovalProofCalls(): array
     ];
 }
 
-it('pins the accepted Laravel AI 1.0.0 source while leaving later supported releases behavioral', function () {
-    expect(InstalledVersions::satisfies(new VersionParser, 'laravel/ai', '^1.0'))->toBeTrue();
+it('pins the accepted Laravel AI 1.3.0 source while leaving later supported releases behavioral', function () {
+    expect(InstalledVersions::satisfies(new VersionParser, 'laravel/ai', '^1.3.0'))->toBeTrue();
 
-    if (InstalledVersions::satisfies(new VersionParser, 'laravel/ai', '==1.0.0')) {
-        expect(InstalledVersions::getReference('laravel/ai'))->toBe('101c7ea33cd8569d82570f753fbf38e48b7d3d95');
+    if (InstalledVersions::satisfies(new VersionParser, 'laravel/ai', '==1.3.0')) {
+        expect(InstalledVersions::getReference('laravel/ai'))->toBe('6837b4c557f67e04e8a13d882fe7724032278c27');
     }
 });
 

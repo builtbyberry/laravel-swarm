@@ -284,7 +284,8 @@ class HierarchicalRunner
     }
 
     /**
-     * Resume a queued hierarchical run after coordinated parallel branches join.
+     * Resume a queued hierarchical run after coordinated parallel branches join, or, when
+     * its first fan-out was never saved, replay the plan up to it (#756).
      *
      * @param  array<string, mixed>  $durableRun
      */
@@ -307,6 +308,11 @@ class HierarchicalRunner
             throw new SwarmException("Queued hierarchical coordination run [{$state->context->runId}] is missing its route plan.");
         }
         $plan = HierarchicalRoutePlan::fromArray($planPayload);
+
+        if ((int) $durableRun['next_step_index'] === 0) {
+            return $this->replayToFirstFanOut($state, $plan, $coordinator, $workerMap);
+        }
+
         $cursor = $this->durableCursor($state, $durableRun);
         $parentNodeId = (string) ($durableRun['current_node_id'] ?? '');
 
@@ -441,6 +447,76 @@ class HierarchicalRunner
             $nodeOutputs,
             $finalOutput,
         );
+    }
+
+    /**
+     * Run the stored plan from its start to its first parallel group again. The coordinator
+     * is not called: its plan was saved before the fan-out that was lost. The workers before
+     * the group are, because nothing of theirs was saved with that plan.
+     *
+     * Of the coordinator's own step only the usage is read back. The rest of a stored step is
+     * its capture view, which may be redacted (#455), so no step is rebuilt from it.
+     *
+     * @param  array<class-string, Agent>  $workerMap
+     */
+    protected function replayToFirstFanOut(SwarmExecutionState $state, HierarchicalRoutePlan $plan, Agent $coordinator, array $workerMap): QueueHierarchicalParallelBoundary
+    {
+        // The coordinator's one-shot messages were sent on the first attempt, and are marked
+        // used when a fan-out is saved.
+        $recipient = $state->context->nativeRecipient('generated:coordinator');
+
+        if ($recipient !== null && $recipient->messages !== []) {
+            $state->nativeSettingsAttempt->stage($recipient->settingsId());
+        }
+
+        // The lost attempt left its workers' outputs in the run's memory. A worker that runs
+        // again must not be shown its own output, or that of a worker after it.
+        if ($state->verifyOwnership !== null) {
+            ($state->verifyOwnership)();
+        }
+
+        $state->context->rewindToCoordinator(json_encode($plan->toArray(), JSON_THROW_ON_ERROR));
+
+        $coordinatorUsage = [];
+
+        foreach ((array) ($state->historyStore->find($state->context->runId)['steps'] ?? []) as $step) {
+            $metadata = (array) ($step['metadata'] ?? []);
+
+            if (($metadata['index'] ?? null) === 0 && ($metadata['node_role'] ?? null) === 'coordinator') {
+                $coordinatorUsage = (array) ($metadata['usage'] ?? []);
+            }
+        }
+
+        $steps = [];
+        $mergedUsage = $this->mergeUsageReport([], $coordinatorUsage);
+        $executedNodeIds = [];
+        $executedAgentClasses = [];
+        $parallelGroups = [];
+        $nodeOutputs = [];
+        $nextIndex = 1;
+        $deferral = null;
+
+        $this->executePlan(
+            $state,
+            $plan,
+            $coordinator::class,
+            $workerMap,
+            $steps,
+            $mergedUsage,
+            $executedNodeIds,
+            $executedAgentClasses,
+            $parallelGroups,
+            $nodeOutputs,
+            $nextIndex,
+            $deferral,
+            null,
+        );
+
+        if (! $deferral instanceof QueueHierarchicalParallelBoundary) {
+            throw new SwarmException("Queued hierarchical run [{$state->context->runId}] was replayed to its first parallel group, but its stored route plan has none.");
+        }
+
+        return $deferral;
     }
 
     /**
@@ -955,6 +1031,7 @@ class HierarchicalRunner
                         parallelGroups: $parallelGroups,
                         nodeOutputs: $nodeOutputs,
                         coordinatorClass: $coordinatorClass,
+                        firstFanOut: $startNodeId === null,
                     );
 
                     return '';
@@ -1668,11 +1745,15 @@ class HierarchicalRunner
         }
 
         $this->stepsRecorder->started($state, $index, $agent::class, $input);
-        $snapshot = $this->snapshots->snapshot(
-            $state->context->runId,
-            $index,
-            $this->view->present($state->swarm, $state->context, $agent),
-        );
+        $view = $this->view->present($state->swarm, $state->context, $agent);
+
+        // Application code has run since the last check, and the snapshot of the earlier
+        // attempt is replaced here (#756).
+        if ($state->beforeInvocation !== null) {
+            ($state->beforeInvocation)();
+        }
+
+        $snapshot = $this->snapshots->snapshot($state->context->runId, $index, $view);
 
         $startedAt = MonotonicTime::now();
         ActiveRunContext::enter($state->context->runId, $state->swarm::class, $state->context);
@@ -1682,7 +1763,7 @@ class HierarchicalRunner
                 ? 'generated:coordinator'
                 : ($state->topology === Topology::StaticHierarchical ? 'static:' : 'generated:').(string) ($metadata['node_id'] ?? $index);
             $invocation = $state->context->nativeInvocation($recipient, $input, $state->nativeSettingsAttempt);
-            $response = NativeAgentInvoker::prompt($agent, $invocation, $state->context->runId);
+            $response = NativeAgentInvoker::prompt($agent, $invocation, $state->context->runId, $state->beforeInvocation);
             $this->outcomes->validateResponse($response);
         } finally {
             ActiveRunContext::exit($state->context->runId);

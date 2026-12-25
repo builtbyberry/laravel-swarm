@@ -10,6 +10,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Enums\DurableDispatchType;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
+use BuiltByBerry\LaravelSwarm\Persistence\Exceptions\InvalidOutboxEntryException;
 use BuiltByBerry\LaravelSwarm\Responses\DrainResult;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableJobDispatcher;
 use BuiltByBerry\LaravelSwarm\Runners\DurableRunRecorder;
@@ -21,7 +22,6 @@ use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use BuiltByBerry\LaravelSwarm\Tests\Support\DurableRelayReclaim;
 use Illuminate\Contracts\Config\Repository;
-use Illuminate\Foundation\Bus\PendingDispatch;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Exceptions;
@@ -107,7 +107,7 @@ test('drain skips entries with invalid dispatch_type when type-filtered', functi
 
 test('drain reports and deletes permanently invalid entries when draining without a type filter', function (): void {
     // Without a type filter the bad row IS claimed. dispatchEntry() throws
-    // UnexpectedValueException, which the drain loop catches as a skipped entry:
+    // InvalidOutboxEntryException, which the drain loop catches as a skipped entry:
     // reported to the error handler, deleted from the outbox, and counted in $skipped.
     $outbox = app(DurableOutbox::class);
     $response = FakeSequentialSwarm::make()->dispatchDurable('task');
@@ -136,7 +136,7 @@ test('drain reports and deletes permanently invalid entries when draining withou
 test('drain fails loud with a dedicated diagnostic when an audit row reaches the durable outbox', function (): void {
     // The audit lane drains a separate outbox; an 'audit' dispatch_type must never
     // reach the durable dispatcher. If one is misrouted here, dispatchEntry() throws
-    // an UnexpectedValueException naming the misroute — caught by the drain loop as a
+    // an InvalidOutboxEntryException naming the misroute — caught by the drain loop as a
     // permanently-invalid entry (reported + deleted + counted as skipped), never a
     // silent no-op. Locks the early guard that used to live as a match arm.
     Exceptions::fake();
@@ -162,7 +162,7 @@ test('drain fails loud with a dedicated diagnostic when an audit row reaches the
         ->and($result->skipped)->toBe(1)
         ->and(DB::table('swarm_durable_outbox')->where('run_id', $response->runId)->count())->toBe(0);
 
-    Exceptions::assertReported(fn (UnexpectedValueException $e): bool => str_contains($e->getMessage(), 'was routed to the durable outbox')
+    Exceptions::assertReported(fn (InvalidOutboxEntryException $e): bool => str_contains($e->getMessage(), 'was routed to the durable outbox')
         && str_contains($e->getMessage(), 'swarm_audit_outbox'));
 });
 
@@ -518,7 +518,7 @@ test('swarm:health --durable reports ok when outbox is healthy', function (): vo
 
 /**
  * Helper: bind a DurableJobDispatcher that throws the given exception on every
- * dispatch call, then clear the DurableOutbox singleton so the next resolve
+ * relay push, then clear the DurableOutbox singleton so the next resolve
  * gets a fresh instance backed by the throwing dispatcher.
  */
 function outboxBindThrowingDispatcher(Throwable $exception): void
@@ -527,17 +527,17 @@ function outboxBindThrowingDispatcher(Throwable $exception): void
     {
         public function __construct(private readonly Throwable $error) {}
 
-        public function dispatchStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): PendingDispatch
+        public function pushStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): mixed
         {
             throw $this->error;
         }
 
-        public function dispatchBranch(string $runId, string $branchId, ?string $connection = null, ?string $queue = null): PendingDispatch
+        public function pushBranch(string $runId, string $branchId, ?string $connection = null, ?string $queue = null): mixed
         {
             throw $this->error;
         }
 
-        public function dispatchQueuedResumeById(string $runId, ?string $connection = null, ?string $queue = null): void
+        public function pushQueuedResumeById(string $runId, ?string $connection = null, ?string $queue = null): mixed
         {
             throw $this->error;
         }
@@ -610,7 +610,7 @@ test('drain counts mixed outcomes correctly across dispatched, skipped, and fail
     {
         public int $calls = 0;
 
-        public function dispatchStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): PendingDispatch
+        public function pushStep(string $runId, int $stepIndex, ?string $connection = null, ?string $queue = null): mixed
         {
             $this->calls++;
 
@@ -618,10 +618,8 @@ test('drain counts mixed outcomes correctly across dispatched, skipped, and fail
                 throw new RuntimeException('Queue driver unavailable on second call');
             }
 
-            // Return a no-op PendingDispatch so the first call "succeeds"
-            $job = new AdvanceDurableSwarm($runId, $stepIndex);
-
-            return new PendingDispatch($job);
+            // Push nothing so the first call "succeeds"
+            return null;
         }
     };
 

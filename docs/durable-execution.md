@@ -97,6 +97,10 @@ for the full relay reference, including how to recover from a queue outage.
 By default each step waits for the next relay run before it is queued, so steps
 start at most once per relay interval. For real-time workflows, turn on
 [eager dispatch](#eager-dispatch) rather than scheduling the relay more often.
+Eager dispatch shortens step and branch latency on connections that eagerly
+push them. With `sync`, `deferred`, or a failover path that can reach either
+before a terminal member, relay cadence governs delivery. Queued hierarchical
+join resumes also wait for the relay.
 
 Instead of the schedule entry, the relay can run as one long-lived process under a
 supervisor: `php artisan swarm:relay --daemon`. Use one or the other for a lane,
@@ -267,6 +271,13 @@ Each durable step job:
 That gives retries and recovery a clear boundary. A retry re-runs the current
 step. It does not replay the whole workflow.
 
+A step's output becomes the next step's input only when its checkpoint commits. A
+step that finished but was not checkpointed, because the run was paused while it ran,
+its worker died, or a later error led to a retry, runs again with the input it had. Its
+first output is discarded; the tokens it used still count in a sequential run's total.
+`SwarmStepCompleted` is dispatched before the checkpoint, so a synchronous listener that
+reads `ContextStore` sees the context from before the step.
+
 ## Durable Per-Node Streaming
 
 By default a durable step calls the agent's `prompt()` and records one response per
@@ -316,7 +327,7 @@ a sequential or hierarchical run is sealed the same way when the run completes. 
 `multi_worker` hierarchical run has no step checkpoints between joins, so all of its
 fan-out generations are sealed together when the run completes. A
 **top-level `Topology::Parallel`** run instead converges by completing the run with no
-post-join checkpoint and no completion seal, so its streamed branch events are **never sealed** — they are
+seal after the join or at completion, so its streamed branch events are **never sealed** — they are
 retained-but-uncompacted in `swarm_stream_events` and expire with the rest of the run
 at its data TTL (`swarm.context.ttl`) rather than graduating to cold storage. This is
 deliberate: a top-level parallel run has no subsequent node to fence, so there is no
@@ -429,8 +440,10 @@ by the child finishing, the join is released if the branches are done, or by the
 last branch to finish otherwise; if that hand-off cannot run (for example the
 attempt after the closer's commit fails), `swarm:recover` releases the join on a
 later sweep. A wait that is never signalled and has no timeout keeps the run
-`waiting` at its join; `php artisan swarm:inspect <run-id> --json` shows it. The one exception is `fail_run`: no join is
-released past a branch that fails. On a store that implements
+`waiting` at its join; `php artisan swarm:inspect <run-id> --json` shows it. There are two exceptions. A failed or cancelled
+[required child](durable-child-swarms.md#requiring-a-child-swarm) fails the parent at
+once, open wait or not, and recovery does so if that job is lost. The other is
+`fail_run`: no join is released past a branch that fails. On a store that implements
 `Contracts\ReleasesWaitingRunForFailure`, as the bundled `DatabaseDurableRunStore`
 does, the failure fails the parent at once, open wait or not. A custom or
 decorating store without it falls back: the parent is not failed while a wait is
@@ -656,7 +669,7 @@ These entry points are part of the contract: they resolve durable state through
 
 | Surface | Query / data path | Primary tables / columns |
 | --- | --- | --- |
-| `swarm:recover` | `DurableRecoveryCoordinator` → `recoverable`, `recoverableBranches`, `dueRetries`, `dueRetryBranches`, `strandedQueuedHierarchicalJoins` (bundled store only), `recoverableWaitingJoins`, `recoverableTimedOutWaits`, `parentsWaitingOnTerminalChildren`, `undispatchedChildRuns` | Typed columns on `swarm_durable_runs`, `swarm_durable_branches`, joins to `swarm_durable_waits` |
+| `swarm:recover` | `DurableRecoveryCoordinator` → `recoverable`, `recoverableBranches`, `dueRetries`, `dueRetryBranches`, `strandedQueuedHierarchicalJoins` (bundled store only), `recoverableWaitingJoins`, `recoverableTimedOutWaits`, `endedChildRunCandidates` (bundled store only), `waitingOnFailedRequiredChild` (bundled store only; reads the metadata of closed child waits of waiting runs for the `child_required` mark, in PHP), `parentsWaitingOnTerminalChildren`, `undispatchedChildRunCandidates` then locked reads of each child (bundled store; others use `undispatchedChildRuns`) | Typed columns on `swarm_durable_runs`, `swarm_durable_branches`, `swarm_durable_child_runs`, joins to `swarm_durable_waits`; `recovery_input` of each child recovered |
 | `swarm:inspect`, `swarm:progress` | `DurableSwarmManager::inspect` → `find`, `labels`, `details`, `waits`, `signals`, `progress`, `childRuns`, `branchesFor` | Main row + satellite tables keyed by `run_id` |
 | `swarm:pause` / `resume` / `cancel` | lifecycle controllers → `DurableRunStore` mutations | Typed status / lease / pause columns |
 | `swarm:health --durable` | store readiness probe | Connection to configured durable tables |
@@ -960,6 +973,14 @@ commits. See [concurrent wait creation and resume](https://github.com/builtbyber
 `signal()` is idempotent per `idempotencyKey` (a duplicate delivery is
 reported as `duplicate`, not re-applied) and `recover()` is lease-guarded, so a
 double dispatch is safe.
+Inside an application transaction, `recover()` stops and rethrows the
+wait-timeout close failure if rollback to the closer's own savepoint fails.
+An InnoDB deadlock can remove the whole transaction. Application code can
+also remove the savepoint while the transaction stays open. The join steps that
+run earlier in the sweep stop and rethrow when the transaction itself has ended
+(#739). A retry of the
+outermost transaction can repeat effects that occurred before rollback. See
+[Timeouts](durable-waits-and-signals.md#timeouts).
 
 The same result objects back `DurableSwarmResponse::pause()`/`resume()`/`cancel()`
 and `signal()`.
@@ -1028,6 +1049,15 @@ Durable execution keeps the existing swarm timeout as the overall workflow
 deadline. Each durable step job also uses a dedicated step timeout and lease
 window.
 
+A run whose worker died during a step is picked up by `swarm:recover` once the step's
+lease has expired and the recovery grace period has passed. If the run's deadline has
+passed by then, it fails as timed out instead of running the step again. (A parallel branch
+whose worker died is run again; the run then fails at the join.) With the default
+settings it always has: the timeout, the step lease and the grace period are all 300
+seconds. For a recovered run to continue, set `swarm.timeout` or `#[Timeout]` above the
+time its steps need, plus the longer of the step lease and the grace period, plus the gap
+between `swarm:recover` runs.
+
 Configure the per-step lease window with `SWARM_DURABLE_STEP_TIMEOUT`. The
 value must be a positive integer number of seconds:
 
@@ -1084,11 +1114,31 @@ Schedule::command('swarm:relay')->everyMinute()->withoutOverlapping(max(1, (int)
 
 **Exit codes:** `swarm:relay` exits 0 only when the outbox is genuinely clean —
 every claimed entry was dispatched or permanently removed. It exits 1 when entries
-could not be dispatched due to a transient error (queue driver unavailable). Those
-entries remain in the outbox and are re-claimed on the next relay run. Alert on
+could not be dispatched because the queue driver was unavailable, or because a job,
+queue listener or payload hook threw while the relay delivered them. Those entries
+remain in the outbox and can be re-claimed once their reservation is stale
+(`swarm.durable.relay.reservation_timeout_seconds`, default `60`). Alert on
 non-zero exit codes and cross-reference the `command.relay` audit event
-(`status: "transient_failure"`) to distinguish a queue outage from a hard error
+(`status: "transient_failure"`) to distinguish a failed dispatch from a hard error
 (`status: "error"`).
+
+**Which entries the relay deletes without delivering:** only those whose own row is
+invalid: an unknown `dispatch_type` or `queue_connection`, or a malformed or missing
+payload field. Each is reported and counted as skipped. An exception from anything
+else, whatever its type, keeps the row:
+
+- If the run has ended or its step has already advanced, the next delivery finds
+  nothing to do and the row is deleted.
+- If a listener, a payload hook or the queue driver always throws, or a queued
+  hierarchical resume always throws before it takes its lease, the row is delivered
+  again after each reservation timeout for as long as it keeps throwing. Fix the
+  reported error to clear it.
+- If an inline step's checkpoint rolls back, the step keeps its lease
+  (`swarm.durable.step_timeout`, default `300`). A delivery while the lease is held
+  finds nothing to do and the row is deleted, so the run then needs `swarm:recover`;
+  with the default timeouts this is the usual case. A delivery after the lease
+  expires can repeat the agent call, even when `swarm:recover` is off, until the run
+  reaches its deadline.
 
 **Clearing a backlog after a queue outage:** use `--drain-until-empty` to process
 all pending rows in a single invocation. Add `--max-attempts N` to retry through
@@ -1131,17 +1181,20 @@ With `swarm.durable.eager_dispatch` (`SWARM_DURABLE_EAGER_DISPATCH`, default
 that wrote its outbox row commits, so a run no longer waits for the relay between
 steps. The job deletes its own outbox row once it acquires its lease, and the relay
 only picks up rows whose push was lost. Keep `swarm:relay` scheduled
-`everyMinute()`: on a connection eager dispatch pushes to, it is the recovery
-path, not the delivery path. On the `sync` driver, or a failover chain that can
-reach a `sync` connection, nothing is pushed eagerly and the relay delivers every
-step and branch; see
+`everyMinute()`: on connections that eagerly push steps and branches, it is the
+recovery path, not the delivery path. Eager dispatch shortens step and branch
+latency on connections that eagerly push them. With `sync`, `deferred`, or a
+failover path that can reach either before a terminal member, relay cadence
+governs delivery. Queued hierarchical join resumes also wait for the relay. On
+`sync` and `deferred` the relay runs each step inside its own cycle; see
 [Durable Eager Dispatch](configuration.md#durable-eager-dispatch). A second push of
 the same step (eager plus relay) is a no-op, because a step can be leased only
 once.
 
-When a step ends at a declared wait or a child-swarm dispatch, nothing is pushed
-for the next step: the run is waiting, and the signal, the child's completion, or
-the wait's timeout queues the continuation itself.
+When a step ends at a declared wait or a child-swarm dispatch, or checkpoints while
+another wait on the run is open, nothing is pushed for the next step: the run is
+waiting, and the signal, the child's completion, or the wait's timeout queues the
+continuation itself.
 
 See [Durable Eager Dispatch](configuration.md#durable-eager-dispatch) for the
 reservation-timeout trade-off, how lost pushes are recovered, and what
@@ -1178,7 +1231,9 @@ inspection boundary.
 - put durable swarms on a dedicated queue when the workflow is important or
   provider calls are slow
 - schedule `swarm:relay` every minute (required — dispatches jobs after checkpoint,
-  or recovers lost pushes when [eager dispatch](#eager-dispatch) is on)
+  or recovers lost pushes on connections that eagerly push steps and branches when
+  [eager dispatch](#eager-dispatch) is on; on `sync` and `deferred`, and for queued
+  hierarchical join resumes, its cadence still governs delivery)
 - schedule `swarm:recover` every few minutes
 - schedule `swarm:prune` daily, or more often if retention windows are short
 - keep the queue worker timeout above the longest expected durable step
@@ -1204,11 +1259,14 @@ the default enterprise rollout path.
 
 Durable dispatch depends on the relay. If `swarm:relay` is not scheduled, durable
 runs stall permanently after the first checkpoint — the outbox row is written but
-never drained. With [eager dispatch](#eager-dispatch) on, runs keep moving without
-the relay, so a missing schedule is easy to miss: only a lost push, the queued
-hierarchical resume, and work no job settled stall, and `swarm:health --durable`
+never drained. With [eager dispatch](#eager-dispatch) on, runs on connections that
+eagerly push steps and branches keep moving without the relay, so a missing
+schedule is easy to miss there: only a lost push, the queued hierarchical resume,
+and work no job settled stall, and `swarm:health --durable`
 reports them only once their reservation is older than twice the reservation
-timeout. Run `php artisan swarm:relay` once to unblock a stalled run, then
+timeout. The relay still delivers every later step and branch on `sync` and `deferred`
+connections, so there runs stall at the next checkpoint as they do with eager
+dispatch off. Run `php artisan swarm:relay` once to unblock a stalled run, then
 add it to the scheduler for ongoing operation. `swarm:health --durable` warns when
 unclaimed outbox rows are stale, making it easy to detect a missing relay entry.
 

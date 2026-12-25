@@ -9,6 +9,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\CallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
 use BuiltByBerry\LaravelSwarm\Enums\RelayLane;
+use BuiltByBerry\LaravelSwarm\Exceptions\DeferredIsolationUnsupportedException;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Responses\AuditDrainResult;
 use BuiltByBerry\LaravelSwarm\Responses\CallbackDrainResult;
@@ -22,6 +23,7 @@ use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\Store;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Exceptions;
 use Mockery\MockInterface;
 
 final class CommandOverlapTestLockStore implements LockProvider, Store
@@ -737,6 +739,83 @@ test('a lane lease whose release fails surfaces the existing release error with 
     expect($evidence['status'])->toBe('error')
         ->and($evidence['dispatched_count'])->toBe(4)
         ->and($evidence['contended_lanes'])->toBe([]);
+});
+
+test('a durable deferred stop survives a failed release of the durable lease: the other lanes drain, the release error is reported, and the stop is rethrown (#705)', function (): void {
+    $releaseFails = new class('swarm:commands:relay:durable', 60) extends Illuminate\Cache\Lock
+    {
+        public function acquire(): bool
+        {
+            return true;
+        }
+
+        public function release(): bool
+        {
+            throw new RuntimeException('release backend unavailable');
+        }
+
+        protected function getCurrentOwner(): string
+        {
+            return $this->owner;
+        }
+
+        public function forceRelease(): void {}
+    };
+    useNamedCommandOverlapStore([RelayLane::Durable->leaseKey() => $releaseFails]);
+    Exceptions::fake();
+
+    $stop = new DeferredIsolationUnsupportedException(new DrainResult(2, 0, 0, 4), 7, 'test reason', '13.x', 'deferred');
+    $mocks = relayLaneOutboxMocks();
+    $mocks['durable']->shouldReceive('drain')->once()->andThrow($stop);
+    $mocks['audit']->shouldReceive('drain')->once()->andReturn(new AuditDrainResult(1));
+    $mocks['callback']->shouldReceive('drain')->once()->andReturn(new CallbackDrainResult(1));
+    $sink = commandOverlapRecordingSink();
+
+    try {
+        Artisan::call('swarm:relay');
+        $this->fail('The relay should have rethrown the durable stop.');
+    } catch (DeferredIsolationUnsupportedException $exception) {
+        expect($exception)->toBe($stop);
+    }
+
+    Exceptions::assertReported(fn (SwarmException $e): bool => str_contains($e->getMessage(), 'could not acquire or release command overlap lease [swarm:commands:relay:durable]'));
+
+    $evidence = lastRelayEvidence($sink);
+    expect($evidence['status'])->toBe('error')
+        ->and($evidence['exception_class'])->toBe(DeferredIsolationUnsupportedException::class)
+        ->and($evidence['dispatched_count'])->toBe(2)
+        ->and($evidence['audit_replayed_count'])->toBe(1)
+        ->and($evidence['callback_dispatched_count'])->toBe(1);
+});
+
+test('after a durable deferred stop, a later lane throwing the same exception type is reported and neither replaces the stop nor its durable counts (#705)', function (): void {
+    Exceptions::fake();
+
+    $stop = new DeferredIsolationUnsupportedException(new DrainResult(2, 0, 0, 4), 7, 'test reason', '13.x', 'deferred');
+    $later = new DeferredIsolationUnsupportedException(new DrainResult(9, 0, 0, 9), 8, 'later reason', '13.x', 'other');
+    $mocks = relayLaneOutboxMocks();
+    $mocks['durable']->shouldReceive('drain')->once()->andThrow($stop);
+    $mocks['audit']->shouldReceive('drain')->once()->andThrow($later);
+    $mocks['callback']->shouldReceive('drain')->once()->andReturn(new CallbackDrainResult(1));
+    $sink = commandOverlapRecordingSink();
+
+    try {
+        Artisan::call('swarm:relay');
+        $this->fail('The relay should have rethrown the durable stop.');
+    } catch (DeferredIsolationUnsupportedException $exception) {
+        expect($exception)->toBe($stop);
+    }
+
+    Exceptions::assertReported(fn (DeferredIsolationUnsupportedException $e): bool => $e === $later);
+    Exceptions::assertNotReported(fn (DeferredIsolationUnsupportedException $e): bool => $e === $stop);
+
+    $evidence = lastRelayEvidence($sink);
+    expect($evidence['status'])->toBe('error')
+        ->and($evidence['dispatched_count'])->toBe(2)
+        ->and($evidence['audit_replayed_count'])->toBe(0)
+        ->and($evidence['callback_dispatched_count'])->toBe(1)
+        ->and(commandOverlapLockAvailable(RelayLane::Durable->leaseKey()))->toBeTrue()
+        ->and(commandOverlapLockAvailable(RelayLane::Audit->leaseKey()))->toBeTrue();
 });
 
 test('a lane that becomes contended mid-run is dropped for the rest of the run, even after its holder lets go', function (): void {

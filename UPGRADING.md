@@ -1,5 +1,839 @@
 # Upgrading Laravel Swarm
 
+## Upgrading to v0.30.0
+
+### Order of the upgrade
+
+This release has a migration. With database persistence:
+
+1. Let running steps finish. A sequential run left between a recorded step and its
+   checkpoint repeats that step once on the wrong input
+   ([#726](#a-repeated-step-receives-its-original-input-726)).
+2. Stop everything that runs the old code: the `swarm:recover` schedule, the queue workers,
+   `swarm:relay` (its schedule or its daemon) and any process that starts runs. Stop a relay
+   daemon with `SIGTERM` or `php artisan queue:restart`, not `SIGKILL`.
+3. Run the two queries below that list affected runs, and cancel any run that must not
+   continue: [parents that were never told their child ended](#a-child-swarms-input-is-kept-for-recovery-455)
+   and [runs that would repeat a step](#a-repeated-step-receives-its-original-input-726).
+4. If you do not want child inputs kept, set `SWARM_DURABLE_RETAIN_CHILD_INPUT=false`, and
+   rebuild the configuration cache if you use one.
+5. Update the package and run `php artisan migrate`.
+6. Start only the new version, all workers together: old and new workers must not share
+   runs ([#756](#a-queued-hierarchical-run-is-recovered-when-its-first-fan-out-was-not-saved-756)).
+7. Run `php artisan swarm:health --durable`, then start the `swarm:recover` schedule. Its
+   first sweeps can continue or fail runs that earlier versions left stuck, so expect
+   `SwarmFailed`, `SwarmChildFailed` and `catch` callbacks for old runs.
+
+**Companion packages.** The Pulse, Filament, MCP and memory-vector releases made for v0.29
+require core `^0.29`, so Composer does not install them beside v0.30. Update each one you
+use to a release that allows `^0.30` in the same `composer update`.
+
+### `laravel/ai` 1.3.0 is now the minimum
+
+Swarm now requires `laravel/ai` `^1.3.0`. It was `^1.0` (#722). Check what you have
+installed:
+
+```bash
+composer show laravel/ai
+```
+
+If it is below 1.3.0, set your Swarm constraint to `^0.30.0` and update both together:
+
+```bash
+composer update laravel/ai builtbyberry/laravel-swarm
+```
+
+Updating Swarm alone is refused while your `composer.lock` holds an older
+`laravel/ai`. If your own `composer.json` limits `laravel/ai` to a release below 1.3.0,
+raise that too. The command installs the newest 1.x release your application allows.
+
+**Why.** Two published advisories cover the older releases, so Composer's default
+advisory policy refuses to install them:
+
+- `PKSA-vfs7-5xz6-7srf` (medium): server-side request forgery via client-supplied file
+  URLs, in 1.0.0.
+- `PKSA-q4kk-fdbg-szk2` (low): remote attachment downloads have no size limit, in 1.0.0
+  through 1.2.3.
+
+1.3.0 is the first 1.x release outside both. Swarm's CI never ignores an advisory, so the
+declared minimum is the oldest release Composer will install. See the
+[Packagist advisory list](https://packagist.org/packages/laravel/ai/advisories).
+
+**What you may notice.** Swarm needs no migration, config key or code change for this.
+`laravel/ai` itself changed between 1.0 and 1.3:
+
+- **Default models are newer (1.1.0 and 1.2.0).** An agent that names no model now uses
+  its provider's new default, which can change its output and cost. To keep a model,
+  name it on the agent, or set that provider's `models.text.default` in `config/ai.php`
+  (for Azure, `deployment`).
+- **A provider tool the provider does not support is skipped (1.1.0).** Most providers
+  used to throw before sending the request; now the request goes out without that tool.
+  If you need it refused, check it in your own code; see
+  [native capabilities](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/native-capabilities.md).
+- **A file attached by URL is refused if it is on a private or internal address
+  (1.0.1).** This applies when your application downloads the file. List hosts you trust
+  in `ai.remote_files.allowed_hosts`.
+- **A file attached by URL is refused above 100 MB (1.3.0),** again when your application
+  downloads it. Change the limit, in kilobytes, with `ai.remote_files.max_size`.
+- **Custom classification providers and gateways need a new parameter (1.2.0).** See the
+  [Laravel AI upgrade guide](https://github.com/laravel/ai/blob/v1.3.0/UPGRADE.md#upgrading-to-12-from-10).
+
+If the update takes you to 1.4 or later, also read
+[Native tool failures on `laravel/ai` 1.4](#native-tool-failures-on-laravelai-14) and
+[Anthropic web-search citations on `laravel/ai` 1.4.1](#anthropic-web-search-citations-on-laravelai-141).
+
+### A child swarm's input is kept for recovery (#455)
+
+A new migration,
+`2026_12_12_000001_add_recovery_input_to_swarm_durable_child_runs`, adds a nullable
+`recovery_input` column to `swarm_durable_child_runs` (the table named by
+`swarm.tables.durable_child_runs`). It changes no existing rows. With database
+persistence, stop the workers and the `swarm:recover` schedule, run
+`php artisan migrate`, then start only the new version: durable runs refuse to start
+without the column. If your application turned off the package's own migration loading
+(`LaravelSwarm::ignoreMigrations()` or `LaravelSwarm::$runsMigrations = false`) and runs
+published copies, copy this one migration first with
+`php artisan vendor:publish --tag=swarm-migrations`; step 5 of the v0.29 checklist below
+says how to avoid duplicate copies. An older worker left running still recovers a child from its
+redacted record, as it did before.
+
+**What is stored.** By default Swarm now keeps the input a parent gives a child swarm,
+in that column, until the child finishes, even when `swarm.capture.inputs` is off. It
+is encrypted when `swarm.persistence.encrypt_at_rest` is on (the default), is never
+shown by `swarm:inspect` or the companion dashboards, and is erased when the child
+completes, fails or is cancelled. It holds what the running child's own context
+already holds, but exists from the moment the child is recorded. To keep no copy, set
+`SWARM_DURABLE_RETAIN_CHILD_INPUT=false` before you start the new version.
+
+**What recovery does differently.** A child whose worker died before starting it is
+started with its real input. If that input is not available (retention off, or the
+child was recorded by an earlier version with input capture off), recovery fails the
+child with `UnrecoverableChildIntentException` after
+`swarm.durable.recovery.grace_seconds` and continues its parent. Before, it ran the child on the
+text `[redacted]`. See
+[Durable child swarms](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-child-swarms.md#a-worker-that-dies-before-starting-the-child).
+
+**Children whose worker was killed while starting them.** `swarm:recover` now also fails a
+child that a worker claimed more than `swarm.durable.recovery.grace_seconds` ago and that
+has no run, and continues its parent. Before, the parent waited forever. The first sweep
+after upgrading does this for children already in that state. If you run with a grace
+period of 0, raise it above the time your application needs to start a child.
+
+**Parents that were never told their child ended (#717).** If a child swarm was cancelled
+while idle, or its worker died between ending the child's run and telling the parent, the
+parent waited forever. `swarm:recover` on the new version delivers those outcomes in batches
+sized by `--limit` (50 by default), so a large backlog takes several sweeps, and **the stuck
+parents continue**. A run's deadline
+(`swarm.timeout`, 300 seconds by default, or `#[Timeout]`) counts from its start, waiting
+included, so:
+
+- a parent past its deadline fails as timed out at its next step and dispatches
+  `SwarmFailed`. With the default timeout and the default
+  `swarm.durable.recovery.grace_seconds` (300), that is every parent stuck this way;
+- a parent still inside its deadline runs its next agents.
+
+To find the stuck parents before you start `swarm:recover` on the new version (with the
+default table names):
+
+```sql
+SELECT children.parent_run_id, children.child_run_id, child_runs.status
+FROM swarm_durable_child_runs AS children
+JOIN swarm_durable_runs AS child_runs ON child_runs.run_id = children.child_run_id
+JOIN swarm_durable_runs AS parents ON parents.run_id = children.parent_run_id
+WHERE children.status IN ('pending', 'running')
+  AND child_runs.status IN ('completed', 'failed', 'cancelled')
+  AND parents.finished_at IS NULL;
+```
+
+It also lists a parent whose child ended only moments ago. It leaves out a parent whose
+child's outcome is already on the child's row: earlier versions deliver those too.
+
+To stop one from continuing, cancel it with `php artisan swarm:cancel <parent-run-id>`
+first. If the child's run was already pruned, its outcome is lost and the child is recorded
+as failed.
+
+Cancelling an idle child now continues its parent at once and dispatches `SwarmChildFailed`
+with a null `failure`. Cancelling a parent dispatches it for its idle children too, not only
+for the running ones.
+
+**Runs that could not be ended after their deadline (#720).** Three kinds of run could stay
+unfinished forever: one whose worker was killed during a step and that was recovered after
+its deadline, a parallel run whose branches finished after its deadline, and a parallel run
+under the `fail_run` policy whose branch failed more than `swarm.durable.step_timeout` after
+the fan-out. `swarm:recover` on the new version fails them, once their last lease and the
+grace period have passed, so expect `SwarmFailed`, and any registered `catch` callback, for
+old runs after upgrading. A parent waiting on one as a child swarm is told and continues, or
+fails if it is past its own deadline.
+
+**Custom stores.** The `DurableRunStore` method signatures are unchanged, but a store you
+wrote yourself must change what some of them do to get this release's fixes:
+
+- `recoverable()` and `recoverableBranches()` also return a retry whose deadline has passed
+  and whose lease has expired (#657).
+- `createChildRun()` leaves a claimed or completed child as it is (#713).
+- `waits()` returns each wait's `name` and the `signal_id` that closed it (#665).
+- `createWait()` refuses, before it writes, a wait on a queued hierarchical run whose first
+  parallel group is not saved (#740).
+- `recoverableQueuedResumes()` returns a run still at step index 0 only once its own durable
+  lease is null or past (#756).
+
+A `waitForBranches()` that
+merges the metadata written by wait closers itself must now also keep
+`durable_dispatched_child_swarms` (#638). A subclass of the
+bundled database store that overrides `createChildRun()` should call the parent.
+A subclass that overrides `undispatchedChildRuns()`, `childRuns()`,
+`childRunForChild()` or `parentsWaitingOnTerminalChildren()` should know that recovery,
+child completion, parent cancellation and parent reconciliation no longer call them. If you overrode `childRunForChild()` to give recovery
+a child's real input, remove that override: recovery now uses the kept input.
+
+`DurableSwarmManager::dispatchChildSwarm()` has a new last parameter, `bool $required = false`
+(#716). Calls need no change. A subclass that overrides the method must add it.
+
+**Rolling back.** Let pending children start or finish first, then stop the workers, the
+`swarm:recover` schedule and `swarm:relay`, and roll back only this migration with the v0.30
+package still installed:
+`php artisan migrate:rollback --batch=<its batch> --path=vendor/builtbyberry/laravel-swarm/database/migrations/2026_12_12_000001_add_recovery_input_to_swarm_durable_child_runs.php`
+(`php artisan migrate:status` shows the batch; pass your copy's path if you published it).
+Dropping the column erases the kept inputs, and an earlier version recovers any child still pending from
+its capture view. An earlier version also ignores `required` (#716): let parents with a
+required child end first.
+
+### A run waits at its checkpoint while a wait is open (#658)
+
+A step checkpoint that commits while one of the run's waits is open now leaves the run
+`waiting`. Earlier versions queued the next step anyway. There is no migration and no
+setting.
+
+**A wait with no timeout that nothing closes now holds the run**, where the run used to
+go on. Give such a wait a timeout, or make sure something closes it.
+
+This can hold a run that was already in flight. If an earlier version moved it past an
+open wait, it stops at its next checkpoint until that wait closes. A timeout or a child
+outcome closes it as usual. A signal sent before the upgrade was recorded but not
+accepted. Once the run is `waiting`, send it again, with a **new idempotency key** if you
+use one: the old key is answered as a duplicate. If the wait no longer matters, cancel
+the run with `php artisan swarm:cancel <run-id>`.
+
+The run's deadline (`swarm.timeout`, 300 seconds by default, or `#[Timeout]`) counts from
+its start, time held included. A run released after its deadline fails as timed out at its
+next step.
+
+A wait opened by `wait()` or `dispatchChildSwarm()` while a step is running now holds the
+run the same way, after the step's result is saved (#638). Earlier versions dropped that
+result and ran the step again. If a step opened a wait only because it would be run again
+afterwards, move the work that follows the wait into the next step.
+
+**A wait or an ordinary child opened by the run's last step does not hold it.** The run
+completes at once, and `SwarmCompleted` is dispatched before the wait closes. Earlier
+versions left such a run `waiting` and repeated the step later. If the run must not
+complete before an approval, open the wait in an earlier step. For a child, dispatch it
+with `required: true` (#716): the run then waits for it.
+
+Only the bundled database store and its subclasses hold the run. Nothing changes with a
+custom or decorating `DurableRunStore`: a checkpoint still queues the next step while an
+earlier wait is open, and a step that opens a wait while it runs is still repeated after
+it. A run whose `open_wait_count` is `NULL`, which the package no longer counts, is held for
+a wait opened by `wait()` or `dispatchChildSwarm()` while its step runs. A wait opened
+before the step does not hold it by itself: the checkpoint still queues the next step,
+except after the last step, when the run waits for a required child.
+
+To find these runs after upgrading, list the unfinished runs that have an open wait with
+no timeout (adjust the table names to your configuration). One that is `pending` or
+`running` has not reached its next checkpoint yet. Runs that are waiting as intended are
+listed too, and a wait named `child:...` closes when that child ends.
+
+```sql
+SELECT r.run_id, r.status, w.name, w.created_at
+FROM swarm_durable_runs r
+JOIN swarm_durable_waits w ON w.run_id = r.run_id AND w.status = 'waiting'
+WHERE r.finished_at IS NULL AND w.timeout_at IS NULL;
+```
+
+### A repeated step receives its original input (#726)
+
+A sequential durable step's output is now saved to the run's stored context with the
+checkpoint that moves the run past the step. Earlier versions saved it just before, so a
+step that ran again after a pause, a dead worker or a retried error could receive its own
+earlier output as its prompt. There is no migration and no setting.
+
+**A synchronous `SwarmStepCompleted` listener that reads `ContextStore`** now finds the
+context as it was before that step: `data['last_output']`, `data['steps']` and the
+context's artifacts do not include the step yet. Hierarchical runs already worked this way. Use the
+event's `$output`, or, when output capture is off and you need the real text, the run's
+memory:
+
+```php
+use BuiltByBerry\LaravelSwarm\Contracts\SwarmMemory;
+use BuiltByBerry\LaravelSwarm\Enums\MemoryScope;
+
+$output = app(SwarmMemory::class)->get(MemoryScope::Run, $event->runId, 'last_output');
+```
+
+**A synchronous `SwarmStepCompleted` listener that writes `ContextStore`** during a
+sequential run no longer changes what the next agent receives. When the step's checkpoint
+commits, it saves the step's own context over what the listener wrote, with no error, so an
+edited `last_output` and any added data or metadata are lost. If the checkpoint does not
+commit, the listener's change stays, and the repeated step can see it.
+
+**A run that ends before the step runs again**, because it was cancelled or timed out,
+no longer has the discarded attempt's output in its final `ContextStore` row. The attempt
+stays in the run's recorded steps, and its tokens stay in that row's `usage` metadata. The
+run's history can still show the discarded output after a timeout, as before.
+
+**`completed_steps`** in a sequential run's stored context, and in the metadata of its later
+events, now counts the steps checkpointed so far. It stayed 0 before. The last step
+completes the run instead of checkpointing, so a finished three-step run shows 2.
+
+A run that an earlier version already left between a recorded step and its checkpoint
+still repeats that step once with the wrong input: the original was overwritten. This is a
+run that was paused while a step ran, is waiting to retry a step that was recorded, or lost
+its worker at that point. Let running steps finish before you stop the old workers. Then,
+before you start the new ones or resume anything, list the runs in this state (adjust the
+table names to your configuration). If a run's result matters, cancel it and start it again.
+A run whose worker died stays `running` until a new worker picks it up; it is then
+cancelled without calling an agent.
+
+```sql
+SELECT r.run_id, r.status
+FROM swarm_durable_runs r
+JOIN swarm_run_steps s ON s.run_id = r.run_id AND s.step_index = r.next_step_index
+WHERE r.topology = 'sequential' AND r.finished_at IS NULL;
+```
+
+### A context write nested inside another one is kept (#667, #733)
+
+Every writer of a durable run's stored context that another write of the run can run
+inside (a signal, a wait timeout, a child's outcome, a child's dispatch record, a step's
+usage, a sequential or hierarchical step checkpoint, a fan-out, the run's completion, and
+its failure or cancellation) reads the context with a locking read, changes it and writes it back. Earlier versions
+lost a write of the **same run** that your code made in between, in the same database
+transaction, for example from a `DB::listen` callback, a `beforeExecuting` hook or a model
+hook: the outer write put the older context back with no error. Now the outer write lands
+only while the row's metadata is still what it read. If it is not, it reads the row again,
+applies only its own change to it and writes that, so both writes are kept. A signal, wait
+timeout or child outcome sent this way is accepted like any other; once a run has failed or
+been cancelled, a signal or timeout is refused as before, but a child's outcome can still be
+delivered and is kept. There is no migration and no setting.
+
+**Capture.** A wait closer, a child's dispatch record and a step's usage now write only the
+context's metadata. If `swarm.capture.active_context` is turned off while a run is open,
+they no longer replace the input, data and artifacts stored before with the redacted form.
+The run's next write of its whole context does: its next step checkpoint or fan-out, its
+completion, or its failure or cancellation. A run that makes none of these writes again
+keeps them as they were until its context expires.
+
+**Custom context stores.** `DatabaseContextStore` is `@internal`; if you subclass it
+(unsupported):
+
+- On a row that exists, the durable writers no longer write through `put()`. A closer, a
+  dispatch record and a step's usage use `putMetadataIfUnchanged()`; a sequential step
+  checkpoint, a queued hierarchical fan-out, the completion, a failure and a cancellation
+  use `putIfMetadataUnchanged()`. `put()` is still used to write a row that does not exist
+  yet. A subclass that overrides `put()` to change how a row is written must also cover
+  these two methods:
+  - `contextRowValues()`, the protected method `put()` and `putIfMetadataUnchanged()` build
+    the whole row in; overriding it instead of `put()` covers both.
+  - `putMetadataIfUnchanged()`, which writes the metadata alone and does not build the row
+    in `contextRowValues()`.
+
+  A hierarchical checkpoint and the other fan-outs write the row from
+  `DatabaseDurableRunStore` (below).
+- The durable writers read the row through `findForWrite()` and `findMetadataForWrite()`,
+  and so does `DatabaseDurableRunStore` for a hierarchical checkpoint and a fan-out, when
+  the bound context store is a `DatabaseContextStore` on the same connection. An override
+  of `findForUpdate()` or `findMetadataForUpdate()`, as the v0.29.0 notes describe, still
+  applies: those two read through it. An override that returns `null` for a row that
+  exists now fails with a `SwarmException` naming it.
+- A subclass that already declares a method named `findForWrite()`,
+  `findMetadataForWrite()`, `putMetadataIfUnchanged()`, `putIfMetadataUnchanged()` or
+  `contextRowValues()` must match the new signatures, or PHP refuses to load it.
+
+**Custom durable run stores.** A subclass of `DatabaseDurableRunStore` that replaces
+`waitForBranches()`, `checkpointHierarchicalStep()` or
+`checkpointHierarchicalStepWithNativeResult()` should keep their context write: merge the
+keys wait closers write (`durable_signals`, `durable_wait_outcomes`, `durable_child_runs`
+and `durable_dispatched_child_swarms`) from a locking read of the row into the context,
+then write only while the row's metadata is still what that read returned, reading it
+again and merging again otherwise. An implementation of `DurableRunStore` written from
+scratch carries the same obligation, stated on those methods.
+
+**If a write cannot land.** A durable context write that keeps missing fails with a
+`SwarmException` naming the run rather than writing over a newer row; see
+[Durable Waits And Signals](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing).
+
+### A wait closed inside another close no longer leaves the run waiting (#729)
+
+A wait closer (a signal, a wait timeout or a child's outcome) closes its wait and then
+describes the run from its open waits. Earlier versions could leave a run stuck when your
+code closed the run's **last** other open wait in the same database transaction right after
+that read, for example from a `DB::listen` callback: the run stayed `waiting` with no open
+wait, its `open_wait_count` read 0 (or `NULL`), and nothing moved it again. That close now
+releases the run, and the next step runs once. Its job may be queued twice, once by each
+close; the second finds the step already taken and does nothing. Nothing changes for a run
+with another wait still open, or for closes that are not nested this way.
+
+**Custom stores.** A subclass of the bundled store that replaces `syncRunWaitSummary()`, or a
+custom store with its own write of the run's wait summary after a close, should make that
+last write conditional on the run row as it is then: for a run that counts its waits, that
+`open_wait_count` is still above 0; for one that does not, that its status is still the one
+it was locked with. Otherwise a close nested before that write can leave the run waiting.
+
+**Runs already stuck this way.** The upgrade does not release them. This lists every
+unfinished run that is `waiting` with no open wait and no branch at its node, which is how
+such a run looks (adjust the table names to your configuration):
+
+```sql
+SELECT runs.run_id, runs.open_wait_count, runs.current_node_id, runs.updated_at
+FROM swarm_durable_runs AS runs
+WHERE runs.status = 'waiting'
+  AND runs.finished_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM swarm_durable_waits AS waits
+                  WHERE waits.run_id = runs.run_id AND waits.status = 'waiting')
+  AND NOT EXISTS (SELECT 1 FROM swarm_durable_branches AS branches
+                  WHERE branches.run_id = runs.run_id
+                    AND branches.parent_node_id = runs.current_node_id);
+```
+
+It has the same conditions as the query for the runs [an earlier version left stranded](#the-last-wait-close-always-continues-the-run-656),
+so it lists those too. Decide for each one whether to cancel it (`swarm:cancel`) or start
+it again from your application. The package has no supported command that releases such a
+run. There is no migration and no setting.
+
+### A finished run's history stays finished (#744)
+
+No action is needed unless you extend `DatabaseRunHistoryStore`. On database persistence,
+a status write that `DatabaseRunHistoryStore::update()` makes without an execution token
+now writes nothing once the stored status is `completed`, `failed` or `cancelled`. Before,
+only a write of one of those three statuses was refused, so `wait()` on a finished run set
+its history back to `waiting`. The check is part of the same UPDATE, so a write nested on
+the same connection between a check and the write cannot get past it.
+
+This covers status writes made through `update()` without a token, including the `running`
+write `syncDurableState()` makes when a step starts. It does not cover:
+
+- `start()`, which still resets the history of a reused run ID for the new run (a run ID
+  that belongs to a durable run is now refused before `start()`; see
+  [#748](#a-run-id-that-belongs-to-a-durable-run-is-refused-748));
+- writes made with an execution token, which are guarded by the lease as before;
+- writes that change no status, except the crash-recovery reclaim of a queued
+  continuation's lease below and the context a child's outcome writes while its parent
+  fails or is cancelled (#737, below).
+
+Two writers that check the stored status with a locking read and then write decide it in
+their own write too (#745), so a cancel or failure nested on the same connection between
+the read and the write is kept:
+
+- **The continuation lease of a queued hierarchical run.** It is taken only while the
+  history is still `waiting`, and a crash-recovery reclaim only while the row still has the
+  status, execution token and lease the read saw. Over a nested cancel the continuation
+  takes no lease and does not run. A lease that expired less than a second ago is still
+  reclaimed.
+- **`recordPreflightFailure()`.** The failure is written only to an open history, or as a
+  new row when the run has none. A row another write creates before that check keeps its
+  ended status; if another writer inserts the row after the check, the insert error is
+  raised, as in v0.28. A preflight
+  failure that loses keeps the run's ended history and does not arm `catch` callbacks. The
+  caller can still dispatch `SwarmFailed` for the rejected attempt.
+
+Histories that an earlier version already set back to an open status are not repaired.
+The cache history store is unchanged.
+
+**Subclasses.** `DatabaseRunHistoryStore` is `@internal`. A subclass that inherits
+`update()`, `syncDurableState()`, `acquireQueuedRunContinuationLease()` and
+`recordPreflightFailure()` needs no change.
+
+- A subclass that overrides `update()` must keep sending a status write without a token
+  through the new protected `updateOpenHistory(string $runId, array $values): int`, or put
+  the same condition on the stored status into its own UPDATE.
+- A subclass that overrides `updateOpenHistory()` must keep that condition in the same
+  statement. It returns the affected-row count: 0 for a finished or missing history, and
+  on MySQL also for an open row the write did not change.
+- A subclass that replaces `syncDurableState()` must route its status writes without a
+  guard token the same way, including the `running` write that installs a step's new
+  token and lease. A call that asks for `failed` or `cancelled` without finishing the
+  history writes no status at all (#737, below).
+- A subclass that overrides `acquireQueuedRunContinuationLease()` must keep the status
+  condition (and, for a reclaim, the token and lease it read) in its UPDATE and return the
+  lease only when that UPDATE took the row.
+- A subclass that overrides `recordPreflightFailure()` must write an existing history
+  through `updateOpenHistory()` and settle `catch` callbacks only when its write recorded
+  the failure. The bundled store inserts a missing row through the new protected
+  `insertPreflightFailure(string $runId, array $values): bool`.
+- A subclass that already declares a method named `updateOpenHistory()` or
+  `insertPreflightFailure()` must give it a compatible visibility and signature, or rename
+  it.
+
+A `RunHistoryStore` implementation that does not extend `DatabaseRunHistoryStore` gains
+no new method and is unaffected.
+
+### A child's outcome delivered while its parent fails or is cancelled keeps the parent's history finished (#737)
+
+No action is needed unless you extend `DatabaseRunHistoryStore`. A `syncDurableState()`
+call made without an execution token, with `$finished` false, that asks for `failed` or
+`cancelled` now writes only the run's context, metadata, artifacts and expiry, through
+`updateOpenHistory()`, and only while the history is still open. It leaves the status,
+the finish time, the error and the callbacks to the run's own failure or cancellation.
+Such a call comes from a child's outcome delivered while its parent fails or is
+cancelled. Before, it wrote the terminal status with no finish time, and for `cancelled`
+discarded the callbacks, so the parent's own failure or cancellation then found an ended
+history and wrote nothing. Calls that ask for `completed`, carry an execution token or
+finish the history are unchanged.
+
+- A subclass that overrides `update()` no longer sees this write. One that overrides
+  `updateOpenHistory()` does.
+- A subclass that replaces `syncDurableState()` must not write `failed` or `cancelled`
+  from such a call.
+
+Histories already left `failed` or `cancelled` with no finish time are not repaired. The
+cache history store is unchanged. There is no migration and no setting.
+
+### A run's history keeps a nested close, and a paused run's history says paused (#735)
+
+No action is needed unless you read a paused run's history status or extend
+`DatabaseRunHistoryStore`.
+
+**A close nested late in a writer's transaction.** The stored context already kept a signal,
+wait timeout or child outcome that your code delivered inside another write of the same run
+([#667, #733](#a-context-write-nested-inside-another-one-is-kept-667-733)). The run's history
+did not when the close came after that writer had saved the context: the writer then put its
+older copy in the history, which could also stay `waiting` or `running` for a run that the
+close had released. A child's outcome delivered while its parent finished could be missing
+from the parent's history for good. The history now holds both, and its status follows the
+run. The history of a run waiting at its parallel branches still says `running`, as before.
+[Durable Waits And Signals](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing)
+lists the closes this does not cover.
+
+**A paused run.** `wait()` and `dispatchChildSwarm()` on a paused run set its history to
+`waiting` while the run itself stayed `paused`. The history now says `paused` too, whether or
+not anything is nested. If a dashboard or query counts such runs by history status, they move
+from `waiting` to `paused`. Resuming sets both to `waiting` while the wait is open.
+
+**Extra queries.** Each durable write of the history is followed, in the same transaction, by
+a read of the run, history and context rows. A matching history incurs reads only. A history
+that lacks a signal, wait outcome or child entry its context holds, for example one written by
+an earlier version, gains it at the run's next durable write. Finished histories are not
+repaired. When your own metadata has a key that begins with a NUL byte, such a repair can store
+an empty JSON object elsewhere in that history as an empty list.
+
+**Subclasses and custom stores.** `DatabaseRunHistoryStore` is `@internal`; if you subclass it
+(unsupported):
+
+- The check is the new `keepNestedCloses()`, which `syncDurableState()` calls after its write.
+  An override of `syncDurableState()` that does not call the parent must call it after a
+  write that leaves the history open, inside the same transaction: with `followRun: true`
+  when it was given no execution token, and otherwise with the run ID alone.
+- The run's completion, failure, cancellation and step checkpoints call it themselves, so
+  those writes, and an override of `complete()` or `fail()`, need no change.
+- A subclass that already declares `isOpen()`, `keepNestedCloses()`,
+  `statusAfterNestedClose()`, `lockedRunStatus()`, `closerKeysMissingFrom()`,
+  `boundContextStore()` or another method of the same name as a new one must rename it or
+  match its signature.
+- The check needs the bound `ContextStore` to be a `DatabaseContextStore` on the same
+  connection, as durable runs do. With any other store it does nothing, and the history is
+  written as before.
+
+The `RunHistoryStore` contract gains no method, and the cache history store is unchanged. There
+is no migration and no setting.
+
+### A run ID that belongs to a durable run is refused (#748)
+
+No action is needed unless you start ordinary runs under run IDs you also give to
+`dispatchDurable()`, for example an idempotency key shared between the two.
+
+`prompt()`, `run()`, `stream()`, `broadcast()`, `broadcastNow()`, `queue()` and
+`broadcastOnQueue()` now throw `DurableRunIdInUseException` when given a `RunContext` whose
+run ID belongs to a durable run, live or ended. They throw before the call's own
+validation, before input guardrails, before any agent runs and before anything is
+written. Before, these calls ran under the durable run's ID and wrote over its history,
+stored context and callbacks. `stream()` throws when it is called, not when the stream is
+read. Give each run its own run ID; `RunContext::from()` without `runId:` always does.
+
+**Queued jobs.** A queued `InvokeSwarm` or `BroadcastSwarm` job (and their native-input
+variants) handled under such an ID now throws from `handle()`. With valid input, an
+`InvokeSwarm` job used to do nothing. It can only collide when the job was queued before
+`dispatchDurable()` took the ID. With `swarm.queue.tries` above 1, Laravel retries the job
+before marking it failed.
+
+**`dispatchDurable()`.** Valid input under an existing ID is refused by the durable row, as
+before. Input that an input guardrail rejects still throws `GuardrailViolation` and still
+dispatches `SwarmFailed` and the `run.failed` audit for the rejected attempt. It no longer
+writes the durable run's history. Both of those still carry the durable run's ID, so a
+listener keyed on run ID sees `SwarmFailed` for a run that may still be running.
+
+**What it costs.** One indexed `exists` query on `swarm_durable_runs` per call given a
+`RunContext`, when any of `swarm.persistence.driver`, `swarm.history.driver` or
+`swarm.context.driver` is `database`. A process with all three on `cache` makes no query.
+A missing durable table owns nothing.
+
+**What it does not cover.**
+
+- A custom `DurableRunStore` binding: the check reads the bundled
+  `DatabaseDurableRunStore` and its subclasses only.
+- A run ID whose durable row was pruned.
+- A durable run created after the check, including one committed while the caller's own
+  transaction holds an older snapshot (MySQL, MariaDB or PostgreSQL `REPEATABLE READ`).
+- A stream obtained before the ID became durable and read after.
+- A multi-worker queued hierarchical run's own durable record, which belongs to an ordinary
+  queued run and is not counted.
+
+### The relay runs `deferred` steps in its own cycle (#705)
+
+`swarm:relay` now runs a step, branch or queued hierarchical resume routed to a
+`deferred` queue connection inside its drain, apart from your application's other
+`defer()` callbacks, and deletes the outbox row only after the job has run. Before, it
+deleted the row as soon as the callback was registered, and the job usually ran only when
+the command completed successfully: at daemon exit, never after a failing one-shot run,
+and not at all if the process was killed. The relay and `swarm:health` now read stored
+connection names as Laravel reads them: `''` and `'0'` store no name (Laravel routes such a
+job when the relay pushes it), `'null'` is the null driver, and a connection the queue
+manager has already resolved is used after its configuration is removed. The `background`
+driver is unchanged (#738).
+
+**Eager dispatch no longer pushes steps and branches on `deferred`.** With
+`swarm.durable.eager_dispatch` on, steps and branches on a `deferred` connection (or a
+failover chain that can reach it before a terminal member) now wait for `swarm:relay`
+instead of being pushed when their transaction commits. There is no setting to restore the eager push. It registered a process-local callback whose execution depended on a later Laravel flush. If the process exited before an eligible flush, the callback was lost.
+If you use eager dispatch on `deferred` and need sub-minute delivery, run
+`swarm:relay --daemon` under a supervisor (see
+[Daemon relay](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#daemon-relay)) or move durable steps to a
+worker-backed connection. The relay runs each `deferred` step inside its drain, so keep
+`swarm.durable.relay.reservation_timeout_seconds` (default `60`) above `--limit` times
+the slowest step, or lower `--limit`.
+
+If the installed `DeferredCallbackCollection` does not keep its callbacks the way the
+relay isolates them with, the relay stops the batch without running the job's deferred callback and throws
+`DeferredIsolationUnsupportedException`, which names the framework version and
+identifies the accepting queue connection when the push exposes it. The run drains the other selected lanes before it fails.
+Earlier successes of the batch are deleted while the relay still owns their reservations
+(an earlier transient failure stays reserved, as usual); the affected and later rows are
+reclaimed after `swarm.durable.relay.reservation_timeout_seconds`, and the relay stops again
+on the same row until the cause is removed. The exception is public: catch it around
+`DurableOutbox::drain()` to read `result`, `entryId` and `connection`. See
+[When the relay stops on a deferred row](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/maintenance.md#when-the-relay-stops-on-a-deferred-row) for the
+recovery steps.
+
+**A subclass of `DatabaseDurableOutbox` that overrides `dispatchEntry()`.**
+`DatabaseDurableOutbox` is `@internal`; if you subclass it (unsupported), the protected
+signature is now
+
+```php
+protected function dispatchEntry(object $entry, DurableJobDispatcher $jobs, ?QueueManager $queues): mixed
+```
+
+(it was `dispatchEntry(object $entry, array $knownConnections, DurableJobDispatcher $jobs): void`).
+Validate a stored connection name the way the relay does, with the `@internal`
+`BuiltByBerry\LaravelSwarm\Support\QueueConnectionName::unresolvable()`, instead of
+the removed list of known connections, or leave validation to `parent::dispatchEntry()`. An override must return the bus push result of the
+accepting queue (a `DeferredCallback` on `deferred`); otherwise the relay cannot run that
+step in its cycle, and on `deferred` the job waits for the end of the command as before.
+A plain `UnexpectedValueException` thrown from an override of `dispatchEntry()`,
+`extractStepIndex()` or `extractBranchId()` no longer deletes the row: the relay keeps it
+and retries it (#741). Throw the `@internal`
+`BuiltByBerry\LaravelSwarm\Persistence\Exceptions\InvalidOutboxEntryException` for a row
+that can never be delivered.
+
+**A custom `DurableJobDispatcher` that intercepted relay pushes.** `DurableJobDispatcher`
+is `@internal`; if you extend it (unsupported), note that the relay now calls
+`pushStep()`, `pushBranch()` and `pushQueuedResumeById()`, which return the push result,
+instead of `dispatchStep()`, `dispatchBranch()` and `dispatchQueuedResumeById()`. Move a
+relay override to the `push*` method; ordinary direct recovery still uses `dispatch*`.
+Observe eager on-commit pushes with `Queue::fake()`.
+
+No migration and no new setting.
+
+### `swarm:relay` can exit 1 where it exited 0 (#741)
+
+When a queue listener, a payload hook or the queue driver throws an
+`UnexpectedValueException` while the relay delivers a valid row, the relay now counts the row
+as `failed` and keeps it. Before, it counted it as `skipped` and deleted it. A single-batch
+`swarm:relay` that meets this exits 1 and records `transient_failure`. Check a scheduler or
+monitor that alerts on that exit code. The row is delivered again after
+`swarm.durable.relay.reservation_timeout_seconds`, and again after each further timeout until
+the cause is fixed.
+
+### `recover()` inside your own transaction can throw after a deadlock (#670, #739)
+
+This affects recovery inside an application transaction on the database connection Swarm
+uses. That includes calling `recover()` directly or calling `Artisan::call('swarm:recover')`
+on that connection. A normal standalone or scheduled `swarm:recover` invocation starts
+without an application transaction, so it does not rethrow; a close there is now retried
+first ([#662](#a-signal-wait-timeout-or-child-outcome-is-retried-after-a-deadlock-662)).
+
+Before, when closing a timed-out wait failed, `recover()` always logged a warning and went
+on. After a MySQL deadlock that was wrong: MySQL had already rolled your whole transaction
+back, so every wait recovery closed after it was written outside any transaction, and your
+transaction's own writes were gone. Now, when a close fails and its savepoint cannot be
+rolled back, `recover()` stops and rethrows the failure (for a MySQL deadlock, Laravel's
+`DeadlockException`). If the exception escapes the outermost `DB::transaction(..., attempts: 3)` callback,
+Laravel retries that callback while attempts remain and it recognizes the exception as
+a concurrency error. An InnoDB deadlock and a lock-wait timeout that ended the transaction
+are examples. Laravel passes a nested concurrency error outward and does not automatically
+retry an unrecognized error. Each retry selects the waits that are eligible at that time.
+If you manage the outermost transaction yourself, roll it back through Laravel before
+retrying or leaving eligible waits for a later `swarm:recover`.
+
+On a retry, events already dispatched and jobs already pushed or run in the failed attempt
+can happen again. A duplicate step job normally returns when the step has advanced or another worker holds
+its lease. If a step ran inside the failed transaction, for example on the `sync` queue,
+rollback undoes its database checkpoint. The step can run again and repeat an external
+effect. A job deferred until commit does not run from the rolled-back attempt. Make a listener of your own on `SwarmWaitTimedOut` idempotent.
+
+**Logs.** In this case one warning is logged, starting "laravel-swarm: could not roll a failed
+durable wait timeout back to its savepoint" as before; its text now ends "recovery stops and
+rethrows the failure: do not commit that transaction.", and it carries the error the close
+failed with as `cause_exception` and `cause_message`. The "skipping a timed-out durable wait during
+recovery" warning, which earlier versions also logged here, is not. Adjust a log alert that
+matched either full message.
+
+The rule is whether the close's own savepoint can still be rolled back. When rollback to that savepoint succeeds, recovery logs the close failure and continues.
+Typical examples are an InnoDB row-lock timeout with `innodb_rollback_on_timeout=OFF`
+(the default) and a PostgreSQL deadlock from which the savepoint restores the transaction.
+With `innodb_rollback_on_timeout=ON`, an InnoDB row-lock timeout rolls back the whole
+transaction and removes the savepoint. Recovery also rethrows if application code removed
+the closer's savepoint, for example by rolling back to an older one. Outside a
+transaction, a close that still fails after its retries is logged and skipped.
+
+**The join steps stop too (#739).** Earlier in the same sweep, recovery puts stranded queued
+hierarchical runs back at their boundary and releases or fails runs that wait at their join.
+When one of those steps loses your transaction, as a MySQL deadlock does, `recover()` now
+stops and rethrows the failure instead of logging it and going on. One warning is logged,
+starting "laravel-swarm: the application transaction ended while recovery was running inside
+it", with the rethrown failure as `exception` and `message`; the "it is retried on the next
+sweep" warning for that step is not.
+
+A failure that leaves your transaction open is logged and skipped as before. On Postgres an
+error in a step without its own savepoint, such as the first write that fails a run or
+recovery's own bookkeeping, leaves the transaction open but aborted: recovery logs the step,
+and its next query throws SQLSTATE 25P02, which Laravel does not retry. Roll back and run it
+again. This is also as before.
+
+An error from the query that selects the waiting runs still reaches you directly, as the
+database raised it, with neither warning logged.
+
+Failing a run dispatches `SwarmFailed` at once, and `SwarmChildFailed` when the run is a child
+swarm. When the transaction is lost after that, your retry fails the run again and dispatches
+them again. The next sweep did the same before. Make your own listeners on both idempotent.
+
+If a listener or logger on the same connection hid the failure, recovery throws a
+`SwarmException` instead, which Laravel does not retry automatically. Inside a transaction on
+MySQL and MariaDB, `recover()` runs a few extra `DO 1` statements to read the transaction's
+state: a few on a sweep with nothing to recover, and one or two more for each join it handles.
+A subclass of the internal `DurableRecoveryCoordinator` that overrides
+`repairStrandedQueuedHierarchicalJoins()` or `settleWaitingJoin()` must add the new last
+parameter, `bool $inTransaction = false`. See
+[Timeouts](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#timeouts).
+
+There is no migration and no setting.
+
+### A queued hierarchical run is recovered when its first fan-out was not saved (#756)
+
+This applies to `queue()` runs with hierarchical `multi_worker` coordination. When the
+worker died, or lost its lease, while the run's first parallel group was being saved,
+`swarm:recover` used to fail the run. It now continues it from the stored route plan.
+
+- **Which workers run again.** The workers before the first parallel group, once more for
+  each recovery at this point. A plan with one worker before the group calls it twice when
+  the first fan-out is lost once. The coordinator is not called again, and this recovery
+  does not repeat the branches. If a tool of a worker before the group has side effects, make it idempotent.
+- **What still fails.** An ordinary error that rolls the first fan-out back, such as a
+  lock-wait timeout or an exception from your branch routing, fails the run with that error,
+  as before. A recovery that hits one fails the run too, and so does an error from a worker
+  that runs again, such as a provider error or the swarm timeout.
+- **When it is recovered.** After the run's queue lease and
+  `swarm.durable.recovery.grace_seconds`, and not before the durable lease taken to save the
+  group (`swarm.durable.step_timeout`) has passed. There is no limit on these recoveries: if
+  the workers before the group need longer than the resume job's timeout
+  (`swarm.durable.step_timeout` plus `swarm.durable.job.timeout_margin_seconds`), raise the
+  first. `php artisan swarm:cancel <run-id>` stops a run that keeps being recovered.
+- **Runs stranded before you upgraded** are recovered as well. One whose durable record has
+  no route plan, because its worker died between writing the two, still fails; the two are
+  now written together.
+- **A custom run history store** that extends `DatabaseRunHistoryStore` and builds its own
+  `QueuedRunAcquisition` must pass `reclaimed($token, replaysFirstFanOut: true)` to allow
+  this, as `ClaimsQueuedRunExecution` describes. Without it no worker is called and the
+  resume job throws. The run stays `running` and is tried again on later sweeps until you
+  fix the store or cancel the run.
+- **During a rolling deploy** a resume handled by a worker still on the old code fails such a
+  run, as before. Replace all workers together.
+
+### A wait opened too early on a queued hierarchical run is refused (#740)
+
+This concerns a hierarchical swarm run with `queue()` while
+`swarm.queue.hierarchical_parallel.coordination` is `multi_worker`, on the bundled
+database store.
+
+**A new exception.** `DurableSwarmManager::wait()` and `dispatchChildSwarm()` now throw a
+`SwarmException` when they are called on such a run after its durable record is created and
+before its first parallel group is saved. The message says that the run's `first parallel
+group has not been saved yet, so nothing was written`. Before, the wait was created and the
+run then never moved again. Open the wait once the run is waiting on its branches. If your
+code makes the call from inside the run's own worker, such as in a query listener or a
+database hook, and does not catch the exception, the run fails.
+
+**A write inside the fan-out is kept.** A wait, signal, wait timeout or child swarm that your
+code makes in the same database transaction as the fan-out, once that transaction has put the
+run in `waiting`, is now saved with it. Before, the fan-out was rolled back and the accepted
+signal was lost. A wait opened earlier in that transaction is refused.
+
+**An accepted signal can still be lost in one case.** A signal accepted inside the fan-out's
+transaction goes with it if that transaction rolls back or its worker is killed before it
+commits, and so does the wait it closed. Sending the signal again is not enough: it is not
+accepted until the wait is open again. If the run failed, dispatch it again. If it is still
+active, open the wait again once the run is waiting on its branches, then send the signal. The
+worker warns when the fan-out's own transaction fails. It cannot warn when it is killed, or
+when a transaction of yours around the whole job rolls back later. A signal sent from anywhere else is not
+affected.
+
+**New warnings.** These were silent. If you alert on warnings, expect:
+
+- `a queued swarm worker lost the execution lease of its run and stopped`, from a run
+  started with `queue()`. `failure`, when present, names the error the worker could not record.
+  Expect it too when you cancel a run while its worker is running.
+- `a queued hierarchical fan-out failed and was rolled back`. The exception is still thrown.
+- `a queued hierarchical fan-out reported an error after its writes were made`. Check the run
+  before you repeat a wait or a signal.
+
+Each carries `run_id`, `swarm_class` and the exception's class. There is no migration and no
+setting. A custom `DurableRunStore` should refuse the early wait in `createWait()` as well. A
+subclass of the bundled store that overrides `lockRunRow()` must also return
+`coordination_profile` from it.
+
+### A signal, wait timeout or child outcome is retried after a deadlock (#662)
+
+No configuration, migration or signature change. When `signal()`, a wait timeout
+closed by `recover()`, or a child swarm's outcome fails with a database concurrency
+error that Laravel recognizes, such as a deadlock, the package now runs that
+transaction again, up to three attempts in all. Before, a step that reached a declared
+`#[DurableWait]` boundary could deadlock on MySQL with one of these closing another wait
+of the same run: `signal()` threw SQLSTATE 40001, and a timeout or child outcome was left
+for a later `swarm:recover` sweep. When the attempts run out the failure is reported as
+before: `signal()` throws, and recovery logs the timeout or child outcome it could not
+deliver, goes on, and tries it again on a later sweep.
+
+Inside a database transaction of your own on the swarm connection the close still gets one
+attempt. `signal()` throws its failure to you, as before. After a MySQL deadlock there,
+`recover()` now stops and rethrows
+([#670](#recover-inside-your-own-transaction-can-throw-after-a-deadlock-670-739)); it logs a
+failed timeout whose savepoint it could roll back and goes on, so your transaction can
+commit with that wait still open, and a later sweep closes it.
+
+Check these if they apply to you:
+
+- **A lock-wait timeout is retried too, where Laravel recognizes it** (MySQL and MariaDB
+  by default). A call blocked on one stuck row can wait for up to three timeouts before
+  it throws, not one.
+- **Code of yours that runs inside the close runs again on each attempt**, for example a
+  query listener. The rolled-back attempt's database writes are undone, but an event,
+  audit record or external call it made is not. If a listener signals another wait there
+  and is written to fire only once, that signal is rolled back with the failed attempt
+  and is not sent again, although its call returned accepted. Send such a signal after
+  the transaction commits, or call the outer `signal()` inside your own
+  `DB::transaction()` and decide there what to retry.
+- **A custom `DurableRunStore`** must write on the swarm database connection when it
+  closes a wait, so that a failed attempt is undone before the next one. If yours commits
+  a close elsewhere, the next attempt finds the wait closed and reports it as not
+  accepted, instead of throwing the first error.
+
 ## Upgrading to v0.29.0
 
 ### Required for every upgrade to v0.29.0
@@ -1581,14 +2415,22 @@ No configuration action is required. A stored database terminal outcome is now
 write-once for terminal writers: without an execution token, they cannot change
 a run already marked `completed`, `failed`, or `cancelled`.
 `failWithMetadata()` and `recordPreflightFailure()` also leave the finished row
-and its metadata untouched. The cache history store is unchanged.
+and its metadata untouched. In v0.28, `recordPreflightFailure()` checked with a locking
+read and then wrote by run ID, so a write nested on the same connection between the two
+was not covered. v0.30.0 extends the guarantee to every status write without a token, and
+to `recordPreflightFailure()` and the queued continuation lease (#745); see
+[A finished run's history stays finished](#a-finished-runs-history-stays-finished-744).
+The cache history store is unchanged.
 
 This protects stored history only. A failure event can still follow a completed
 run when an exception occurs after completion, unchanged from v0.27 and tracked
 for a later release. Even with callbacks disabled, each finished database run
 performs one indexed callback-existence check. Callback-free terminal writes add
 no transaction except `recordPreflightFailure()`, which now always opens one
-transaction so its write-once check and `updateOrInsert()` are atomic.
+transaction for its write-once check and its write (an `updateOrInsert()` in v0.28): the
+history write and callback settlement share it. In v0.28 a write nested on the same
+connection was not covered; from v0.30.0 an update preserves a finished row (#745). If
+another writer inserts the row after the existence check, the insert error is raised.
 
 ### Native chat protocol adapters
 
@@ -2617,6 +3459,9 @@ short-circuits before any stream is read), and anything already passing explicit
 flags.
 
 ### Known limitation: a child stranded by an uncatchable worker death
+
+*Fixed in v0.30.0 for the bundled database store: `swarm:recover` fails such a child and
+continues its parent. The text below describes earlier versions.*
 
 Dispatching a child stamps a claim on its intent row so exactly one worker
 dispatches it. Every exit that does not leave a run dispatched hands that claim

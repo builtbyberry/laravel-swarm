@@ -31,7 +31,7 @@
         "illuminate/queue": "^13.0",
         "illuminate/support": "^13.0",
         "illuminate/view": "^13.0",
-        "laravel/ai": "^1.0"
+        "laravel/ai": "^1.3.0"
     },
     "require-dev": {
         "brianium/paratest": "^7.20 <7.26.1",
@@ -58,7 +58,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "0.29.x-dev"
+            "dev-main": "0.30.x-dev"
         },
         "laravel": {
             "providers": [
@@ -85,7 +85,7 @@
         "test:process-concurrency:real-db": "vendor/bin/pest tests/ProcessConcurrency --group=skip-locked-real-db --fail-on-skipped",
         "test:coverage": "vendor/bin/pest tests/Feature tests/Unit tests/Installer --coverage",
         "test:coverage:ci": [
-            "vendor/bin/pest --parallel --processes=4 --max-batch-size=1 --exclude-group=ci-serial --coverage --min=80",
+            "SWARM_COVERAGE_COMPACT=1 vendor/bin/pest --parallel --processes=4 --max-batch-size=1 --exclude-group=ci-serial --coverage --min=80",
             "@php -d memory_limit=512M vendor/bin/pest --group=ci-serial"
         ],
         "test:compliance": "vendor/bin/pest tests/Feature tests/Unit --group=compliance --fail-on-skipped",

@@ -394,6 +394,12 @@ class StreamableSwarmResponse implements IteratorAggregate, Responsable
             if ($this->state === self::STATE_COMPLETED && ! $this->thenCallbacksRan) {
                 $this->runThenCallbacks();
             }
+
+            // A replay failure leaves the runner's generator suspended here. PHP can
+            // crash if it closes that generator while the exception unwinds into an
+            // internal function, such as iterator_to_array(). Release it now instead.
+            // https://github.com/php/php-src/issues/25929
+            unset($stream);
         }
     }
 

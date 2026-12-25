@@ -6,6 +6,7 @@ namespace BuiltByBerry\LaravelSwarm\Runners;
 
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Enums\CoordinationProfile;
+use BuiltByBerry\LaravelSwarm\Exceptions\LostDurableLeaseException;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Throwable;
 
@@ -13,8 +14,7 @@ use Throwable;
  * Lease lifecycle helpers for the runner orchestrator.
  *
  * Owns the lease-seconds policy used for queued execution and the
- * coordination-run failure path that runs inside a freshly acquired durable
- * lease. Lease acquisition for non-coordination paths still flows through the
+ * coordination-run failure path that runs inside a durable lease. Lease acquisition for non-coordination paths still flows through the
  * RunHistoryStore directly because the early-return shape (race lost → abandon
  * run) is part of orchestrator flow control.
  *
@@ -43,11 +43,11 @@ class LeaseManager
      * No-op when:
      *   - no durable row exists for this runId
      *   - the row is not a QueueHierarchicalParallel coordination run
-     *   - another worker holds the lease
+     *   - the lease is held, except at step index 0, where the caller settles the run
+     *     under the token already on the row
      *
-     * Used exclusively by the queued-hierarchical post-join resume path where
-     * the orchestrator detected an exception and needs to surface failure
-     * through the coordination row in addition to the history row.
+     * Call it only after the run's history was failed under the queue lease: that is the
+     * proof that the run is the caller's.
      */
     public function failCoordinationRunIfQueueHierarchicalParallel(string $runId, Throwable $exception): void
     {
@@ -57,13 +57,31 @@ class LeaseManager
             return;
         }
 
+        $failure = null;
+        $held = $fresh['execution_token'] ?? null;
+
+        // A replayed first fan-out that failed still has the durable lease taken to save it
+        // (#756): it is taken before the transaction that rolled back. The caller has failed
+        // the history under its queue lease, so the run is its own to settle. A lease that
+        // has ended by now can be taken again below.
+        if ((int) $fresh['next_step_index'] === 0 && is_string($held)) {
+            $failure = $this->capture->failureArray($exception);
+
+            try {
+                $this->durableRuns->markFailed($runId, $held, $failure);
+
+                return;
+            } catch (LostDurableLeaseException) {
+            }
+        }
+
         $lease = self::acquireCoordinationLease($this->durableRuns, $fresh);
 
         if ($lease === null) {
             return;
         }
 
-        $this->durableRuns->markFailed($runId, $lease['token'], $this->capture->failureArray($exception));
+        $this->durableRuns->markFailed($runId, $lease['token'], $failure ?? $this->capture->failureArray($exception));
     }
 
     /**

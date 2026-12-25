@@ -28,6 +28,9 @@ use Throwable;
  * Outside a transaction it only runs the work: the work's own transaction is then the
  * outermost one, and Laravel rolls that back whole.
  *
+ * isOpen() is for work that has no savepoint of its own: it only reads whether the
+ * application's transaction is still there.
+ *
  * @internal
  */
 final class ApplicationTransactionBoundary
@@ -73,5 +76,38 @@ final class ApplicationTransactionBoundary
         }
 
         return $result;
+    }
+
+    /**
+     * Whether the database says a transaction is open on this connection, or null when that
+     * cannot be read (and on SQL Server, which is not checked).
+     *
+     * It changes nothing in an open transaction. In particular it takes no savepoint: on
+     * SQLite a SAVEPOINT outside a transaction starts a new one, which would hide that the
+     * application's was lost, and Postgres refuses some commands, such as
+     * pg_export_snapshot(), while a savepoint is open.
+     */
+    public static function isOpen(Connection $connection): ?bool
+    {
+        $driver = $connection->getDriverName();
+
+        if ($driver === 'sqlsrv') {
+            return null;
+        }
+
+        try {
+            $pdo = $connection->getPdo();
+
+            // The MySQL driver learns the server's transaction state only from the next
+            // successful reply: straight after a deadlock it still reports the transaction
+            // the server has already rolled back.
+            if (in_array($driver, ['mysql', 'mariadb'], true)) {
+                $pdo->exec('DO 1');
+            }
+
+            return $pdo->inTransaction();
+        } catch (Throwable) {
+            return null;
+        }
     }
 }

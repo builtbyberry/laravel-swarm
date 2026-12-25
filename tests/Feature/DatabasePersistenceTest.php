@@ -1322,6 +1322,38 @@ test('database-backed assert persisted uses explicit input data and metadata mat
     })->not->toThrow(AssertionFailedError::class);
 });
 
+test('a conditional context write stores a row exactly as put() does (#733)', function () {
+    config()->set('swarm.persistence.driver', 'database');
+    config()->set('swarm.persistence.encrypt_at_rest', true);
+    app()->forgetInstance(ContextStore::class);
+
+    $store = app(ContextStore::class);
+    $putRun = (string) str()->uuid();
+    $conditionalRun = (string) str()->uuid();
+    insertMinimalHistoryRow($putRun, 'running');
+    insertMinimalHistoryRow($conditionalRun, 'running');
+
+    $context = static fn (string $runId): RunContext => RunContext::from('classified-prompt', $runId)
+        ->mergeData(['step' => 'output'])
+        ->mergeMetadata(['marker' => 'value'])
+        ->setNativeInputReference('opaque-reference');
+
+    $store->put($context($putRun), 3600);
+    $store->put(RunContext::from('placeholder', $conditionalRun), 3600);
+    $expected = (string) DB::table('swarm_contexts')->where('run_id', $conditionalRun)->value('metadata');
+
+    expect($store->putIfMetadataUnchanged($context($conditionalRun), 3600, $expected))->toBe(1);
+
+    $rows = DB::table('swarm_contexts')->whereIn('run_id', [$putRun, $conditionalRun])->get()->keyBy('run_id');
+
+    foreach (['data', 'metadata', 'artifacts', 'native_input_ref'] as $column) {
+        expect($rows[$conditionalRun]->{$column})->toBe($rows[$putRun]->{$column}, $column);
+    }
+
+    expect($rows[$conditionalRun]->input)->toStartWith('sw0:')
+        ->and($store->find($conditionalRun)['input'])->toBe('classified-prompt');
+});
+
 test('database context store seals persisted input when encrypt at rest is enabled', function () {
     config()->set('swarm.persistence.driver', 'database');
     config()->set('swarm.persistence.encrypt_at_rest', true);
