@@ -70,8 +70,12 @@ elapsed.
 
 The rows of a child swarm's run that has ended are also kept while its parent is
 unfinished and has not been told the outcome, except its native inputs, which telling the
-parent does not need. `swarm:recover` tells it, and the next prune removes them. This
-applies to the bundled database store and its subclasses.
+parent does not need. `swarm:recover` tells it, and the next prune removes them. The rows of
+a completed parent are kept, with the same exception, while one of its child swarms,
+recorded by v0.30.0 or later, has not started: until `swarm:recover` starts or fails that
+child, and for `swarm.durable.recovery.grace_seconds` after a worker claims it. A child whose
+input cannot be decrypted keeps them until the key is restored. This applies to the bundled
+database store and its subclasses.
 
 History pruning only removes expired terminal rows (`completed`, `failed`, and
 `cancelled`). Context and artifact pruning skip rows that belong to active runs.

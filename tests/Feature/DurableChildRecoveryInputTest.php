@@ -11,6 +11,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Events\SwarmChildFailed;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Exceptions\UnrecoverableChildIntentException;
+use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseContextStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseRunHistoryStore;
@@ -20,6 +21,9 @@ use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
 use BuiltByBerry\LaravelSwarm\Support\RunContext;
 use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeEditor;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeResearcher;
+use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Agents\FakeWriter;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
 use Illuminate\Database\QueryException;
 use Illuminate\Encryption\Encrypter;
@@ -512,4 +516,111 @@ test('the migration is additive, repeatable and reversible, and its absence is r
     Schema::create('custom_children', fn ($table) => $table->id());
     $migration->up();
     expect(Schema::hasColumn('custom_children', 'recovery_input'))->toBeTrue();
+});
+
+/** A parent whose last step records child-a, which never starts, and which then completes. */
+function childInputStrandFromLastStep(): string
+{
+    $parentRunId = 'parent-last-step';
+    FakeResearcher::fake(['research']);
+    FakeWriter::fake(['draft']);
+    FakeEditor::fake(function () use ($parentRunId): string {
+        childInputStrand(childInputContext('child-a'), $parentRunId);
+
+        return 'final';
+    });
+    FakeSequentialSwarm::make()->dispatchDurable(new RunContext($parentRunId, 'parent'));
+
+    foreach ([0, 1, 2] as $step) {
+        (new AdvanceDurableSwarm($parentRunId, $step))->handle(app(DurableSwarmManager::class));
+    }
+
+    expect(app(DurableRunStore::class)->find($parentRunId)['status'])->toBe('completed')
+        ->and(childInputRow('child-a')->dispatched_at)->toBeNull();
+
+    return $parentRunId;
+}
+
+test('a child recorded by a last step is kept from prune and started after its parent completed', function (): void {
+    $parentRunId = childInputStrandFromLastStep();
+    DB::table('swarm_run_histories')->where('run_id', $parentRunId)->update(['expires_at' => now()->subDay()]);
+
+    $this->artisan('swarm:prune')->assertSuccessful();
+    expect(childInputRow('child-a')->status)->toBe('pending');
+
+    expect(childInputRecover())->toContain($parentRunId);
+
+    $store = app(DurableRunStore::class);
+    expect($store->find('child-a')['status'])->toBe('pending')
+        ->and(app(ContextStore::class)->find('child-a')['input'])->toBe('operational-secret')
+        ->and($store->find($parentRunId)['status'])->toBe('completed');
+
+    // Started, and past the time a claim keeps the parent: nothing holds it any longer.
+    childInputPastGrace();
+    $this->artisan('swarm:prune')->assertSuccessful();
+    expect($store->find($parentRunId))->toBeNull()
+        ->and($store->find('child-a')['status'])->toBe('pending');
+});
+
+test('a child of a completed parent that cannot be started is failed and leaves the parent completed', function (): void {
+    config()->set('swarm.durable.child_swarms.retain_input', false);
+    $parentRunId = childInputStrandFromLastStep();
+
+    childInputPastGrace();
+    childInputRecover();
+
+    $store = app(DurableRunStore::class);
+    expect(childInputRow('child-a')->status)->toBe('failed')
+        ->and($store->waits($parentRunId)[0]['status'])->toBe('child_failed')
+        ->and($store->find($parentRunId)['status'])->toBe('completed');
+});
+
+test('a child an earlier version left behind a completed parent is neither started nor kept', function (): void {
+    $parentRunId = childInputStrandFromLastStep();
+    DB::table('swarm_durable_child_runs')->update(['recovery_input' => null]);
+    DB::table('swarm_run_histories')->where('run_id', $parentRunId)->update(['expires_at' => now()->subDay()]);
+
+    childInputPastGrace();
+    childInputRecover();
+    expect(app(DurableRunStore::class)->find('child-a'))->toBeNull()
+        ->and(childInputRow('child-a')->status)->toBe('pending');
+
+    $this->artisan('swarm:prune')->assertSuccessful();
+    expect(app(DurableRunStore::class)->find($parentRunId))->toBeNull();
+});
+
+test('prune during the start of a child, or on a parent that completed after it began, loses nothing', function (string $when): void {
+    config()->set('swarm.context.ttl', 1);
+    $prune = fn () => $this->artisan('swarm:prune')->assertSuccessful();
+
+    if ($when === 'child is being started') {
+        $parentRunId = childInputStrandFromLastStep();
+        $this->travel(3)->seconds();
+        // Recovery holds the claim here, and the child has no run yet.
+        app()->beforeResolving(FakeSequentialSwarm::class, function () use ($prune): void {
+            static $pruned = false;
+            $pruned || ($pruned = true) && $prune();
+        });
+    } else {
+        // The first table prune looks at is read after it chose which runs to keep.
+        $parentRunId = null;
+        DB::listen(function ($query) use (&$parentRunId): void {
+            if ($parentRunId === null && str_contains($query->sql, 'distinct "children"."parent_run_id"')) {
+                $parentRunId = '';
+                $parentRunId = childInputStrandFromLastStep();
+                $this->travel(3)->seconds();
+            }
+        });
+        $prune();
+    }
+
+    expect($parentRunId)->toBe('parent-last-step')
+        ->and(childInputRecover())->toContain($parentRunId)
+        ->and(app(DurableRunStore::class)->find('child-a')['status'])->toBe('pending');
+})->with(['child is being started', 'parent completes meanwhile']);
+
+test('prune runs before the migration that adds the kept input', function (): void {
+    Schema::table('swarm_durable_child_runs', fn ($table) => $table->dropColumn('recovery_input'));
+
+    $this->artisan('swarm:prune')->assertSuccessful();
 });

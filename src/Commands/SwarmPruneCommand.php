@@ -9,6 +9,7 @@ use BuiltByBerry\LaravelSwarm\Audit\SwarmAuditDispatcher;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableRunStore;
 use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
+use Carbon\CarbonInterface;
 use Illuminate\Console\Command;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Filesystem\Factory as FilesystemFactory;
@@ -30,12 +31,19 @@ class SwarmPruneCommand extends Command
     protected int $nativeInputsRetained = 0;
 
     /**
-     * Runs of children that ended without their unfinished parent being told (#717). They can
-     * hold the only copy of the outcome the next swarm:recover delivers.
+     * Runs the next swarm:recover still needs: those of children that ended without their
+     * unfinished parent being told (#717), which can hold the only copy of the outcome, and
+     * completed parents with a child still to be started, whose rows hold its input.
      *
      * @var array<int, string>
      */
-    protected array $untoldChildRunIds = [];
+    protected array $keptRunIds = [];
+
+    /**
+     * When this prune began. Nothing that expires later is removed, so a parent that completes
+     * after $keptRunIds was read is left for the next prune.
+     */
+    protected ?CarbonInterface $expiredBefore = null;
 
     public function handle(Connection $connection, ConfigRepository $config, SwarmAuditDispatcher $audit): int
     {
@@ -46,7 +54,8 @@ class SwarmPruneCommand extends Command
         /** @var LoggerInterface $logger */
         $logger = $this->laravel->make(LoggerInterface::class);
         $this->nativeInputsRetained = 0;
-        $this->untoldChildRunIds = [];
+        $this->keptRunIds = [];
+        $this->expiredBefore = now();
         $actorMetadata = ['actor' => Actor::system('artisan')->toArray()];
         $preventPrune = $config->get('swarm.retention.prevent_prune', false) === true;
 
@@ -107,7 +116,15 @@ class SwarmPruneCommand extends Command
             // Only for a store whose recovery delivers them: with another, nothing would let go
             // of these runs until their parents ended.
             $store = $this->laravel->make(DurableRunStore::class);
-            $this->untoldChildRunIds = $store instanceof DatabaseDurableRunStore ? $store->untoldEndedChildRunIds() : [];
+
+            if ($store instanceof DatabaseDurableRunStore) {
+                $this->keptRunIds = $store->untoldEndedChildRunIds();
+
+                // The column is new in v0.30.0: a scheduled prune can run before its migration.
+                if ($schema->hasColumn($tables['durable_child_runs'], 'recovery_input')) {
+                    $this->keptRunIds = [...$this->keptRunIds, ...$store->completedParentsOfUnstartedChildRunIds((int) $config->get('swarm.durable.recovery.grace_seconds', 300))];
+                }
+            }
         }
 
         foreach ($tables as $name => $table) {
@@ -215,28 +232,28 @@ class SwarmPruneCommand extends Command
         $query = $connection->table($table);
 
         if ($role === 'history') {
-            $query->where('expires_at', '<', now())
+            $query->where('expires_at', '<', $this->expiredBefore ?? now())
                 ->whereIn('status', ['completed', 'failed', 'cancelled']);
         } elseif ($role === 'durable') {
             $query->whereIn('status', ['completed', 'failed', 'cancelled'])
                 ->whereIn('run_id', function ($subquery) use ($historyTable): void {
                     $subquery->from($historyTable)
                         ->select('run_id')
-                        ->where('expires_at', '<', now())
+                        ->where('expires_at', '<', $this->expiredBefore ?? now())
                         ->whereIn('status', ['completed', 'failed', 'cancelled']);
                 });
         } elseif (in_array($role, ['durable_node_states', 'durable_run_state', 'durable_signals', 'durable_waits', 'durable_labels', 'durable_details', 'durable_progress'], true)) {
             $query->whereIn('run_id', function ($subquery) use ($historyTable): void {
                 $subquery->from($historyTable)
                     ->select('run_id')
-                    ->where('expires_at', '<', now())
+                    ->where('expires_at', '<', $this->expiredBefore ?? now())
                     ->whereIn('status', ['completed', 'failed', 'cancelled']);
             });
         } elseif ($role === 'durable_child_runs') {
             $query->whereIn('parent_run_id', function ($subquery) use ($historyTable): void {
                 $subquery->from($historyTable)
                     ->select('run_id')
-                    ->where('expires_at', '<', now())
+                    ->where('expires_at', '<', $this->expiredBefore ?? now())
                     ->whereIn('status', ['completed', 'failed', 'cancelled']);
             });
         } elseif ($role === 'durable_outbox') {
@@ -245,7 +262,7 @@ class SwarmPruneCommand extends Command
             $query->whereIn('run_id', function ($subquery) use ($historyTable): void {
                 $subquery->from($historyTable)
                     ->select('run_id')
-                    ->where('expires_at', '<', now())
+                    ->where('expires_at', '<', $this->expiredBefore ?? now())
                     ->whereIn('status', ['completed', 'failed', 'cancelled']);
             });
         } elseif ($role === 'audit_outbox') {
@@ -285,7 +302,7 @@ class SwarmPruneCommand extends Command
                         ->whereIn('run_id', function ($subquery) use ($historyTable): void {
                             $subquery->from($historyTable)
                                 ->select('run_id')
-                                ->where('expires_at', '<', now())
+                                ->where('expires_at', '<', $this->expiredBefore ?? now())
                                 ->whereIn('status', ['completed', 'failed', 'cancelled']);
                         });
                 });
@@ -306,7 +323,7 @@ class SwarmPruneCommand extends Command
                         ->whereIn('run_id', function ($subquery) use ($historyTable): void {
                             $subquery->from($historyTable)
                                 ->select('run_id')
-                                ->where('expires_at', '<', now())
+                                ->where('expires_at', '<', $this->expiredBefore ?? now())
                                 ->whereIn('status', ['completed', 'failed', 'cancelled']);
                         });
                 })->orWhere(function ($query) use ($staleCutoff): void {
@@ -316,7 +333,7 @@ class SwarmPruneCommand extends Command
                 });
             });
         } else {
-            $query->where('expires_at', '<', now())
+            $query->where('expires_at', '<', $this->expiredBefore ?? now())
                 ->whereNotIn('run_id', function ($subquery) use ($historyTable): void {
                     $subquery->from($historyTable)
                         ->select('run_id')
@@ -324,14 +341,14 @@ class SwarmPruneCommand extends Command
                 });
         }
 
-        // Not the native inputs: telling the parent needs none of them, and they hold prompts
+        // Not the native inputs: recovery needs none of them here, and they hold prompts
         // and files whose retention is promised separately.
-        if ($this->untoldChildRunIds !== [] && ! in_array($role, ['audit_outbox', 'native_inputs'], true)) {
+        if ($this->keptRunIds !== [] && ! in_array($role, ['audit_outbox', 'native_inputs'], true)) {
             $column = $role === 'durable_child_runs' ? 'parent_run_id' : 'run_id';
 
             $query->where(fn (Builder $query) => $query
                 ->whereNull($column)
-                ->orWhereNotIn($column, $this->untoldChildRunIds));
+                ->orWhereNotIn($column, $this->keptRunIds));
         }
 
         return $query;
