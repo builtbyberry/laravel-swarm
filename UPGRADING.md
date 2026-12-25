@@ -2,6 +2,32 @@
 
 ## Upgrading to v0.30.0
 
+### Order of the upgrade
+
+This release has a migration. With database persistence:
+
+1. Let running steps finish. A sequential run left between a recorded step and its
+   checkpoint repeats that step once on the wrong input
+   ([#726](#a-repeated-step-receives-its-original-input-726)).
+2. Stop everything that runs the old code: the `swarm:recover` schedule, the queue workers,
+   `swarm:relay` (its schedule or its daemon) and any process that starts runs. Stop a relay
+   daemon with `SIGTERM` or `php artisan queue:restart`, not `SIGKILL`.
+3. Run the two queries below that list affected runs, and cancel any run that must not
+   continue: [parents that were never told their child ended](#a-child-swarms-input-is-kept-for-recovery-455)
+   and [runs that would repeat a step](#a-repeated-step-receives-its-original-input-726).
+4. If you do not want child inputs kept, set `SWARM_DURABLE_RETAIN_CHILD_INPUT=false`, and
+   rebuild the configuration cache if you use one.
+5. Update the package and run `php artisan migrate`.
+6. Start only the new version, all workers together: old and new workers must not share
+   runs ([#756](#a-queued-hierarchical-run-is-recovered-when-its-first-fan-out-was-not-saved-756)).
+7. Run `php artisan swarm:health --durable`, then start the `swarm:recover` schedule. Its
+   first sweeps can continue or fail runs that earlier versions left stuck, so expect
+   `SwarmFailed`, `SwarmChildFailed` and `catch` callbacks for old runs.
+
+**Companion packages.** The Pulse, Filament, MCP and memory-vector releases made for v0.29
+require core `^0.29`, so Composer does not install them beside v0.30. Update each one you
+use to a release that allows `^0.30` in the same `composer update`.
+
 ### `laravel/ai` 1.3.0 is now the minimum
 
 Swarm now requires `laravel/ai` `^1.3.0`. It was `^1.0` (#722). Check what you have
@@ -139,7 +165,19 @@ grace period have passed, so expect `SwarmFailed`, and any registered `catch` ca
 old runs after upgrading. A parent waiting on one as a child swarm is told and continues, or
 fails if it is past its own deadline.
 
-**Custom stores.** The `DurableRunStore` methods are unchanged. A `waitForBranches()` that
+**Custom stores.** The `DurableRunStore` method signatures are unchanged, but a store you
+wrote yourself must change what some of them do to get this release's fixes:
+
+- `recoverable()` and `recoverableBranches()` also return a retry whose deadline has passed
+  and whose lease has expired (#657).
+- `createChildRun()` leaves a claimed or completed child as it is (#713).
+- `waits()` returns each wait's `name` and the `signal_id` that closed it (#665).
+- `createWait()` refuses, before it writes, a wait on a queued hierarchical run whose first
+  parallel group is not saved (#740).
+- `recoverableQueuedResumes()` returns a run still at step index 0 only once its own durable
+  lease is null or past (#756).
+
+A `waitForBranches()` that
 merges the metadata written by wait closers itself must now also keep
 `durable_dispatched_child_swarms` (#638). A subclass of the
 bundled database store that overrides `createChildRun()` should call the parent.
@@ -151,9 +189,12 @@ a child's real input, remove that override: recovery now uses the kept input.
 `DurableSwarmManager::dispatchChildSwarm()` has a new last parameter, `bool $required = false`
 (#716). Calls need no change. A subclass that overrides the method must add it.
 
-**Rolling back.** Let pending children start or finish first, then stop the workers and
-roll back the migration with the v0.30 package still installed. Dropping the column
-erases the kept inputs, and an earlier version recovers any child still pending from
+**Rolling back.** Let pending children start or finish first, then stop the workers, the
+`swarm:recover` schedule and `swarm:relay`, and roll back only this migration with the v0.30
+package still installed:
+`php artisan migrate:rollback --batch=<its batch> --path=vendor/builtbyberry/laravel-swarm/database/migrations/2026_12_12_000001_add_recovery_input_to_swarm_durable_child_runs.php`
+(`php artisan migrate:status` shows the batch; pass your copy's path if you published it).
+Dropping the column erases the kept inputs, and an earlier version recovers any child still pending from
 its capture view. An earlier version also ignores `required` (#716): let parents with a
 required child end first.
 
@@ -458,7 +499,8 @@ did not when the close came after that writer had saved the context: the writer 
 older copy in the history, which could also stay `waiting` or `running` for a run that the
 close had released. A child's outcome delivered while its parent finished could be missing
 from the parent's history for good. The history now holds both, and its status follows the
-run. [Durable Waits And Signals](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing)
+run. The history of a run waiting at its parallel branches still says `running`, as before.
+[Durable Waits And Signals](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/durable-waits-and-signals.md#signals-sent-while-another-wait-of-the-run-is-closing)
 lists the closes this does not cover.
 
 **A paused run.** `wait()` and `dispatchChildSwarm()` on a paused run set its history to
@@ -599,12 +641,23 @@ Observe eager on-commit pushes with `Queue::fake()`.
 
 No migration and no new setting.
 
+### `swarm:relay` can exit 1 where it exited 0 (#741)
+
+When a queue listener, a payload hook or the queue driver throws an
+`UnexpectedValueException` while the relay delivers a valid row, the relay now counts the row
+as `failed` and keeps it. Before, it counted it as `skipped` and deleted it. A single-batch
+`swarm:relay` that meets this exits 1 and records `transient_failure`. Check a scheduler or
+monitor that alerts on that exit code. The row is delivered again after
+`swarm.durable.relay.reservation_timeout_seconds`, and again after each further timeout until
+the cause is fixed.
+
 ### `recover()` inside your own transaction can throw after a deadlock (#670, #739)
 
 This affects recovery inside an application transaction on the database connection Swarm
 uses. That includes calling `recover()` directly or calling `Artisan::call('swarm:recover')`
 on that connection. A normal standalone or scheduled `swarm:recover` invocation starts
-without an application transaction and keeps its previous behavior.
+without an application transaction, so it does not rethrow; a close there is now retried
+first ([#662](#a-signal-wait-timeout-or-child-outcome-is-retried-after-a-deadlock-662)).
 
 Before, when closing a timed-out wait failed, `recover()` always logged a warning and went
 on. After a MySQL deadlock that was wrong: MySQL had already rolled your whole transaction
@@ -638,7 +691,7 @@ Typical examples are an InnoDB row-lock timeout with `innodb_rollback_on_timeout
 With `innodb_rollback_on_timeout=ON`, an InnoDB row-lock timeout rolls back the whole
 transaction and removes the savepoint. Recovery also rethrows if application code removed
 the closer's savepoint, for example by rolling back to an older one. Outside a
-transaction nothing changes.
+transaction, a close that still fails after its retries is logged and skipped.
 
 **The join steps stop too (#739).** Earlier in the same sweep, recovery puts stranded queued
 hierarchical runs back at their boundary and releases or fails runs that wait at their join.
@@ -757,10 +810,12 @@ for a later `swarm:recover` sweep. When the attempts run out the failure is repo
 before: `signal()` throws, and recovery logs the timeout or child outcome it could not
 deliver, goes on, and tries it again on a later sweep.
 
-Inside a database transaction of your own on the swarm connection nothing changes: the
-close gets one attempt, and its failure is handled as before. `signal()` throws it to
-you. `recover()` normally logs a failed timeout and goes on, so your transaction can
-commit with that wait still open; a later sweep closes it.
+Inside a database transaction of your own on the swarm connection the close still gets one
+attempt. `signal()` throws its failure to you, as before. After a MySQL deadlock there,
+`recover()` now stops and rethrows
+([#670](#recover-inside-your-own-transaction-can-throw-after-a-deadlock-670-739)); it logs a
+failed timeout whose savepoint it could roll back and goes on, so your transaction can
+commit with that wait still open, and a later sweep closes it.
 
 Check these if they apply to you:
 

@@ -66,6 +66,7 @@ decisions remain outside this input surface. See
 - PHP **^8.4**
 - Laravel **^13.46.0** (requires `illuminate/concurrency` **^13.46.0**; [why 13.46.0](UPGRADING.md#laravel-13460-is-now-the-minimum))
 - `laravel/ai` **^1.3.0** ([why 1.3.0](UPGRADING.md#laravelai-130-is-now-the-minimum))
+- With database persistence: **MySQL**, **MariaDB**, **PostgreSQL** or **SQLite**. Microsoft SQL Server is not supported. CI runs SQLite, MySQL 8 and PostgreSQL 16, not MariaDB.
 
 PHP **^8.4** is supported alongside PHP 8.5. As of **v0.30.0**, the official `laravel/ai` requirement is **^1.3.0**. Upgrade the dependency and Swarm together; see [UPGRADING.md](UPGRADING.md#laravelai-130-is-now-the-minimum).
 
@@ -78,6 +79,10 @@ Before upgrading to v0.29, update Laravel to 13.46.0 or later and follow the
 durable-wait migration rollout in [UPGRADING.md](UPGRADING.md#upgrading-to-v0290),
 and preview the explicit `0.28-to-0.29`
 [upgrade recipe](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/upgrade-assistant.md#swarm-v029-recipe).
+
+Before upgrading to v0.30, update `laravel/ai` to 1.3.0 or later and follow the
+[order of the upgrade](UPGRADING.md#order-of-the-upgrade): it has a migration, and old and
+new workers must not run together. There is no upgrade recipe for v0.30.
 
 **No special stability configuration is required.** Laravel AI 1.0 is a stable release, so this package declares `"minimum-stability": "stable"` and installs cleanly into an application that does the same.
 
