@@ -1,6 +1,6 @@
 # Laravel Swarm — Agent Context
 
-<!-- prymer-channel: built-by-berry/laravel-swarm -->
+<!-- prymer-notebook: built-by-berry/laravel-swarm -->
 
 This file is operational context for AI coding agents, not the primary human
 contributor guide. Human contributors should start with `README.md`,
