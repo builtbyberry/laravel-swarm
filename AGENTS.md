@@ -132,7 +132,7 @@ Pulse is aggregate observability. For live per-run operations feeds, listen to L
 
 ## Review Method
 
-Use multi-expert review for meaningful changes, especially streaming contracts, persistence/replay, migrations, security surfaces, and public API drift. Invoke the `marshall:change-review` skill rather than doing lens reviews inline — it runs the configured lenses against the component diff and records findings in the shared Marshall store. Release-level readiness is `marshall:release-readiness`.
+Use multi-expert review for meaningful changes, especially streaming contracts, persistence/replay, migrations, security surfaces, and public API drift. The lenses are the files in `.conductyr/lenses/`. Conductyr runs them on each change and on the whole release; outside Conductyr, read the files and apply them to the diff.
 
 Default review lenses:
 
@@ -189,6 +189,7 @@ Releases are session-shaped: a thematic group of work ships as one tagged releas
 **Long-lived release branch**
 
 - Cut `release/v<X.Y.Z>` from `main` when a release session opens.
+- A release built by Conductyr uses a name instead of a version, `release/<name>`, in lowercase letters, digits and dashes. Conductyr names its topic branches itself.
 - Topic branches target the release branch, not `main`. The release branch is the only branch that ever merges back into `main`.
 - Open the release with a `chore(release): scaffold v<X.Y.Z> changelog entry` commit so the changelog has a stub from day one.
 
