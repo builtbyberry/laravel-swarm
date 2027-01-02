@@ -159,16 +159,25 @@ class SwarmCapture
      */
     public function auditExceptionMessage(Throwable $exception): string
     {
+        if (! $this->redactsAuditExceptions()) {
+            return $exception->getMessage();
+        }
+
+        return self::REDACTED;
+    }
+
+    /**
+     * Whether an exception's message is withheld from audit logs and reports
+     * right now: the same rule {@see auditExceptionMessage()} applies.
+     */
+    public function redactsAuditExceptions(): bool
+    {
         $redact = filter_var(
             $this->config->get('swarm.audit.redact_exception_messages', true),
             FILTER_VALIDATE_BOOLEAN,
         );
 
-        if (! $redact || $this->capturesFailures()) {
-            return $exception->getMessage();
-        }
-
-        return self::REDACTED;
+        return $redact && ! $this->capturesFailures();
     }
 
     /**

@@ -12,6 +12,7 @@ use BuiltByBerry\LaravelSwarm\Persistence\DatabaseCallbackDeliveryOutbox;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseDurableOutbox;
 use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
 use BuiltByBerry\LaravelSwarm\Runners\Durable\DurableJobDispatcher;
+use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use BuiltByBerry\LaravelSwarm\SwarmServiceProvider;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\RecordingSwarmAuditSink;
 use BuiltByBerry\LaravelSwarm\Tests\ProcessConcurrency\Fixtures\ResumeOpenWait\LockBarrier;
@@ -94,7 +95,7 @@ final class RelayClaimOverlap
         $connection = DB::connection();
         if ($table === 'swarm_audit_outbox') {
             $sink = new RecordingSwarmAuditSink;
-            $outbox = new class($connection, config(), $sink, app(SwarmPersistenceCipher::class)) extends DatabaseAuditOutbox
+            $outbox = new class($connection, config(), $sink, app(SwarmPersistenceCipher::class), app(SwarmCapture::class)) extends DatabaseAuditOutbox
             {
                 use ScopesOutboxRun;
             };

@@ -6,6 +6,8 @@ namespace {{ rootNamespace }}\Console\Commands;
 
 use {{ rootNamespace }}\Ai\Swarms\DurableApprovalWorkflow\PolicyApprovalSwarm;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
+use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
+use BuiltByBerry\LaravelSwarm\Support\SwarmHistory;
 use Illuminate\Console\Command;
 use Symfony\Component\Console\Attribute\AsCommand;
 
@@ -33,7 +35,7 @@ class SwarmExampleApprovalWorkflowCommand extends Command
     protected $signature = 'swarm:example:approval-workflow
         {action : start|signal|status}
         {arg1? : Topic (start) or run-id (signal|status)}
-        {arg2? : Decision approve|reject (signal only)}';
+        {arg2? : Decision approve|reject, required for signal}';
 
     protected $description = 'Run the durable-approval-workflow starter example: start, signal, or status.';
 
@@ -49,6 +51,20 @@ class SwarmExampleApprovalWorkflowCommand extends Command
 
     private function start(): int
     {
+        // The approver's decision is stored as [redacted] unless capture is fully on,
+        // and a redacted decision reads as a rejection. Ask the bound capture policy,
+        // the same check the durable signal storage makes, not the raw config values.
+        $capture = app(SwarmCapture::class);
+
+        if (! $capture->capturesInputs() || ! $capture->capturesOutputs()) {
+            $this->components->error(
+                'This example needs SWARM_CAPTURE_INPUTS=true and SWARM_CAPTURE_OUTPUTS=true. '
+                ."Without them the approver's decision is stored as [redacted] and every run would end rejected."
+            );
+
+            return self::FAILURE;
+        }
+
         $topic = (string) ($this->argument('arg1') ?? 'Enable two-factor auth for all admins');
 
         $response = PolicyApprovalSwarm::make()->dispatchDurable($topic);
@@ -59,6 +75,8 @@ class SwarmExampleApprovalWorkflowCommand extends Command
             'Run a queue worker on your durable connection to drain the first job.',
             'When the run hits the `policy_decision` wait, call:',
             'php artisan swarm:example:approval-workflow signal '.$response->runId.' approve',
+            'or, to reject the draft:',
+            'php artisan swarm:example:approval-workflow signal '.$response->runId.' reject',
         ]);
 
         return self::SUCCESS;
@@ -67,10 +85,16 @@ class SwarmExampleApprovalWorkflowCommand extends Command
     private function signal(DurableSwarmManager $manager): int
     {
         $runId = (string) $this->argument('arg1');
-        $decision = (string) ($this->argument('arg2') ?? 'approve');
+        $decision = (string) ($this->argument('arg2') ?? '');
 
         if ($runId === '') {
             $this->components->error('signal requires a run-id argument.');
+
+            return self::FAILURE;
+        }
+
+        if (! in_array($decision, ['approve', 'reject'], true)) {
+            $this->components->error('signal requires a decision: approve or reject.');
 
             return self::FAILURE;
         }
@@ -110,6 +134,13 @@ class SwarmExampleApprovalWorkflowCommand extends Command
         $this->components->twoColumnDetail('Status', (string) ($run['status'] ?? 'unknown'));
         $this->components->twoColumnDetail('Next step index', (string) ($run['next_step_index'] ?? 0));
         $this->components->twoColumnDetail('Wait reason', (string) ($run['wait_reason'] ?? '(none)'));
+
+        if (($run['status'] ?? null) === 'completed') {
+            $output = app(SwarmHistory::class)->find($runId)['output'] ?? null;
+
+            $this->newLine();
+            $this->line(is_string($output) ? $output : '(no output recorded)');
+        }
 
         return self::SUCCESS;
     }
