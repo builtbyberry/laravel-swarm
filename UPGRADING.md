@@ -1,5 +1,25 @@
 # Upgrading Laravel Swarm
 
+## Upgrading to swarm-does-what-you-set
+
+### A swarm with `guardrails()` must implement `DefinesGuardrails` (#768)
+
+A swarm with a public `guardrails()` method that does not implement `DefinesGuardrails` used to run with none of those guardrails. It is now refused with a `SwarmException` that names the swarm class and the interface, before any agent runs. `queue()` and `dispatchDurable()` throw when the swarm is dispatched.
+
+```php
+// Before: guardrails() was ignored
+class ReviewSwarm implements Swarm { public function guardrails(): array { /* ... */ } }
+
+// After
+class ReviewSwarm implements DefinesGuardrails, Swarm { public function guardrails(): array { /* ... */ } }
+```
+
+- Adding the interface makes those guardrails start running, so they may now block runs that used to pass.
+- If `guardrails()` is not for guardrails, rename it. A protected or private method is not refused.
+- Fix the class before deploying: a job queued by the old version for such a swarm fails in the new worker.
+- Durable runs already started are not refused; they continue without those guardrails until the class is fixed.
+- A faked swarm (`YourSwarm::fake()`) does not reach the check.
+
 ## Upgrading to v0.30.0
 
 ### Order of the upgrade

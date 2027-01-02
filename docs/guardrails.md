@@ -16,6 +16,8 @@ Guardrails are **not** HTTP middleware, routing hooks, or topology mutations. Th
 
 Optional swarm hook: implement `DefinesGuardrails` and return class names (container-resolved) or instances from `guardrails()`.
 
+A swarm with a public `guardrails()` method must implement `DefinesGuardrails`. Without the interface none of its guardrails would run, so `prompt()`, `run()`, `stream()`, `broadcast()`, `queue()`, `broadcastOnQueue()` and `dispatchDurable()` throw a `SwarmException` naming the swarm class and `DefinesGuardrails` before any agent runs. `queue()`, `broadcastOnQueue()` and `dispatchDurable()` throw when the swarm is dispatched. A protected or private `guardrails()` method is not a declaration and is not refused.
+
 ## Configuration
 
 Published `config/swarm.php` includes:
