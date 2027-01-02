@@ -4,6 +4,10 @@
 
 Places where Swarm ignored a setting, or lost something, without saying so.
 
+### Changed
+
+- **A swarm with a `guardrails()` method but no `DefinesGuardrails` interface is refused (#768).** Its guardrails never ran, and nothing said so. Running such a swarm with `prompt()`, `stream()`, `queue()` or `dispatchDurable()` (and `run()`, `broadcast()`, `broadcastOnQueue()`) now throws a `SwarmException` naming the swarm class and `DefinesGuardrails`, before any agent runs; `queue()` and `dispatchDurable()` throw at dispatch. **Breaking for affected swarms:** add `implements DefinesGuardrails`, or rename the method if it is not for guardrails. See [Upgrading to swarm-does-what-you-set](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-swarm-does-what-you-set).
+
 ### Internal
 
 - **Release branches can have a name instead of a version, and the review lenses live in the repository.** The branch check accepts `release/<name>` into `main` as well as `release/vX.Y.Z`. The lenses used to review changes are now files in `.conductyr/lenses/`, which aren't part of the installed package. Nothing changes for applications.
