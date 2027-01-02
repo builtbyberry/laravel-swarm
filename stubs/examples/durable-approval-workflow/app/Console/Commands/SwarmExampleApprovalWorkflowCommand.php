@@ -6,6 +6,7 @@ namespace {{ rootNamespace }}\Console\Commands;
 
 use {{ rootNamespace }}\Ai\Swarms\DurableApprovalWorkflow\PolicyApprovalSwarm;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
+use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use BuiltByBerry\LaravelSwarm\Support\SwarmHistory;
 use Illuminate\Console\Command;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -50,9 +51,12 @@ class SwarmExampleApprovalWorkflowCommand extends Command
 
     private function start(): int
     {
-        // The approver's decision is stored as [redacted] unless both capture
-        // settings are on, and a redacted decision reads as a rejection.
-        if (! config('swarm.capture.inputs') || ! config('swarm.capture.outputs')) {
+        // The approver's decision is stored as [redacted] unless capture is fully on,
+        // and a redacted decision reads as a rejection. Ask the bound capture policy,
+        // the same check the durable signal storage makes, not the raw config values.
+        $capture = app(SwarmCapture::class);
+
+        if (! $capture->capturesInputs() || ! $capture->capturesOutputs()) {
             $this->components->error(
                 'This example needs SWARM_CAPTURE_INPUTS=true and SWARM_CAPTURE_OUTPUTS=true. '
                 ."Without them the approver's decision is stored as [redacted] and every run would end rejected."
