@@ -123,7 +123,7 @@ class DispatchValidator
             throw new SwarmException(class_basename($swarm).": swarm has {$agentCount} agents but its step limit allows {$limit}. Increase #[MaxAgentSteps] or [swarm.max_agent_steps], or remove agents.");
         }
 
-        return $agents;
+        return array_values($agents);
     }
 
     /**

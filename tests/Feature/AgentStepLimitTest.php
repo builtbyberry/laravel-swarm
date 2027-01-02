@@ -238,3 +238,22 @@ test('an over-limit stream does not store the prompt when input capture is off',
         ->and($history['status'])->toBe('failed')
         ->and(json_encode($history))->not->toContain('secret-prompt-text');
 })->with('over-limit swarms')->with(['database', 'cache']);
+
+// An agents() list filtered in place keeps its original integer keys.
+class SparseKeyAgentListSequentialSwarm extends FakeSequentialSwarm
+{
+    public function agents(): array
+    {
+        $agents = parent::agents();
+
+        return [0 => $agents[0], 2 => $agents[2]];
+    }
+}
+
+test('prompt runs every agent of a list with gaps in its keys', function () {
+    $response = SparseKeyAgentListSequentialSwarm::make()->prompt('task');
+
+    expect((string) $response)->toBe('editor-out')
+        ->and($response->steps)->toHaveCount(2);
+    FakeWriter::assertNeverPrompted();
+});
