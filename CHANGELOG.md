@@ -8,6 +8,10 @@ Places where Swarm ignored a setting, or lost something, without saying so.
 
 - **A swarm with a `guardrails()` method but no `DefinesGuardrails` interface is refused (#768).** Its guardrails never ran, and nothing said so. Running such a swarm with `prompt()`, `stream()`, `queue()` or `dispatchDurable()` (and `run()`, `broadcast()`, `broadcastOnQueue()`) now throws a `SwarmException` naming the swarm class and `DefinesGuardrails`, before any agent runs; `queue()` and `dispatchDurable()` throw at dispatch. **Breaking for affected swarms:** add `implements DefinesGuardrails`, or rename the method if it is not for guardrails. See [Upgrading to swarm-does-what-you-set](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-swarm-does-what-you-set).
 
+### Fixed
+
+- **An audit record that can't be decrypted is kept, not lost (#764).** When `swarm:relay --type=audit` could not decrypt a row in `swarm_audit_outbox`, for example after `APP_KEY` changed, it sent the sealed text to the sink as if it were the record and deleted the row (`null_with_log`, `legacy`), or one bad row stopped the rest of the batch (`throw`). The relay now moves such a row to `dead_letter` on the first failed decrypt, whatever `decrypt_failure_policy` says, with `last_error` `decrypt_failed` and the sealed payload unchanged. It doesn't send the row to the sink, and the other rows in the batch are still delivered. To recover one, put the old key in `APP_PREVIOUS_KEYS` and run `swarm:audit:reconcile --requeue=<id>`; see [APP_KEY Rotation](https://github.com/builtbyberry/laravel-swarm/blob/main/docs/app-key-rotation.md). The `swarm:relay` warning for dead-lettered audit records no longer says they exceeded `max_attempts`. Rows that earlier versions already sent and deleted can't be recovered.
+
 ### Internal
 
 - **Release branches can have a name instead of a version, and the review lenses live in the repository.** The branch check accepts `release/<name>` into `main` as well as `release/vX.Y.Z`. The lenses used to review changes are now files in `.conductyr/lenses/`, which aren't part of the installed package. Nothing changes for applications.

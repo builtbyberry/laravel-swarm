@@ -26,8 +26,12 @@ rotation in different ways:
   fields unreadable.**
 - **Audit evidence payloads** emitted through `SwarmAuditSink`. Evidence
   records never include raw prompt text or agent outputs and are not sealed
-  by the package — they are owned by your application's audit target.
+  by the package once the sink has them — they are owned by your application's
+  audit target.
   **Rotating `APP_KEY` does not affect these external audit-sink payloads.**
+  Records still waiting in `swarm_audit_outbox` are different: with
+  `encrypt_at_rest` on, their `payload` and `last_error` are sealed. See
+  "Audit outbox rows" below.
   This does not describe package-owned cold replay archives, which contain
   sealed operational data.
 
@@ -73,6 +77,25 @@ provider-tool envelopes. Preserve unrelated JSON fields while rotating these val
 `data`, `metadata`, or artifact content is not automatically sealed; any
 application-owned encryption has its own rotation requirements.
 
+### Audit outbox rows
+
+`swarm:relay --type=audit` (and bare `swarm:relay`) does **not** follow the
+policy table above. When it cannot decrypt the `payload` of a row in
+`swarm_audit_outbox`, it moves that row to `dead_letter` on the first failed
+attempt, whatever `decrypt_failure_policy` says. The row keeps its sealed
+`payload` unchanged, gets `last_error` `decrypt_failed`, and is never sent to
+the sink. The other rows in the same batch are still delivered. A missing
+`APP_KEY` is an application fault, not a bad row, and dead-letters nothing.
+
+To recover such a row, add the old key to `APP_PREVIOUS_KEYS` (or re-encrypt the
+`payload` under the current key), then run
+`swarm:audit:reconcile --requeue=<id>`. Do not dismiss the row: the sealed
+payload is the only copy of that evidence. If `dead_letter_retention_days` is
+set, recover the row before that window ends.
+
+Rows that earlier versions sent to the sink as sealed text and then deleted
+cannot be recovered.
+
 An encrypted queued swarm job that no configured key can decrypt fails before
 its handler runs. Operators see a `failed_jobs` row and Laravel's
 `DecryptException` message `The MAC is invalid.` Laravel Swarm logs
@@ -92,6 +115,7 @@ History](persistence-and-history.md) with these locations:
 | --- | --- |
 | `swarm_native_inputs.payload` | The whole strict operational envelope. Every active row must remain `sw0:` sealed; do not convert it to legacy plaintext. |
 | `swarm_run_histories`, `swarm_run_steps`, `swarm_durable_branches`, `swarm_durable_node_outputs`, `swarm_stream_step_checkpoints` | Direct `citation_evidence` and `native_result` columns, when their values start with `sw0:`. |
+| `swarm_audit_outbox.payload` and `last_error` | Whole value, when it starts with `sw0:`. Dead-lettered rows with `last_error` `decrypt_failed` wait here for the old key or a re-encryption; see "Audit outbox rows". |
 | `swarm_durable_child_runs.recovery_input` | The part after the `v1:retained:` marker, when it starts with `sw0:`. Keep the marker. Leave `v1:withheld` and `v1:unavailable` as they are. While no configured key can read it (`APP_KEY` or `APP_PREVIOUS_KEYS`), a child waiting to be recovered is skipped with a warning and its parent keeps waiting. |
 | `swarm_run_histories.steps` legacy inline JSON | Each step's nested `citation_evidence` and `native_result`, alongside its existing sealed I/O fields. |
 | `swarm_stream_events.payload` JSON, including causal-log events | Nested `citation_evidence`, `provider_tool_evidence`, and `native_result` strings, when present. The entire JSON column does not start with `sw0:`. |
@@ -211,7 +235,9 @@ above.
 
 Archived evidence is owned by your application sink — an append-only table, an
 object store bucket, a SIEM, or any equivalent. The package does not seal it,
-does not re-seal it, and does not retain a handle to it. Treat evidence as a
+does not re-seal it, and does not retain a handle to it. (Records still queued
+in `swarm_audit_outbox` are sealed under `encrypt_at_rest` until the relay
+delivers them.) Treat evidence as a
 separate encryption-at-rest concern (storage-level encryption on the
 destination, KMS rotation on the bucket, etc.) and plan that lifecycle
 independently of `APP_KEY`.

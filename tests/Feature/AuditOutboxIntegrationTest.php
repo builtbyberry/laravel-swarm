@@ -10,11 +10,13 @@ use BuiltByBerry\LaravelSwarm\Contracts\DurableOutbox;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
+use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\CountingThrowingSink;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\RecordingSwarmAuditSink;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\Swarms\FakeSequentialSwarm;
+use Illuminate\Encryption\Encrypter;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -243,4 +245,95 @@ it('drains durable and audit lanes in a single swarm:relay invocation and report
 
     // The replayed audit payload also made it through the sink in the same drain.
     expect($sink->hasCategory('run.failed'))->toBeTrue();
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 4 — rows that cannot be decrypted are dead-lettered, never relayed
+// ---------------------------------------------------------------------------
+
+function sealWithForeignKey(string $json): string
+{
+    $cipher = (string) config('app.cipher');
+
+    return SwarmPersistenceCipher::PREFIX.(new Encrypter(Encrypter::generateKey($cipher), $cipher))->encryptString($json);
+}
+
+function resetAuditCipher(): void
+{
+    app()->forgetInstance(SwarmPersistenceCipher::class);
+    app()->forgetInstance(AuditOutbox::class);
+    app()->forgetInstance(SwarmAuditDispatcher::class);
+}
+
+it('dead-letters an undecryptable audit row untouched and still delivers the rest of the batch', function (string $policy): void {
+    configureDatabasePersistence();
+    config()->set('swarm.persistence.encrypt_at_rest', true);
+    config()->set('swarm.persistence.decrypt_failure_policy', $policy);
+
+    $sink = new RecordingSwarmAuditSink;
+    app()->instance(SwarmAuditSink::class, $sink);
+    resetAuditCipher();
+
+    $outbox = app(AuditOutbox::class);
+    foreach (['r-first', 'r-bad', 'r-last'] as $runId) {
+        $outbox->enqueue('run.failed', ['run_id' => $runId, 'category' => 'run.failed']);
+    }
+
+    $badId = (int) DB::table('swarm_audit_outbox')->where('run_id', 'r-bad')->value('id');
+    $sealed = sealWithForeignKey('{"run_id":"r-bad","category":"run.failed"}');
+    DB::table('swarm_audit_outbox')->where('id', $badId)->update(['payload' => $sealed]);
+
+    $exitCode = Artisan::call('swarm:relay', ['--type' => 'audit']);
+
+    expect($exitCode)->toBe(0);
+    expect(Artisan::output())->not->toContain('exceeded');
+
+    $delivered = array_column($sink->recordsForCategory('run.failed'), 'run_id');
+    expect($delivered)->toBe(['r-first', 'r-last']);
+
+    expect(DB::table('swarm_audit_outbox')->count())->toBe(1);
+    $row = DB::table('swarm_audit_outbox')->first();
+    expect((int) $row->id)->toBe($badId);
+    expect($row->status)->toBe('dead_letter');
+    expect((int) $row->attempts)->toBe(1);
+    expect($row->reserved_at)->toBeNull();
+    expect($row->payload)->toBe($sealed);
+    expect(app(SwarmPersistenceCipher::class)->openStrict($row->last_error))->toBe('decrypt_failed');
+})->with(['null_with_log', 'legacy', 'throw']);
+
+it('recovers a dead-lettered undecryptable row once the old key is available and it is requeued', function (): void {
+    configureDatabasePersistence();
+    config()->set('swarm.persistence.encrypt_at_rest', true);
+
+    $sink = new RecordingSwarmAuditSink;
+    app()->instance(SwarmAuditSink::class, $sink);
+    resetAuditCipher();
+
+    $cipherName = (string) config('app.cipher');
+    $oldKey = Encrypter::generateKey($cipherName);
+    $sealed = SwarmPersistenceCipher::PREFIX.(new Encrypter($oldKey, $cipherName))
+        ->encryptString('{"run_id":"r-old","category":"run.failed"}');
+
+    app(AuditOutbox::class)->enqueue('run.failed', ['run_id' => 'r-old', 'category' => 'run.failed']);
+    DB::table('swarm_audit_outbox')->update(['payload' => $sealed]);
+
+    Artisan::call('swarm:relay', ['--type' => 'audit']);
+
+    $row = DB::table('swarm_audit_outbox')->first();
+    expect($row->status)->toBe('dead_letter');
+    expect($sink->recordsForCategory('run.failed'))->toBe([]);
+
+    // Operator puts the old key in APP_PREVIOUS_KEYS, then requeues.
+    $current = new Encrypter(Encrypter::generateKey($cipherName), $cipherName);
+    $current->previousKeys([$oldKey]);
+    app()->instance(Encrypter::class, $current);
+    resetAuditCipher();
+
+    expect(Artisan::call('swarm:audit:reconcile', ['--requeue' => (string) $row->id, '--force' => true]))->toBe(0);
+    Artisan::call('swarm:relay', ['--type' => 'audit']);
+
+    $delivered = $sink->recordsForCategory('run.failed');
+    expect($delivered)->toHaveCount(1);
+    expect($delivered[0]['run_id'])->toBe('r-old');
+    expect(DB::table('swarm_audit_outbox')->count())->toBe(0);
 });

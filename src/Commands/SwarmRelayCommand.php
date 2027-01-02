@@ -1057,7 +1057,7 @@ class SwarmRelayCommand extends Command
         }
 
         if ($totals['audit_dead_lettered'] > 0) {
-            $this->components->warn('Dead-lettered '.$totals['audit_dead_lettered'].' audit record'.($totals['audit_dead_lettered'] === 1 ? '' : 's').' that exceeded swarm.audit.outbox.max_attempts.');
+            $this->components->warn('Dead-lettered '.$totals['audit_dead_lettered'].' audit record'.($totals['audit_dead_lettered'] === 1 ? '' : 's').'. Run swarm:audit:status to triage.');
         }
 
         if ($totals['skipped'] > 0) {
