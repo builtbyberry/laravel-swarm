@@ -100,11 +100,19 @@ Runner:
 ```bash
 php artisan swarm:example:approval-workflow start "Policy change description"
 php artisan swarm:example:approval-workflow signal <run-id> approve
+php artisan swarm:example:approval-workflow signal <run-id> reject
 php artisan swarm:example:approval-workflow status <run-id>
 ```
 
+The policy is published only when the signal's `approved` is exactly `true`;
+a rejection, a missing value or a timed-out wait completes the run as
+"rejected and not published".
+
 Requires the durable runtime (database persistence, queue worker,
-`swarm:recover` scheduled). `swarm:install` provisions all of this.
+`swarm:recover` scheduled). `swarm:install` provisions all of this, except
+that this example also needs `SWARM_CAPTURE_INPUTS=true` and
+`SWARM_CAPTURE_OUTPUTS=true`: with them off the approver's decision is stored
+as `[redacted]` and reads as a rejection.
 
 ### 4. `hierarchical-support-triage`
 

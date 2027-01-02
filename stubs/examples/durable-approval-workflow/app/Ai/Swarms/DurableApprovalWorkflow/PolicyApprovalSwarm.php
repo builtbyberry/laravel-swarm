@@ -29,7 +29,10 @@ use BuiltByBerry\LaravelSwarm\Support\RunContext;
  *      <run-id> policy_decision --payload='{"approved":true}'` or via
  *      `DurableSwarmManager::signal()` from your app code.
  *   4. The signal releases the wait; the next queued job runs
- *      PolicyFinalizeAgent on the draft output.
+ *      PolicyFinalizeAgent on the draft output. It publishes only when the
+ *      payload holds `approved` set to exactly `true`; anything else
+ *      (`false`, a missing value, "true", a timed-out wait) completes the run
+ *      as rejected and not published.
  *
  * Demonstrates: dispatchDurable(), declarative durable waits, signal-driven
  * resume, durable labels and details for operator dashboards, durable
@@ -38,6 +41,8 @@ use BuiltByBerry\LaravelSwarm\Support\RunContext;
  * Requires (real-app run):
  *   - SWARM_PERSISTENCE_DRIVER=database
  *   - SWARM_CAPTURE_ACTIVE_CONTEXT=true
+ *   - SWARM_CAPTURE_INPUTS=true and SWARM_CAPTURE_OUTPUTS=true (otherwise the
+ *     signal payload is stored as [redacted] and reads as a rejection)
  *   - package migrations have run
  *   - a queue worker on the durable connection
  *   - `swarm:recover` scheduled (handles wait timeouts and dropped leases)
