@@ -24,7 +24,7 @@ Top-level settings that apply to every swarm run regardless of topology or execu
 |-----|------|---------|---------|-------------|
 | `swarm.topology` | string | `sequential` | `SWARM_TOPOLOGY` | Default topology used when a swarm class does not declare `#[Topology]`. Values: `sequential`, `parallel`, `hierarchical`. |
 | `swarm.timeout` | int | `300` | `SWARM_TIMEOUT` | Best-effort orchestration deadline in seconds. Ordinary modes check before/between steps. Process-backed top-level parallel streaming enforces the absolute deadline while multiplexing and terminates local branch processes, but cannot guarantee cancellation of remote provider effects already accepted. |
-| `swarm.max_agent_steps` | int | `10` | `SWARM_MAX_AGENT_STEPS` | Maximum number of agent steps per run. The swarm fails before exceeding this limit. |
+| `swarm.max_agent_steps` | int | `10` | `SWARM_MAX_AGENT_STEPS` | Maximum number of agent steps per run. A sequential or parallel swarm with more agents than this throws a `SwarmException` before its first agent runs; hierarchical swarms fail when a run would exceed it. |
 | `swarm.retention.prevent_prune` | bool | `false` | `SWARM_PREVENT_PRUNE` | When `true`, `swarm:prune` skips all destructive deletes (scheduled pruning becomes a no-op). Use in regulated deployments that manage retention outside the package. `--dry-run` still reports counts when this is enabled. |
 
 ---

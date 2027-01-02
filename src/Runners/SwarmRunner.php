@@ -307,6 +307,8 @@ class SwarmRunner
             ));
             $this->auditEmitter->emitRunStarted($context, $swarm::class, $topology, $executionMode);
 
+            $this->validator->ensureAgentsWithinStepLimit($swarm);
+
             $response = match ($topology) {
                 Topology::Sequential => $this->sequential->run($state),
                 Topology::Parallel => $this->parallel->run($state),
@@ -550,6 +552,7 @@ class SwarmRunner
     public function dispatchDurable(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): DurableSwarmResponse
     {
         $this->validator->ensureSwarmHasAgents($swarm);
+        $this->validator->ensureAgentsWithinStepLimit($swarm);
         $this->validator->ensureQueueable($swarm);
         $this->validator->ensureContainerResolvable($swarm);
 
@@ -573,7 +576,7 @@ class SwarmRunner
         $maxAgentExecutions = $this->resolver->resolveMaxAgentExecutions($swarm);
         $totalSteps = in_array($topology, [Topology::Hierarchical, Topology::StaticHierarchical], true)
             ? $maxAgentExecutions
-            : min(count($swarm->agents()), $maxAgentExecutions);
+            : count($swarm->agents());
         $context = RunContext::fromTask($task);
         $this->validator->checkInputPayload($task, $context, ExecutionMode::Durable);
         $this->validator->ensureActiveContextCompatible(ExecutionMode::Durable);
@@ -670,7 +673,7 @@ class SwarmRunner
             return;
         }
 
-        $slotCount = min(count($swarm->agents()), $this->resolver->resolveMaxAgentExecutions($swarm));
+        $slotCount = count($swarm->agents());
         $context->assertNativeSlotRecipients($topology->value.':', $slotCount);
 
         foreach (array_slice($swarm->agents(), 0, $slotCount) as $index => $agent) {

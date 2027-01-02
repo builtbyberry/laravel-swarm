@@ -89,6 +89,31 @@ class DispatchValidator
     }
 
     /**
+     * Refuse a sequential or parallel swarm that has more agents than its step
+     * limit, before any agent runs. Those topologies would otherwise skip the
+     * extra agents and still finish as successful. Hierarchical topologies
+     * enforce the limit as they run, and durable workers never call this, so a
+     * run that started before the check existed finishes on its stored step count.
+     */
+    public function ensureAgentsWithinStepLimit(Swarm $swarm): void
+    {
+        $topology = $this->resolver->resolveTopology($swarm);
+
+        if (! in_array($topology, [Topology::Sequential, Topology::Parallel], true)) {
+            return;
+        }
+
+        $agentCount = count($swarm->agents());
+        $limit = $this->resolver->resolveMaxAgentExecutions($swarm);
+
+        if ($agentCount <= $limit) {
+            return;
+        }
+
+        throw new SwarmException(class_basename($swarm).": swarm has {$agentCount} agents but its step limit allows {$limit}. Increase #[MaxAgentSteps] or [swarm.max_agent_steps], or remove agents.");
+    }
+
+    /**
      * Gate the live `stream()` API. Parallel support is an explicit default-off
      * process transport because Laravel Concurrency's public run contract returns
      * only completed results; the stream itself carries branch-local ordering and
@@ -218,6 +243,7 @@ class DispatchValidator
         $this->ensureSwarmHasAgents($swarm);
         $this->resolver->resolveTimeoutSeconds($swarm);
         $this->resolver->resolveMaxAgentExecutions($swarm);
+        $this->ensureAgentsWithinStepLimit($swarm);
 
         if ($topology === Topology::Parallel) {
             $this->parallel->ensureAgentsAreContainerResolvable($swarm);

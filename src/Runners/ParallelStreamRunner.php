@@ -92,6 +92,7 @@ final class ParallelStreamRunner
         private ParallelProcessStreamTransport $transport,
         private ParallelStreamLimits $parallelStreamLimits,
         private NativeStepResultProjector $nativeResults,
+        private DispatchValidator $dispatchValidator,
     ) {}
 
     /** @param SwarmTaskInput $task */
@@ -147,6 +148,7 @@ final class ParallelStreamRunner
         );
 
         try {
+            $this->dispatchValidator->ensureAgentsWithinStepLimit($swarm);
             $this->guardrails->validateInput($swarm, $context);
         } catch (Throwable $exception) {
             $this->recordPreflightFailure($state, $context, $swarm, $exception);

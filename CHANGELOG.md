@@ -4,6 +4,10 @@
 
 Places where Swarm ignored a setting, or lost something, without saying so.
 
+### Changed
+
+- **A sequential or parallel swarm with more agents than its step limit now fails instead of skipping the extra agents (#767).** It skipped every agent past `#[MaxAgentSteps]` (default 10) and still finished as successful, where the docs said it fails. It now throws a `SwarmException` before the first agent runs, naming the number of agents and the limit. This holds for `prompt()`, `queue()`, `stream()` and `dispatchDurable()`. A swarm at or under its limit, and hierarchical swarms, do not change. A durable run that started before the upgrade finishes on its stored step count. See [Upgrading](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#a-swarm-with-more-agents-than-its-step-limit-now-fails-767).
+
 ### Internal
 
 - **Release branches can have a name instead of a version, and the review lenses live in the repository.** The branch check accepts `release/<name>` into `main` as well as `release/vX.Y.Z`. The lenses used to review changes are now files in `.conductyr/lenses/`, which aren't part of the installed package. Nothing changes for applications.

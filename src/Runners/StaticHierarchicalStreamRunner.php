@@ -149,6 +149,7 @@ class StaticHierarchicalStreamRunner extends SequentialStreamRunner
         LoggerInterface $logger,
         ContextGrowthGovernor $growthGovernor,
         NativeInputManager $nativeInputs,
+        DispatchValidator $dispatchValidator,
         protected HierarchicalRoutePlanner $planner,
         protected ConcurrencyManager $concurrency,
         protected SwarmStepRecorder $stepsRecorder,
@@ -177,6 +178,7 @@ class StaticHierarchicalStreamRunner extends SequentialStreamRunner
             $logger,
             $growthGovernor,
             $nativeInputs,
+            $dispatchValidator,
         );
     }
 
