@@ -23,6 +23,14 @@ an audit event that was emitted, the sink rejected, the relay retried up to
 `swarm.audit.outbox.max_attempts`, and the row was moved to dead-letter.
 Without operator action, the evidence will not reach the sink.
 
+One dead letter has a different cause: a row whose `last_error` is
+`decrypt_failed` was never sent to the sink. Its sealed payload could not be
+decrypted (for example after `APP_KEY` changed), so the relay dead-lettered it
+on the first attempt and left the payload untouched. Do not dismiss it. See
+[Audit outbox rows](app-key-rotation.md#audit-outbox-rows) to recover it.
+`swarm:audit:reconcile --show` cannot display such a payload (and fails under
+`decrypt_failure_policy=throw`); requeueing does not need it.
+
 ### Step 1 — Read the shape of the problem
 
 ```bash

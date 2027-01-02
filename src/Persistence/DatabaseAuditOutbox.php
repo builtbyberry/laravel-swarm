@@ -11,6 +11,7 @@ use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Responses\AuditDrainResult;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
+use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Carbon;
@@ -26,7 +27,10 @@ use Throwable;
  * 60s, controlled by swarm.durable.relay.reservation_timeout_seconds — the
  * audit outbox shares the durable relay timeout). Records that exceed
  * swarm.audit.outbox.max_attempts (default 5) move to the 'dead_letter'
- * status and stop being re-claimed.
+ * status and stop being re-claimed. A record whose payload cannot be
+ * decrypted is dead-lettered on its first attempt (last_error
+ * 'decrypt_failed', sealed payload unchanged), whatever
+ * swarm.persistence.decrypt_failure_policy says.
  *
  * @internal
  */
@@ -121,7 +125,19 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
 
         foreach ($entries as $entry) {
             $attempts = (int) $entry->attempts + 1;
-            $rawPayload = is_string($entry->payload) ? $this->cipher->open($entry->payload) : null;
+
+            try {
+                // Strict open: a row that cannot be decrypted (e.g. APP_KEY changed)
+                // must never reach the sink as sealed text, and must not abort the
+                // batch, whatever decrypt_failure_policy says.
+                $rawPayload = is_string($entry->payload) ? $this->cipher->openStrict($entry->payload) : null;
+            } catch (DecryptException $exception) {
+                // The sealed payload is left untouched so the row stays recoverable.
+                $this->safeReport($exception);
+                $failures[] = [$entry, 'decrypt_failed', true];
+
+                continue;
+            }
 
             try {
                 $payload = is_string($rawPayload)

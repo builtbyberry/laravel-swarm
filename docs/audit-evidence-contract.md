@@ -140,6 +140,11 @@ bound sink. The retry contract:
   `dead_letter` status. The package emits `Log::error` at the moment of
   transition with `category`, `run_id`, `attempts`, and `last_error` so
   monitoring stacks can alert on undelivered audit evidence.
+- The exception: a row whose sealed `payload` cannot be decrypted (for example
+  after `APP_KEY` changed) moves to `dead_letter` on its first attempt with
+  `last_error` `decrypt_failed`, whatever `max_attempts` or
+  `decrypt_failure_policy` is. It is never sent to the sink, and its payload is
+  left unchanged. See [APP_KEY Rotation](app-key-rotation.md#audit-outbox-rows).
 - On cache persistence, the audit outbox is unavailable and the dispatcher
   degrades to log-and-swallow with a warning log. No data loss is silent.
 
