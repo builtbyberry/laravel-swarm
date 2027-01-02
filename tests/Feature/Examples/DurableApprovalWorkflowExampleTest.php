@@ -2,16 +2,22 @@
 
 declare(strict_types=1);
 
+use BuiltByBerry\LaravelSwarm\Audit\Actor;
+use BuiltByBerry\LaravelSwarm\Audit\CaptureDecision;
 use BuiltByBerry\LaravelSwarm\Contracts\ArtifactRepository;
+use BuiltByBerry\LaravelSwarm\Contracts\CapturePolicy;
 use BuiltByBerry\LaravelSwarm\Contracts\ContextStore;
 use BuiltByBerry\LaravelSwarm\Contracts\DurableRunStore;
 use BuiltByBerry\LaravelSwarm\Contracts\RunHistoryStore;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
+use BuiltByBerry\LaravelSwarm\Support\RunContext;
+use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use BuiltByBerry\LaravelSwarm\Support\SwarmHistory;
 use BuiltByBerry\LaravelSwarm\Tests\Feature\Examples\StarterExampleRenderer;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
 
 beforeEach(function () {
     config()->set('swarm.persistence.driver', 'database');
@@ -97,4 +103,94 @@ test('durable-approval-workflow runner command surfaces the run id from start ac
         ->and($output)
         ->toContain('Durable run dispatched')
         ->toContain('Run ID');
+});
+
+test('durable-approval-workflow starter does not publish unless approved is exactly true', function (array $payload) {
+    $swarmClass = $this->namespace.'\\Ai\\Swarms\\DurableApprovalWorkflow\\PolicyApprovalSwarm';
+
+    $response = $swarmClass::make()->dispatchDurable('Enable two-factor auth for all admins');
+    $manager = app(DurableSwarmManager::class);
+
+    (new AdvanceDurableSwarm($response->runId, 0))->handle($manager);
+    expect($manager->find($response->runId)['status'])->toBe('waiting');
+
+    $result = $response->signal('policy_decision', $payload, 'decision-1');
+    expect($result->accepted)->toBeTrue();
+
+    (new AdvanceDurableSwarm($response->runId, 1))->handle($manager);
+
+    $history = app(SwarmHistory::class)->find($response->runId);
+
+    expect($manager->find($response->runId)['status'])->toBe('completed')
+        ->and($history['output'])
+        ->toContain('rejected and not published')
+        ->not->toContain('approved and published');
+})->with([
+    'rejected' => [['approved' => false, 'decision' => 'reject']],
+    'missing value' => [['decision' => 'approve']],
+    'string true' => [['approved' => 'true']],
+]);
+
+test('durable-approval-workflow runner command refuses to start without both capture settings', function (string $key) {
+    config()->set($key, false);
+
+    $commandClass = $this->namespace.'\\Console\\Commands\\SwarmExampleApprovalWorkflowCommand';
+    Artisan::registerCommand(new $commandClass);
+
+    $exit = Artisan::call('swarm:example:approval-workflow', ['action' => 'start', 'arg1' => 'Pilot policy']);
+
+    expect($exit)->toBe(1)
+        ->and(Artisan::output())->toContain('SWARM_CAPTURE_INPUTS')->toContain('SWARM_CAPTURE_OUTPUTS')
+        ->and(DB::table('swarm_durable_runs')->count())->toBe(0);
+})->with(['swarm.capture.inputs', 'swarm.capture.outputs']);
+
+test('durable-approval-workflow runner command follows the bound capture policy, not the raw settings', function (CaptureDecision $decision, int $expectedExit) {
+    config()->set('swarm.capture.inputs', $decision === CaptureDecision::Full);
+    config()->set('swarm.capture.outputs', $decision === CaptureDecision::Full);
+
+    app()->instance(CapturePolicy::class, new class($decision === CaptureDecision::Full ? CaptureDecision::Redact : CaptureDecision::Full) implements CapturePolicy
+    {
+        public function __construct(private CaptureDecision $decision) {}
+
+        public function inputs(?RunContext $context = null, ?Actor $actor = null): CaptureDecision
+        {
+            return $this->decision;
+        }
+
+        public function outputs(?RunContext $context = null, ?Actor $actor = null): CaptureDecision
+        {
+            return $this->decision;
+        }
+
+        public function artifacts(?RunContext $context = null, ?Actor $actor = null): CaptureDecision
+        {
+            return $this->decision;
+        }
+
+        public function activeContext(?RunContext $context = null, ?Actor $actor = null): CaptureDecision
+        {
+            return $this->decision;
+        }
+    });
+    app()->forgetInstance(SwarmCapture::class);
+
+    $commandClass = $this->namespace.'\\Console\\Commands\\SwarmExampleApprovalWorkflowCommand';
+    Artisan::registerCommand(new $commandClass);
+
+    $exit = Artisan::call('swarm:example:approval-workflow', ['action' => 'start', 'arg1' => 'Pilot policy']);
+
+    expect($exit)->toBe($expectedExit);
+})->with([
+    'settings on, policy redacts' => [CaptureDecision::Full, 1],
+    'settings off, policy allows full capture' => [CaptureDecision::Redact, 0],
+]);
+
+test('durable-approval-workflow runner command requires an explicit decision to signal', function () {
+    $commandClass = $this->namespace.'\\Console\\Commands\\SwarmExampleApprovalWorkflowCommand';
+    Artisan::registerCommand(new $commandClass);
+
+    $exit = Artisan::call('swarm:example:approval-workflow', ['action' => 'signal', 'arg1' => 'some-run']);
+
+    expect($exit)->toBe(1)
+        ->and(Artisan::output())->toContain('approve or reject');
 });
