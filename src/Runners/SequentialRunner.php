@@ -76,7 +76,7 @@ class SequentialRunner
 
     public function run(SwarmExecutionState $state): SwarmResponse
     {
-        $agents = array_slice($state->swarm->agents(), 0, $state->maxAgentExecutions);
+        $agents = DispatchValidator::agentsWithinStepLimit($state->swarm, $state->swarm->agents(), $state->maxAgentExecutions);
         $steps = [];
         $mergedUsage = [];
 
@@ -110,7 +110,7 @@ class SequentialRunner
      */
     public function stream(SwarmExecutionState $state): Generator
     {
-        $agents = array_slice($state->swarm->agents(), 0, $state->maxAgentExecutions);
+        $agents = DispatchValidator::agentsWithinStepLimit($state->swarm, $state->swarm->agents(), $state->maxAgentExecutions);
         $lastIndex = count($agents) - 1;
         $mergedUsage = [];
 

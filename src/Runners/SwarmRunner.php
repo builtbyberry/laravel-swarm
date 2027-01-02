@@ -201,6 +201,7 @@ class SwarmRunner
     protected function runWithExecutionMode(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task, ExecutionMode $executionMode): ?SwarmResponse
     {
         $this->refuseDurableRunId($task);
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $startedAt = MonotonicTime::now();
         $topology = $this->resolver->resolveTopology($swarm);
         $this->validator->ensureSwarmHasAgents($swarm);
@@ -307,6 +308,8 @@ class SwarmRunner
             ));
             $this->auditEmitter->emitRunStarted($context, $swarm::class, $topology, $executionMode);
 
+            $this->validator->ensureAgentsWithinStepLimit($swarm);
+
             $response = match ($topology) {
                 Topology::Sequential => $this->sequential->run($state),
                 Topology::Parallel => $this->parallel->run($state),
@@ -399,6 +402,7 @@ class SwarmRunner
     public function stream(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): StreamableSwarmResponse
     {
         $this->refuseDurableRunId($task);
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $this->validator->ensureStreamableTopology($swarm);
         $topology = $this->resolver->resolveTopology($swarm);
         $context = RunContext::fromTask($task);
@@ -430,6 +434,7 @@ class SwarmRunner
         // stream-event types still flow through the returned stream (so replay
         // and terminal persistence are unaffected) but are never broadcast.
         $this->refuseDurableRunId($task);
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $withoutBroadcasting = WithoutBroadcasting::eventsFor($swarm);
 
         return $this->stream($swarm, $task)
@@ -448,6 +453,7 @@ class SwarmRunner
     public function queue(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): QueuedSwarmResponse
     {
         $this->refuseDurableRunId($task);
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $this->validator->validateForDispatch($swarm);
         $this->validator->ensureQueueable($swarm);
         $this->validator->ensureContainerResolvable($swarm);
@@ -499,6 +505,7 @@ class SwarmRunner
     public function broadcastOnQueue(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task, Channel|array $channels): QueuedSwarmResponse
     {
         $this->refuseDurableRunId($task);
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $this->validator->ensureStreamableTopology($swarm);
         $this->validator->validateForDispatch($swarm);
         $this->validator->ensureQueueable($swarm);
@@ -549,7 +556,9 @@ class SwarmRunner
      */
     public function dispatchDurable(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): DurableSwarmResponse
     {
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $this->validator->ensureSwarmHasAgents($swarm);
+        $this->validator->ensureAgentsWithinStepLimit($swarm);
         $this->validator->ensureQueueable($swarm);
         $this->validator->ensureContainerResolvable($swarm);
 
@@ -573,7 +582,7 @@ class SwarmRunner
         $maxAgentExecutions = $this->resolver->resolveMaxAgentExecutions($swarm);
         $totalSteps = in_array($topology, [Topology::Hierarchical, Topology::StaticHierarchical], true)
             ? $maxAgentExecutions
-            : min(count($swarm->agents()), $maxAgentExecutions);
+            : count(DispatchValidator::agentsWithinStepLimit($swarm, $swarm->agents(), $maxAgentExecutions));
         $context = RunContext::fromTask($task);
         $this->validator->checkInputPayload($task, $context, ExecutionMode::Durable);
         $this->validator->ensureActiveContextCompatible(ExecutionMode::Durable);
@@ -670,7 +679,7 @@ class SwarmRunner
             return;
         }
 
-        $slotCount = min(count($swarm->agents()), $this->resolver->resolveMaxAgentExecutions($swarm));
+        $slotCount = count($swarm->agents());
         $context->assertNativeSlotRecipients($topology->value.':', $slotCount);
 
         foreach (array_slice($swarm->agents(), 0, $slotCount) as $index => $agent) {

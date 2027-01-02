@@ -35,6 +35,29 @@ class SwarmGuardrailRunner
         protected LoggerInterface $logger,
     ) {}
 
+    /**
+     * Refuse a swarm whose public guardrails() method is not backed by the
+     * DefinesGuardrails interface: without it none of its guardrails would run.
+     *
+     * @throws SwarmException
+     */
+    public function ensureGuardrailsDeclared(Swarm $swarm): void
+    {
+        if ($swarm instanceof DefinesGuardrails || ! method_exists($swarm, 'guardrails')) {
+            return;
+        }
+
+        if (! (new \ReflectionMethod($swarm, 'guardrails'))->isPublic()) {
+            return;
+        }
+
+        throw new SwarmException(sprintf(
+            'Swarm [%s] has a public guardrails() method but does not implement [%s], so none of its guardrails would run. Implement the interface, or rename the method if it is not for guardrails.',
+            $swarm::class,
+            DefinesGuardrails::class,
+        ));
+    }
+
     public function validateInput(Swarm $swarm, RunContext $context): void
     {
         foreach ($this->resolvePhase(SwarmInputGuardrail::class, $swarm, $context) as $guardrail) {

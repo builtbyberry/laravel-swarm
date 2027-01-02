@@ -118,7 +118,12 @@ authority** while the exception **class is always logged**. By default
 unless capture already permits failure free-text (`swarm.capture.inputs` and
 `swarm.capture.outputs` both enabled). Set
 `SWARM_AUDIT_REDACT_EXCEPTION_MESSAGES=false` to always log the raw message
-regardless of capture. See [Redaction and Capture
+regardless of capture. The same rule covers the audit relay: when
+`swarm:relay --type=audit` dead-letters a record because the sink threw, the
+log entry's `last_error` is `[redacted]` with a `class` key, and `report()`
+receives a `SwarmException` naming the class instead of the original. The
+sealed `last_error` column keeps the full message; read it with
+`swarm:audit:reconcile --show=<id>`. See [Redaction and Capture
 Alignment](#redaction-and-capture-alignment) below.
 
 ## Audit Outbox
@@ -140,6 +145,11 @@ bound sink. The retry contract:
   `dead_letter` status. The package emits `Log::error` at the moment of
   transition with `category`, `run_id`, `attempts`, and `last_error` so
   monitoring stacks can alert on undelivered audit evidence.
+- The exception: a row whose sealed `payload` cannot be decrypted (for example
+  after `APP_KEY` changed) moves to `dead_letter` on its first attempt with
+  `last_error` `decrypt_failed`, whatever `max_attempts` or
+  `decrypt_failure_policy` is. It is never sent to the sink, and its payload is
+  left unchanged. See [APP_KEY Rotation](app-key-rotation.md#audit-outbox-rows).
 - On cache persistence, the audit outbox is unavailable and the dispatcher
   degrades to log-and-swallow with a warning log. No data loss is silent.
 

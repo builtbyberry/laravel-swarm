@@ -78,6 +78,7 @@ return [
     // neither path guarantees cancellation of remote provider work already accepted.
     'timeout' => (int) env('SWARM_TIMEOUT', 300),
 
+    // A sequential or parallel swarm with more agents than this fails before its first agent runs.
     'max_agent_steps' => (int) env('SWARM_MAX_AGENT_STEPS', 10),
 
     /*
@@ -243,7 +244,8 @@ return [
          * "[redacted]" unless capture already permits failure free-text
          * (swarm.capture.inputs && swarm.capture.outputs). The exception class
          * is always preserved for diagnosability. Set false to always emit the
-         * raw message regardless of capture.
+         * raw message regardless of capture. Also covers the audit relay's
+         * dead-letter log entry and what it passes to report().
          */
         'redact_exception_messages' => filter_var(env('SWARM_AUDIT_REDACT_EXCEPTION_MESSAGES', true), FILTER_VALIDATE_BOOLEAN),
         'actor' => [

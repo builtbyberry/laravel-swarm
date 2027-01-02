@@ -213,6 +213,10 @@ the absolute deadline while multiplexing and terminates/reaps its local branch
 processes. That local process termination cannot guarantee cancellation of a
 remote provider effect the provider already accepted.
 
+## Step Limit
+
+Every agent in a parallel swarm counts toward `#[MaxAgentSteps]` (default `swarm.max_agent_steps`, 10). If `agents()` returns more agents than the limit, the swarm throws a `SwarmException` that names the number of agents and the limit, before any branch starts. This holds for `prompt()`, `queue()`, `stream()` and `dispatchDurable()`. Raise the limit with the attribute or the config key, or remove agents.
+
 ## Execution Modes
 
 | Mode | Supported | Notes |

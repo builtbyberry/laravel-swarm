@@ -7,6 +7,7 @@ namespace BuiltByBerry\LaravelSwarm\Tests\Support;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseAuditOutbox;
 use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
+use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\RecordingSwarmAuditSink;
 use Closure;
 use Fiber;
@@ -140,7 +141,7 @@ final class AuditRelayReclaim
         {
             public function __construct(private string $runId, SwarmAuditSink $sink)
             {
-                parent::__construct(DB::connection(), app('config'), $sink, app(SwarmPersistenceCipher::class));
+                parent::__construct(DB::connection(), app('config'), $sink, app(SwarmPersistenceCipher::class), app(SwarmCapture::class));
             }
 
             protected function table(): Builder
