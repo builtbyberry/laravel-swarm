@@ -201,6 +201,7 @@ class SwarmRunner
     protected function runWithExecutionMode(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task, ExecutionMode $executionMode): ?SwarmResponse
     {
         $this->refuseDurableRunId($task);
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $startedAt = MonotonicTime::now();
         $topology = $this->resolver->resolveTopology($swarm);
         $this->validator->ensureSwarmHasAgents($swarm);
@@ -399,6 +400,7 @@ class SwarmRunner
     public function stream(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): StreamableSwarmResponse
     {
         $this->refuseDurableRunId($task);
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $this->validator->ensureStreamableTopology($swarm);
         $topology = $this->resolver->resolveTopology($swarm);
         $context = RunContext::fromTask($task);
@@ -430,6 +432,7 @@ class SwarmRunner
         // stream-event types still flow through the returned stream (so replay
         // and terminal persistence are unaffected) but are never broadcast.
         $this->refuseDurableRunId($task);
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $withoutBroadcasting = WithoutBroadcasting::eventsFor($swarm);
 
         return $this->stream($swarm, $task)
@@ -448,6 +451,7 @@ class SwarmRunner
     public function queue(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): QueuedSwarmResponse
     {
         $this->refuseDurableRunId($task);
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $this->validator->validateForDispatch($swarm);
         $this->validator->ensureQueueable($swarm);
         $this->validator->ensureContainerResolvable($swarm);
@@ -499,6 +503,7 @@ class SwarmRunner
     public function broadcastOnQueue(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task, Channel|array $channels): QueuedSwarmResponse
     {
         $this->refuseDurableRunId($task);
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $this->validator->ensureStreamableTopology($swarm);
         $this->validator->validateForDispatch($swarm);
         $this->validator->ensureQueueable($swarm);
@@ -549,6 +554,7 @@ class SwarmRunner
      */
     public function dispatchDurable(Swarm $swarm, string|array|RunContext|AgentInput|UserMessage $task): DurableSwarmResponse
     {
+        $this->guardrails->ensureGuardrailsDeclared($swarm);
         $this->validator->ensureSwarmHasAgents($swarm);
         $this->validator->ensureQueueable($swarm);
         $this->validator->ensureContainerResolvable($swarm);
