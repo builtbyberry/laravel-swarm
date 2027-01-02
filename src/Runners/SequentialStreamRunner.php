@@ -127,7 +127,7 @@ class SequentialStreamRunner
                 $context->runId,
                 $swarm::class,
                 $topology->value,
-                $context,
+                $this->capture->terminalContext($context),
                 $context->metadata,
                 $exception,
                 $contextTtl,

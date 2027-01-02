@@ -103,14 +103,27 @@ class DispatchValidator
             return;
         }
 
-        $agentCount = count($swarm->agents());
-        $limit = $this->resolver->resolveMaxAgentExecutions($swarm);
+        self::agentsWithinStepLimit($swarm, $swarm->agents(), $this->resolver->resolveMaxAgentExecutions($swarm));
+    }
 
-        if ($agentCount <= $limit) {
-            return;
+    /**
+     * Return the agent list a run will execute, or refuse it when it holds more
+     * agents than the step limit. Runners call this on the list they actually
+     * run, so an agents() list that changes after the dispatch check is still
+     * caught instead of being sliced silently.
+     *
+     * @param  array<int, mixed>  $agents
+     * @return array<int, mixed>
+     */
+    public static function agentsWithinStepLimit(Swarm $swarm, array $agents, int $limit): array
+    {
+        $agentCount = count($agents);
+
+        if ($agentCount > $limit) {
+            throw new SwarmException(class_basename($swarm).": swarm has {$agentCount} agents but its step limit allows {$limit}. Increase #[MaxAgentSteps] or [swarm.max_agent_steps], or remove agents.");
         }
 
-        throw new SwarmException(class_basename($swarm).": swarm has {$agentCount} agents but its step limit allows {$limit}. Increase #[MaxAgentSteps] or [swarm.max_agent_steps], or remove agents.");
+        return $agents;
     }
 
     /**

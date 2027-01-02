@@ -13,6 +13,7 @@ use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Jobs\AdvanceDurableSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\BroadcastSwarm;
 use BuiltByBerry\LaravelSwarm\Jobs\InvokeSwarm;
+use BuiltByBerry\LaravelSwarm\Runners\DispatchValidator;
 use BuiltByBerry\LaravelSwarm\Runners\DurableSwarmManager;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmAttributeResolver;
 use BuiltByBerry\LaravelSwarm\Runners\SwarmRunner;
@@ -170,3 +171,70 @@ test('a durable run that started before the check finishes on its stored step co
         ->and(app(SwarmHistory::class)->find($context->runId)['steps'])->toHaveCount(2);
     FakeEditor::assertNeverPrompted();
 });
+
+// The agent list a swarm reports to the dispatch check (two agents) differs from the
+// one the run later executes (three), as a list read from a database or flag can.
+function growingAgentCount(): int
+{
+    foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 6) as $frame) {
+        if (($frame['class'] ?? null) === DispatchValidator::class) {
+            return 2;
+        }
+    }
+
+    return 3;
+}
+
+class GrowingAgentListSequentialSwarm extends FakeSequentialSwarm
+{
+    public function agents(): array
+    {
+        return array_slice(parent::agents(), 0, growingAgentCount());
+    }
+}
+
+class GrowingAgentListParallelSwarm extends FakeParallelSwarm
+{
+    public function agents(): array
+    {
+        return array_slice(parent::agents(), 0, growingAgentCount());
+    }
+}
+
+dataset('growing swarms', [
+    'sequential' => [GrowingAgentListSequentialSwarm::class],
+    'parallel' => [GrowingAgentListParallelSwarm::class],
+]);
+
+test('prompt refuses an agent list that grew after the dispatch check instead of truncating it', function (string $swarm) {
+    expect(fn () => $swarm::make()->prompt('task'))
+        ->toThrow(SwarmException::class, 'swarm has 3 agents but its step limit allows 2');
+
+    FakeEditor::assertNeverPrompted();
+})->with('growing swarms');
+
+test('dispatchDurable never stores a step count above the limit', function (string $swarm) {
+    expect(fn () => $swarm::make()->dispatchDurable('task'))
+        ->toThrow(SwarmException::class, 'swarm has 3 agents but its step limit allows 2');
+
+    expect(DB::table('swarm_durable_runs')->count())->toBe(0);
+})->with('growing swarms');
+
+test('an over-limit stream does not store the prompt when input capture is off', function (string $swarm, string $driver) {
+    config()->set('swarm.persistence.driver', $driver);
+    config()->set('swarm.capture.inputs', false);
+    config()->set('concurrency.default', 'process');
+    config()->set('swarm.streaming.parallel.enabled', true);
+    app()->forgetInstance(ContextStore::class);
+    app()->forgetInstance(RunHistoryStore::class);
+    app()->forgetInstance(SwarmRunner::class);
+
+    expect(fn () => $swarm::make()->stream(RunContext::from('secret-prompt-text', 'preflight-redaction-run')))
+        ->toThrow(SwarmException::class, 'step limit allows 2');
+
+    $history = app(RunHistoryStore::class)->find('preflight-redaction-run');
+
+    expect($history)->not->toBeNull()
+        ->and($history['status'])->toBe('failed')
+        ->and(json_encode($history))->not->toContain('secret-prompt-text');
+})->with('over-limit swarms')->with(['database', 'cache']);

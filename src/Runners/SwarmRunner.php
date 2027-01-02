@@ -576,7 +576,7 @@ class SwarmRunner
         $maxAgentExecutions = $this->resolver->resolveMaxAgentExecutions($swarm);
         $totalSteps = in_array($topology, [Topology::Hierarchical, Topology::StaticHierarchical], true)
             ? $maxAgentExecutions
-            : count($swarm->agents());
+            : count(DispatchValidator::agentsWithinStepLimit($swarm, $swarm->agents(), $maxAgentExecutions));
         $context = RunContext::fromTask($task);
         $this->validator->checkInputPayload($task, $context, ExecutionMode::Durable);
         $this->validator->ensureActiveContextCompatible(ExecutionMode::Durable);
