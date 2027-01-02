@@ -31,8 +31,8 @@ jobs:
           }
 
           if [[ "$BASE" == "main" ]]; then
-            if [[ ! "$HEAD" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              fail "PRs into main must come from a release branch named release/vX.Y.Z. Got head '$HEAD'."
+            if [[ ! "$HEAD" =~ ^release/(v[0-9]+\.[0-9]+\.[0-9]+|[a-z0-9][a-z0-9-]*)$ ]]; then
+              fail "PRs into main must come from a release branch named release/vX.Y.Z or release/<name> (lowercase letters, digits and dashes). Got head '$HEAD'."
             fi
             echo "OK: release branch '$HEAD' targeting main."
             exit 0
