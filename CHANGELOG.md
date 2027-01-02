@@ -4,6 +4,10 @@
 
 Places where Swarm ignored a setting, or lost something, without saying so.
 
+### Fixed
+
+- **The approval example respects a rejection (#765).** In the `durable-approval-workflow` starter example, signalling `policy_decision` with `approved` set to `false` still ended with "Status: approved and published." The finalize step now reads the signal and publishes only when `approved` is exactly `true`; `false`, a missing value, `"true"` or a timed-out wait completes the run as "rejected and not published". The example's `signal` command now requires `approve` or `reject` instead of defaulting to approve, its `status` command prints the output of a completed run, and `start` refuses to run unless `SWARM_CAPTURE_INPUTS` and `SWARM_CAPTURE_OUTPUTS` are both on, because otherwise the signal payload is stored as `[redacted]` and every run would read as rejected. With them on, prompts and outputs are persisted. Copies of the example already installed in an application are not changed: install it again or port the change.
+
 ### Internal
 
 - **Release branches can have a name instead of a version, and the review lenses live in the repository.** The branch check accepts `release/<name>` into `main` as well as `release/vX.Y.Z`. The lenses used to review changes are now files in `.conductyr/lenses/`, which aren't part of the installed package. Nothing changes for applications.
