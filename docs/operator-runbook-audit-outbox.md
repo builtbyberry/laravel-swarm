@@ -58,7 +58,9 @@ php artisan swarm:audit:reconcile --show=<id>
 ```
 
 This unseals the payload and prints `last_error`. Read both. The error
-string is the sink's verbatim rejection.
+string is the sink's verbatim rejection. The dead-letter log entry may show
+`[redacted]` instead (`swarm.audit.redact_exception_messages`, on by default),
+with the exception class in its `class` key; `--show` has the full text.
 
 #### Audit trail of reads
 

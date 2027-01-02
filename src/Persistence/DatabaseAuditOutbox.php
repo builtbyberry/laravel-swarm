@@ -10,6 +10,7 @@ use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
 use BuiltByBerry\LaravelSwarm\Exceptions\SwarmException;
 use BuiltByBerry\LaravelSwarm\Responses\AuditDrainResult;
 use BuiltByBerry\LaravelSwarm\Support\SafeReporting;
+use BuiltByBerry\LaravelSwarm\Support\SwarmCapture;
 use Illuminate\Contracts\Config\Repository as ConfigRepository;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\Connection;
@@ -43,6 +44,7 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
         protected ConfigRepository $config,
         protected SwarmAuditSink $sink,
         protected SwarmPersistenceCipher $cipher,
+        protected SwarmCapture $capture,
         protected ?LoggerInterface $logger = null,
     ) {
         $this->logger ??= new NullLogger;
@@ -162,9 +164,22 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
                 $this->sink->emit((string) $entry->category, $payload);
                 $replayedIds[] = (int) $entry->id;
             } catch (Throwable $exception) {
-                $this->safeReport($exception);
+                $class = $exception::class;
+
+                if ($this->capture->redactsAuditExceptions()) {
+                    // Report a stand-in built here from strings only: the original
+                    // carries its message, previous chain and context(), and a
+                    // helper that received it would keep it in its trace arguments.
+                    $this->safeReport(new SwarmException(
+                        "Audit sink failed with {$class} ([redacted]) at {$exception->getFile()}:{$exception->getLine()}.",
+                    ));
+                } else {
+                    $this->safeReport($exception);
+                }
+
                 $error = mb_substr($exception->getMessage(), 0, 1000);
-                $failures[] = [$entry, $error, $attempts >= $maxAttempts];
+                $loggedError = mb_substr($this->capture->auditExceptionMessage($exception), 0, 1000);
+                $failures[] = [$entry, $error, $attempts >= $maxAttempts, $loggedError, $class];
             }
         }
 
@@ -172,9 +187,11 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
             $this->table()->whereIn('id', $replayedIds)->where('reserved_at', $now)->delete();
         }
 
-        foreach ($failures as [$entry, $error, $deadLetter]) {
+        foreach ($failures as $failure) {
+            [$entry, $error, $deadLetter] = $failure;
+
             try {
-                $updated = $this->recordFailure($entry, $now, $error, $deadLetter);
+                $updated = $this->recordFailure($entry, $now, $error, $deadLetter, $failure[3] ?? null, $failure[4] ?? null);
                 if ($deadLetter && $updated > 0) {
                     $deadLettered++;
 
@@ -190,8 +207,20 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
         return new AuditDrainResult(count($replayedIds), $deadLettered, $failed, $claimed, $reclaimed);
     }
 
-    protected function recordFailure(object $entry, Carbon $reservedAt, string $error, bool $deadLetter): int
-    {
+    /**
+     * The sealed column keeps the full $error. The dead-letter log entry gets
+     * $loggedError (the message after the audit redaction rule) and the
+     * exception $exceptionClass when the failure came from the sink; other
+     * failures log their fixed code.
+     */
+    protected function recordFailure(
+        object $entry,
+        Carbon $reservedAt,
+        string $error,
+        bool $deadLetter,
+        ?string $loggedError = null,
+        ?string $exceptionClass = null,
+    ): int {
         $now = Carbon::now('UTC');
         $failure = [
             'last_error' => $this->cipher->seal($error),
@@ -215,7 +244,8 @@ class DatabaseAuditOutbox implements AuditOutbox, ReadableAuditOutbox
                 'category' => $entry->category,
                 'run_id' => $entry->run_id,
                 'attempts' => (int) $entry->attempts + 1,
-                'last_error' => $error,
+                'last_error' => $loggedError ?? $error,
+                ...($exceptionClass !== null ? ['class' => $exceptionClass] : []),
             ]);
         }
 
