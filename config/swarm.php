@@ -243,7 +243,8 @@ return [
          * "[redacted]" unless capture already permits failure free-text
          * (swarm.capture.inputs && swarm.capture.outputs). The exception class
          * is always preserved for diagnosability. Set false to always emit the
-         * raw message regardless of capture.
+         * raw message regardless of capture. Also covers the audit relay's
+         * dead-letter log entry and what it passes to report().
          */
         'redact_exception_messages' => filter_var(env('SWARM_AUDIT_REDACT_EXCEPTION_MESSAGES', true), FILTER_VALIDATE_BOOLEAN),
         'actor' => [

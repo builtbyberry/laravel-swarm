@@ -9,9 +9,11 @@ use BuiltByBerry\LaravelSwarm\Contracts\IdentifiesSigningKey;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSigner;
 use BuiltByBerry\LaravelSwarm\Contracts\SwarmAuditSink;
 use BuiltByBerry\LaravelSwarm\Persistence\DatabaseAuditOutbox;
+use BuiltByBerry\LaravelSwarm\Persistence\SwarmPersistenceCipher;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\CountingThrowingSink;
 use BuiltByBerry\LaravelSwarm\Tests\Fixtures\RecordingSwarmAuditSink;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Log;
 
 beforeEach(function (): void {
@@ -530,4 +532,116 @@ test('DatabaseAuditOutbox drain skips dead_letter rows', function (): void {
     expect($result->replayed)->toBe(1);
     expect($result->claimed)->toBe(1);
     expect(DB::table('swarm_audit_outbox')->where('status', 'dead_letter')->count())->toBe(1);
+});
+
+function auditOutboxWithSinkThrowing(Throwable $exception): AuditOutbox
+{
+    app()->instance(SwarmAuditSink::class, new class($exception) implements SwarmAuditSink
+    {
+        public function __construct(private Throwable $exception) {}
+
+        public function emit(string $category, array $payload): void
+        {
+            throw $this->exception;
+        }
+    });
+    app()->forgetInstance(AuditOutbox::class);
+
+    return app(AuditOutbox::class);
+}
+
+test('DatabaseAuditOutbox keeps the sink exception message out of the dead-letter log and report() by default', function (): void {
+    config()->set('swarm.capture.inputs', false);
+    config()->set('swarm.capture.outputs', false);
+    config()->set('swarm.audit.redact_exception_messages', true);
+    config()->set('swarm.persistence.encrypt_at_rest', true);
+    config()->set('swarm.audit.outbox.max_attempts', 2);
+    config()->set('swarm.durable.relay.reservation_timeout_seconds', 0);
+    Exceptions::fake();
+    Log::spy();
+
+    $previousIni = ini_set('zend.exception_ignore_args', '0');
+
+    try {
+        $outbox = auditOutboxWithSinkThrowing(
+            new RuntimeException('private-message-alpha', 0, new LogicException('private-previous-beta')),
+        );
+        $outbox->enqueue('run.failed', ['run_id' => 'r-private']);
+        $outbox->drain();
+        $outbox->drain();
+    } finally {
+        ini_set('zend.exception_ignore_args', $previousIni === false ? '' : $previousIni);
+    }
+
+    $private = ['private-message-alpha', 'private-previous-beta'];
+
+    Log::shouldHaveReceived('error')
+        ->withArgs(function (string $message, array $context) use ($private): bool {
+            $encoded = json_encode($context);
+
+            return str_contains($message, 'dead_letter')
+                && $context['class'] === RuntimeException::class
+                && $context['last_error'] === '[redacted]'
+                && ! str_contains($encoded, $private[0])
+                && ! str_contains($encoded, $private[1]);
+        })
+        ->once();
+
+    $reported = Exceptions::reported();
+    expect($reported)->toHaveCount(2);
+
+    foreach ($reported as $exception) {
+        $seen = 0;
+
+        for ($e = $exception; $e !== null; $e = $e->getPrevious()) {
+            $seen++;
+            expect($e->getMessage())->toContain(RuntimeException::class)
+                ->not->toContain($private[0])
+                ->not->toContain($private[1]);
+
+            $drainFrames = 0;
+            foreach ($e->getTrace() as $frame) {
+                if (($frame['function'] ?? null) === 'drain') {
+                    $drainFrames++;
+                    expect($frame)->toHaveKey('args');
+                }
+                foreach ($frame['args'] ?? [] as $arg) {
+                    expect($arg)->not->toBeInstanceOf(Throwable::class);
+                    if (is_string($arg)) {
+                        expect($arg)->not->toContain($private[0])->not->toContain($private[1]);
+                    }
+                }
+            }
+            expect($drainFrames)->toBe(1);
+        }
+
+        expect($seen)->toBe(1);
+    }
+
+    $row = DB::table('swarm_audit_outbox')->first();
+    expect($row->status)->toBe('dead_letter')
+        ->and($row->last_error)->toStartWith('sw0:')
+        ->and(app(SwarmPersistenceCipher::class)->openStrict($row->last_error))->toBe('private-message-alpha');
+});
+
+test('DatabaseAuditOutbox logs the message and reports the original exception when redaction is off', function (): void {
+    config()->set('swarm.capture.inputs', false);
+    config()->set('swarm.capture.outputs', false);
+    config()->set('swarm.audit.redact_exception_messages', false);
+    config()->set('swarm.audit.outbox.max_attempts', 1);
+    Exceptions::fake();
+    Log::spy();
+
+    $original = new RuntimeException('visible-message-gamma');
+    $outbox = auditOutboxWithSinkThrowing($original);
+    $outbox->enqueue('run.failed', ['run_id' => 'r-visible']);
+    $outbox->drain();
+
+    Log::shouldHaveReceived('error')
+        ->withArgs(fn (string $message, array $context): bool => $context['last_error'] === 'visible-message-gamma'
+            && $context['class'] === RuntimeException::class)
+        ->once();
+
+    expect(Exceptions::reported())->toHaveCount(1)
+        ->and(Exceptions::reported()[0])->toBe($original);
 });

@@ -118,7 +118,12 @@ authority** while the exception **class is always logged**. By default
 unless capture already permits failure free-text (`swarm.capture.inputs` and
 `swarm.capture.outputs` both enabled). Set
 `SWARM_AUDIT_REDACT_EXCEPTION_MESSAGES=false` to always log the raw message
-regardless of capture. See [Redaction and Capture
+regardless of capture. The same rule covers the audit relay: when
+`swarm:relay --type=audit` dead-letters a record because the sink threw, the
+log entry's `last_error` is `[redacted]` with a `class` key, and `report()`
+receives a `SwarmException` naming the class instead of the original. The
+sealed `last_error` column keeps the full message; read it with
+`swarm:audit:reconcile --show=<id>`. See [Redaction and Capture
 Alignment](#redaction-and-capture-alignment) below.
 
 ## Audit Outbox
