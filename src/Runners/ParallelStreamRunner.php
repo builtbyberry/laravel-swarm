@@ -92,6 +92,7 @@ final class ParallelStreamRunner
         private ParallelProcessStreamTransport $transport,
         private ParallelStreamLimits $parallelStreamLimits,
         private NativeStepResultProjector $nativeResults,
+        private DispatchValidator $dispatchValidator,
     ) {}
 
     /** @param SwarmTaskInput $task */
@@ -147,6 +148,7 @@ final class ParallelStreamRunner
         );
 
         try {
+            $this->dispatchValidator->ensureAgentsWithinStepLimit($swarm);
             $this->guardrails->validateInput($swarm, $context);
         } catch (Throwable $exception) {
             $this->recordPreflightFailure($state, $context, $swarm, $exception);
@@ -225,7 +227,7 @@ final class ParallelStreamRunner
             yield $start;
             $startedAt = MonotonicTime::now();
 
-            $agents = array_slice($swarm->agents(), 0, $state->maxAgentExecutions);
+            $agents = DispatchValidator::agentsWithinStepLimit($swarm, $swarm->agents(), $state->maxAgentExecutions);
             $input = $context->prompt();
             $workers = [];
             $snapshots = [];
@@ -485,7 +487,7 @@ final class ParallelStreamRunner
             $context->mergeMetadata($exception->safeContextMetadata());
         }
         $this->historyStore->recordPreflightFailure($context->runId, $swarm::class, $state->topology->value,
-            $context, $context->metadata, $exception, $state->ttlSeconds);
+            $this->capture->terminalContext($context), $context->metadata, $exception, $state->ttlSeconds);
         $this->events->dispatch(new SwarmFailed($context->runId, $swarm::class, $state->topology->value,
             $this->capture->failureException($exception), 0, $context->metadata, ExecutionMode::Stream->value, $exception::class));
         if (! $exception instanceof HaltsSwarmExecution) {

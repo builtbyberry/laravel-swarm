@@ -292,7 +292,7 @@ class ContentPipelineSwarm implements Swarm
 }
 ```
 
-The limit is checked before each agent step. If adding the next step would exceed the cap, the swarm fails before that agent runs.
+The limit is checked once, before the first agent runs. If `agents()` returns more agents than the limit, the swarm throws a `SwarmException` that names the number of agents and the limit, and no agent runs. The same holds for `prompt()`, `queue()`, `stream()` and `dispatchDurable()`. The default limit is 10, so raise it with this attribute or `swarm.max_agent_steps` when a swarm has more agents. A run that is recorded (`prompt()`, a queue worker, `stream()`) is recorded as failed.
 
 Both attributes can be used together:
 

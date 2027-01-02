@@ -6,6 +6,7 @@ Places where Swarm ignored a setting, or lost something, without saying so.
 
 ### Changed
 
+- **A sequential or parallel swarm with more agents than its step limit now fails instead of skipping the extra agents (#767).** It skipped every agent past `#[MaxAgentSteps]` (default 10) and still finished as successful, where the docs said it fails. It now throws a `SwarmException` before the first agent runs, naming the number of agents and the limit. This holds for `prompt()`, `queue()`, `stream()` and `dispatchDurable()`. A swarm at or under its limit, and hierarchical swarms, do not change. A durable run that started before the upgrade finishes on its stored step count. See [Upgrading](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#a-swarm-with-more-agents-than-its-step-limit-now-fails-767).
 - **A swarm with a `guardrails()` method but no `DefinesGuardrails` interface is refused (#768).** Its guardrails never ran, and nothing said so. Running such a swarm with `prompt()`, `stream()`, `queue()` or `dispatchDurable()` (and `run()`, `broadcast()`, `broadcastOnQueue()`) now throws a `SwarmException` naming the swarm class and `DefinesGuardrails`, before any agent runs; `queue()` and `dispatchDurable()` throw at dispatch. **Breaking for affected swarms:** add `implements DefinesGuardrails`, or rename the method if it is not for guardrails. See [Upgrading to swarm-does-what-you-set](https://github.com/builtbyberry/laravel-swarm/blob/main/UPGRADING.md#upgrading-to-swarm-does-what-you-set).
 
 ### Fixed

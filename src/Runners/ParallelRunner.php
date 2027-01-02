@@ -55,7 +55,7 @@ class ParallelRunner
             throw new SwarmTimeoutException('The swarm exceeded its configured timeout before parallel execution began.');
         }
 
-        $agents = array_slice($state->swarm->agents(), 0, $state->maxAgentExecutions);
+        $agents = DispatchValidator::agentsWithinStepLimit($state->swarm, $state->swarm->agents(), $state->maxAgentExecutions);
         $input = $state->context->prompt();
         $this->ensureAgentsAreContainerResolvable($state->swarm);
         $this->ensureAdHocNativeSettingsAreDeclared($state->swarm, $state->context, $agents);

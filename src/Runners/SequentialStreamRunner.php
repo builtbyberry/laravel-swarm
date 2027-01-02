@@ -67,6 +67,7 @@ class SequentialStreamRunner
         protected LoggerInterface $logger,
         protected ContextGrowthGovernor $growthGovernor,
         protected NativeInputManager $nativeInputs,
+        protected DispatchValidator $dispatchValidator,
     ) {}
 
     /**
@@ -116,6 +117,7 @@ class SequentialStreamRunner
         // Validate input eagerly before returning the response — consistent with prompt() and queue().
         // Input guardrails must not be lazy for stream; callers should not need to iterate to learn of a block.
         try {
+            $this->dispatchValidator->ensureAgentsWithinStepLimit($swarm);
             $this->guardrails->validateInput($swarm, $context);
         } catch (Throwable $exception) {
             if ($exception instanceof GuardrailViolation) {
@@ -125,7 +127,7 @@ class SequentialStreamRunner
                 $context->runId,
                 $swarm::class,
                 $topology->value,
-                $context,
+                $this->capture->terminalContext($context),
                 $context->metadata,
                 $exception,
                 $contextTtl,

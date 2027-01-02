@@ -78,6 +78,7 @@ return [
     // neither path guarantees cancellation of remote provider work already accepted.
     'timeout' => (int) env('SWARM_TIMEOUT', 300),
 
+    // A sequential or parallel swarm with more agents than this fails before its first agent runs.
     'max_agent_steps' => (int) env('SWARM_MAX_AGENT_STEPS', 10),
 
     /*

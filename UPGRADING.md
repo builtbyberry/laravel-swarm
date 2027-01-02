@@ -2,6 +2,32 @@
 
 ## Upgrading to swarm-does-what-you-set
 
+### A swarm with more agents than its step limit now fails (#767)
+
+A sequential or parallel swarm used to skip every agent past its step limit and still finish as
+successful. It now throws a `SwarmException` before its first agent runs:
+`<Swarm>: swarm has 11 agents but its step limit allows 10. Increase #[MaxAgentSteps] or [swarm.max_agent_steps], or remove agents.`
+
+**Who is affected.** Any swarm whose `agents()` returns more agents than its limit. The default
+limit is 10, so a swarm with 11 agents is affected without ever setting a limit. This includes
+inline `Swarm::sequential()` and `Swarm::parallel()`. Hierarchical swarms are unchanged.
+
+**What to do.** Raise the limit with `#[MaxAgentSteps]` on the swarm or `SWARM_MAX_AGENT_STEPS`,
+on the web servers and on every queue worker, or remove agents. The agents that were being
+skipped will now run and cost tokens once you raise the limit. To keep the result you get today,
+remove the agents that are skipped.
+
+**What changes at runtime.**
+
+- `prompt()`, `stream()` and queue workers record the run as failed and dispatch `SwarmFailed`.
+  The stored error text follows your capture settings, so it is redacted by default; the thrown
+  exception has the numbers.
+- `queue()`, `broadcastOnQueue()` and `dispatchDurable()` throw before anything is dispatched
+  or written.
+- A job queued before the upgrade fails when a worker picks it up.
+- A required child swarm over the limit fails its parent.
+- A durable run that started before the upgrade finishes on its stored step count.
+
 ### A swarm with `guardrails()` must implement `DefinesGuardrails` (#768)
 
 A swarm with a public `guardrails()` method that does not implement `DefinesGuardrails` used to run with none of those guardrails. It is now refused with a `SwarmException` that names the swarm class and the interface, before any agent runs. `queue()` and `dispatchDurable()` throw when the swarm is dispatched.
